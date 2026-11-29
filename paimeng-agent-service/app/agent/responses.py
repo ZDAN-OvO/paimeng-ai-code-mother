@@ -1,3 +1,4 @@
+import re
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from typing import Any
@@ -8,6 +9,7 @@ from openai import OpenAIError
 from app.agent.reasoning import VisibleText
 
 MAX_RESPONSE_CHARS = 512_000
+IMAGE_ERROR = re.compile(r"image|vision|multimodal|图片", re.IGNORECASE)
 
 
 class ResponsesError(RuntimeError):
@@ -154,6 +156,16 @@ class ResponsesModel:
                     if turn.complete:
                         break
         except OpenAIError as exc:
-            raise ResponsesError("模型网关请求失败") from exc
+            has_images = any(
+                isinstance(content := item.get("content"), list)
+                and any(part.get("type") == "input_image" for part in content)
+                for item in items
+            )
+            status = getattr(exc, "status_code", None)
+            if has_images and (
+                status == 413 or (status in (400, 422) and IMAGE_ERROR.search(str(getattr(exc, "body", ""))))
+            ):
+                raise ResponsesError("模型网关无法读取图片地址，或不支持当前图片格式、大小或数量。请调整图片后重试") from None
+            raise ResponsesError("模型网关请求失败") from None
         if not turn.complete:
             raise ResponsesError("模型流断开，未收到完成事件")

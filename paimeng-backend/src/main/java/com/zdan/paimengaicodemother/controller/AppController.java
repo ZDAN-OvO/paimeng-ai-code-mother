@@ -22,6 +22,7 @@ import com.zdan.paimengaicodemother.service.AppService;
 import com.zdan.paimengaicodemother.service.ProjectDownloadService;
 import com.zdan.paimengaicodemother.service.UserService;
 import com.zdan.paimengaicodemother.task.GenerationTaskCoordinator;
+import com.zdan.paimengaicodemother.task.GenerationTaskCoordinator.Cancellation;
 import com.zdan.paimengaicodemother.task.GenerationTaskCoordinator.Submission;
 import com.zdan.paimengaicodemother.task.GenerationTaskCoordinator.SubmitRequest;
 import com.zdan.paimengaicodemother.task.GenerationTaskCoordinator.Summary;
@@ -35,7 +36,6 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
-import java.io.File;
 import java.time.LocalDateTime;
 import java.util.List;
 import java.util.UUID;
@@ -100,16 +100,11 @@ public class AppController {
         String sourceDirName = codeGenType + "_" + appId;
         String sourceDirPath = workspaceProperties.getCodeOutputRootDir().resolve(sourceDirName).toString();
 
-        // 5. 检查代码目录是否存在
-        File sourceDir = new File(sourceDirPath);
-        ThrowUtils.throwIf(!sourceDir.exists() || !sourceDir.isDirectory(),
-                ErrorCode.NOT_FOUND_ERROR, "应用代码不存在，请先生成代码");
-
-        // 6. 生成下载文件名（不建议添加中文内容）
+        // 生成下载文件名（不建议添加中文内容）
         String downloadFileName = String.valueOf(appId);
 
         // 7. 调用通用下载服务
-        projectDownloadService.downloadProjectAsZip(sourceDirPath, downloadFileName, response);
+        projectDownloadService.downloadProjectAsZip(appId, sourceDirPath, downloadFileName, response);
     }
 
     /**
@@ -134,7 +129,14 @@ public class AppController {
     @PostMapping("/chat/tasks")
     public BaseResponse<Submission> submitTask(@RequestBody SubmitRequest body, HttpServletRequest request) {
         long userId = userService.getLoginUser(request).getId();
-        return ResultUtils.success(tasks.submit(body.appId(), body.message(), body.clientRequestId(), userId));
+        return ResultUtils.success(tasks.submit(body.appId(), body.message(), body.clientRequestId(), userId,
+                body.imageIds()));
+    }
+
+    @PostMapping("/chat/tasks/{taskId}/cancel")
+    @CutoverWrite
+    public BaseResponse<Cancellation> cancelTask(@PathVariable UUID taskId, HttpServletRequest request) {
+        return ResultUtils.success(tasks.cancel(taskId, userService.getLoginUser(request)));
     }
 
     @GetMapping("/chat/tasks/active")
@@ -173,7 +175,7 @@ public class AppController {
                                     @RequestParam String message,
                                     HttpServletRequest request) {
         long userId = userService.getLoginUser(request).getId();
-        Submission submitted = tasks.submit(appId, message, "legacy:" + UUID.randomUUID(), userId);
+        Submission submitted = tasks.submit(appId, message, "legacy:" + UUID.randomUUID(), userId, List.of());
         return subscriptions.subscribe(submitted.taskId(), userId, null, true);
     }
 

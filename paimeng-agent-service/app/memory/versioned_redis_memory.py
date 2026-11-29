@@ -3,7 +3,7 @@ from dataclasses import dataclass
 from pydantic import ValidationError
 from redis.asyncio import Redis
 
-from app.db.history_repository import CONTEXT_MESSAGE_LIMIT, HistorySnapshot
+from app.db.history_repository import CONTEXT_FIELDS, CONTEXT_MESSAGE_LIMIT, HistorySnapshot
 from app.db.models import HistoryMessage
 
 # 版本可能超过 Lua 浮点数的精确整数范围，用十进制字符串比较。
@@ -51,7 +51,8 @@ class CacheState:
 def _encode(message: HistoryMessage) -> str:
     # 固定宽度的前缀与 PostgreSQL 按时间、ID 排序的结果一致。
     created_at = message.created_at.isoformat(timespec="seconds")
-    return f"{created_at}|{message.id:019d}|{message.model_dump_json()}"
+    context = message.model_copy(update={"attachments": message.context_attachments()})
+    return f"{created_at}|{message.id:019d}|{context.model_dump_json(include=CONTEXT_FIELDS, exclude_none=True)}"
 
 
 class VersionedRedisMemory:

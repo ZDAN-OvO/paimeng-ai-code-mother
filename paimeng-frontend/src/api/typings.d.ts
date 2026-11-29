@@ -3,9 +3,10 @@ declare namespace API {
     appId: string
     message: string
     clientRequestId: string
+    imageIds?: string[]
   }
 
-  type ChatTaskStatus = 'running' | 'committing' | 'succeeded' | 'success' | 'failed'
+  type ChatTaskStatus = 'running' | 'committing' | 'succeeded' | 'success' | 'failed' | 'cancelled'
 
   type CreateChatTaskResult = {
     taskId: string | null
@@ -23,6 +24,7 @@ declare namespace API {
     status: ChatTaskStatus
     resultCommitted: boolean
     streamAvailable: boolean
+    startedAt?: string
   }
 
   type ChatTaskResponse<T> = {
@@ -36,6 +38,7 @@ declare namespace API {
   type ChatTaskStatusEvent = {
     taskId: string
     phase:
+      | 'process_reply'
       | 'tool_running'
       | 'tool_completed'
       | 'tool_failed'
@@ -46,16 +49,75 @@ declare namespace API {
     message?: string
     attempt?: number
     toolName?: string
-    toolCallId?: string
+    itemId?: string
+    label?: string
+    text?: string
+    target?: string
+    summary?: string
+    status?: AgentProcessStepStatus
     isError?: boolean
   }
 
-  type ChatTaskDoneEvent = { taskId: string; status: 'success' }
+  type AgentProcessOutcome = 'success' | 'failed' | 'cancelled'
+  type AgentProcessStepStatus = 'running' | 'completed' | 'failed'
 
-  type ChatTaskErrorEvent = { taskId: string; status: 'failed'; code: string; message?: string }
+  type AgentProcessItem =
+    | { id: string; kind: 'reply'; text: string }
+    | {
+        id: string
+        kind: 'tool'
+        toolName?: string
+        label?: string
+        target?: string
+        status: AgentProcessStepStatus
+        summary?: string
+      }
+    | {
+        id: string
+        kind: 'build'
+        attempt?: number
+        label?: string
+        status: AgentProcessStepStatus
+        summary?: string
+      }
+
+  type AgentProcessRecord = {
+    version: 1
+    startedAt: string
+    finishedAt: string
+    durationMs: number
+    outcome: AgentProcessOutcome
+    items: AgentProcessItem[]
+  }
+
+  type ChatTaskTerminalEvent = {
+    taskId: string
+    status: AgentProcessOutcome
+    code?: string
+    message?: string
+    processRecord?: AgentProcessRecord | null
+    buildResult?: Record<string, unknown> | null
+  }
+
+  type CancelChatTaskResult = {
+    taskId?: string
+    status?: ChatTaskStatus
+    code?: string
+    message?: string
+  }
+
+  type ChatImageAttachment = {
+    id: string
+    url: string
+    mimeType: string
+    sizeBytes: number
+    width: number
+    height: number
+  }
 
   type AppAddRequest = {
     initPrompt?: string
+    initImageIds?: string[]
   }
 
   type AppAdminUpdateRequest = {
@@ -173,6 +235,8 @@ declare namespace API {
     createTime?: string
     updateTime?: string
     isDelete?: number
+    processRecord?: AgentProcessRecord | null
+    attachments?: ChatImageAttachment[] | null
   }
 
   type ChatHistoryQueryRequest = {

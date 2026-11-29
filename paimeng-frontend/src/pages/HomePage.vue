@@ -14,12 +14,49 @@ import {
 import { useLoginUserStore } from '@/stores/loginUser'
 import { addApp, listMyAppVoByPage, listGoodAppVoByPage } from '@/api/appController'
 import AppCard from '@/components/AppCard.vue'
+import ImageAttachmentStrip from '@/components/ImageAttachmentStrip.vue'
+import { IMAGE_ACCEPT, useImageAttachments } from '@/composables/useImageAttachments'
 
 const router = useRouter()
 const loginStore = useLoginUserStore()
 const promptInput = ref<HTMLTextAreaElement>()
 const userPrompt = ref('')
 const creating = ref(false)
+const fileInput = ref<HTMLInputElement>()
+const {
+  images,
+  readyAttachments,
+  readyImageIds,
+  hasUploading,
+  hasError,
+  addFiles,
+  paste,
+  remove,
+  retry,
+} = useImageAttachments((text) => message.warning(text))
+
+function selectImages() {
+  if (!loginStore.loginUser.id) {
+    void router.push('/user/login')
+    return
+  }
+  fileInput.value?.click()
+}
+
+function onImagesSelected(event: Event) {
+  const input = event.target as HTMLInputElement
+  if (input.files && !creating.value) addFiles(input.files)
+  input.value = ''
+}
+
+function onPaste(event: ClipboardEvent) {
+  if (creating.value) return
+  if (event.clipboardData?.files.length && !loginStore.loginUser.id) {
+    message.warning('登录后可添加图片')
+    return
+  }
+  paste(event)
+}
 
 const myWorks = reactive({
   records: [] as API.AppVO[],
@@ -70,8 +107,14 @@ function setPrompt(prompt: string) {
 
 async function createApp() {
   if (creating.value) return
+  if (hasUploading.value || hasError.value) {
+    message.warning(hasUploading.value ? '请等待图片上传完成' : '请重试或移除上传失败的图片')
+    return
+  }
   const prompt = userPrompt.value.trim()
-  if (!prompt) {
+  const imageIds = readyImageIds.value
+  const attachments = readyAttachments.value.map((image) => ({ ...image }))
+  if (!prompt && !imageIds.length) {
     focusPrompt()
     message.warning('请输入应用描述')
     return
@@ -83,11 +126,19 @@ async function createApp() {
 
   creating.value = true
   try {
-    const res = await addApp({ initPrompt: prompt })
+    const res = await addApp({
+      initPrompt: prompt,
+      ...(imageIds.length ? { initImageIds: imageIds } : {}),
+    })
     if (res.data.code !== 0 || !res.data.data) {
       throw new Error(res.data.message || '创建失败，请重试')
     }
-    await router.push({ name: '应用对话', params: { id: String(res.data.data) } })
+    const appId = String(res.data.data)
+    await router.push({
+      name: '应用对话',
+      params: { id: appId },
+      ...(attachments.length ? { state: { initialChatImages: { appId, attachments } } } : {}),
+    })
   } catch (error) {
     message.error(error instanceof Error ? error.message : '创建失败，请重试')
   } finally {
@@ -151,6 +202,12 @@ onMounted(() => {
     <section class="hero" aria-labelledby="create-heading">
       <h1 id="create-heading" lang="en">Build something <em>real.</em></h1>
       <form class="creation-composer home-composer" @submit.prevent="createApp">
+        <ImageAttachmentStrip
+          :images="images"
+          :disabled="creating"
+          @remove="remove"
+          @retry="retry"
+        />
         <textarea
           ref="promptInput"
           v-model="userPrompt"
@@ -158,14 +215,34 @@ onMounted(() => {
           placeholder="描述你想创建的网站..."
           :maxlength="1000"
           @keydown="handlePromptKey"
+          @paste="onPaste"
         />
         <div class="composer-controls">
-          <span class="composer-kind"><AppstoreOutlined aria-hidden="true" /> 网站</span>
+          <div class="composer-tools">
+            <input
+              ref="fileInput"
+              type="file"
+              :accept="IMAGE_ACCEPT"
+              multiple
+              hidden
+              @change="onImagesSelected"
+            />
+            <button
+              type="button"
+              class="image-picker"
+              aria-label="添加图片"
+              :disabled="creating"
+              @click="selectImages"
+            >
+              <PlusOutlined aria-hidden="true" />
+            </button>
+            <span class="composer-kind"><AppstoreOutlined aria-hidden="true" /> 网站</span>
+          </div>
           <button
             class="creation-send"
             type="submit"
             aria-label="创建网站"
-            :disabled="creating"
+            :disabled="creating || hasUploading || hasError"
             :aria-busy="creating"
           >
             <ArrowUpOutlined aria-hidden="true" />

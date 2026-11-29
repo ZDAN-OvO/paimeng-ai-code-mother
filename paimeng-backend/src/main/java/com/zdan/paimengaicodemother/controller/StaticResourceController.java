@@ -1,13 +1,13 @@
 package com.zdan.paimengaicodemother.controller;
 
 import com.zdan.paimengaicodemother.config.WorkspaceProperties;
+import com.zdan.paimengaicodemother.task.GenerationTaskStore;
+import com.zdan.paimengaicodemother.task.WorkspaceResponseSnapshot;
 import jakarta.servlet.http.HttpServletRequest;
-import org.springframework.core.io.ByteArrayResource;
+import jakarta.servlet.http.HttpServletResponse;
 import org.springframework.core.io.ClassPathResource;
-import org.springframework.core.io.FileSystemResource;
 import org.springframework.core.io.Resource;
 import org.springframework.http.HttpHeaders;
-import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
@@ -32,6 +32,7 @@ import java.util.regex.Pattern;
 public class StaticResourceController {
 
     private static final String EDITOR_SCRIPT = "_visual-editor.js";
+    private static final Pattern PROJECT_NAME = Pattern.compile("(?:html|multi_file|vue_project)_([0-9]+)");
     private static final String HTML_GAP = "\\s*(?:<!--.*?-->\\s*)*";
     private static final String HTML_TAG_END = """
             (?:[^"'<>]++|"[^"]*"|'[^']*')*>""";
@@ -43,9 +44,11 @@ public class StaticResourceController {
             Pattern.CASE_INSENSITIVE | Pattern.DOTALL);
 
     private final WorkspaceProperties workspaceProperties;
+    private final GenerationTaskStore taskStore;
 
-    public StaticResourceController(WorkspaceProperties workspaceProperties) {
+    public StaticResourceController(WorkspaceProperties workspaceProperties, GenerationTaskStore taskStore) {
         this.workspaceProperties = workspaceProperties;
+        this.taskStore = taskStore;
     }
 
     @GetMapping("/" + EDITOR_SCRIPT)
@@ -57,55 +60,77 @@ public class StaticResourceController {
 
     /**
      * 提供静态资源访问，支持目录重定向
-     * 访问格式：http://localhost:8123/api/static/{deployKey}/{fileName}
+     * 从独立预览来源读取应用产物。
      */
     @GetMapping("/{deployKey}/**")
-    public ResponseEntity<Resource> serveStaticResource(
+    public void serveStaticResource(
             @PathVariable String deployKey,
-            HttpServletRequest request) {
-        if (!deployKey.matches("[A-Za-z0-9_-]+")) {
-            return ResponseEntity.notFound().build();
+            HttpServletRequest request,
+            HttpServletResponse response) throws IOException {
+        var project = PROJECT_NAME.matcher(deployKey);
+        if (!project.matches()) {
+            response.setStatus(HttpServletResponse.SC_NOT_FOUND);
+            return;
+        }
+        long appId;
+        try {
+            appId = Long.parseLong(project.group(1));
+        } catch (NumberFormatException invalidId) {
+            response.setStatus(HttpServletResponse.SC_NOT_FOUND);
+            return;
+        }
+        String matched = (String) request.getAttribute(HandlerMapping.PATH_WITHIN_HANDLER_MAPPING_ATTRIBUTE);
+        String resourcePath = matched.substring(("/static/" + deployKey).length());
+        if (resourcePath.isEmpty()) {
+            taskStore.snapshotDeliveredWorkspace(appId, () -> null);
+            response.setStatus(HttpServletResponse.SC_MOVED_PERMANENTLY);
+            response.setHeader(HttpHeaders.LOCATION, request.getRequestURI() + "/");
+            return;
+        }
+        try (var snapshot = taskStore.snapshotDeliveredWorkspace(appId, () -> snapshot(deployKey, resourcePath))) {
+            if (snapshot == null) {
+                response.setStatus(HttpServletResponse.SC_NOT_FOUND);
+                return;
+            }
+            response.setContentType(getContentTypeWithCharset(resourcePath.equals("/") ? "index.html" : resourcePath));
+            snapshot.send(response);
+        }
+    }
+
+    private WorkspaceResponseSnapshot snapshot(String deployKey, String resourcePath) {
+        if (!resourcePath.startsWith("/") || resourcePath.indexOf('\\') >= 0 || resourcePath.indexOf(':') >= 0) {
+            return null;
         }
         try {
-            String resourcePath = (String) request.getAttribute(HandlerMapping.PATH_WITHIN_HANDLER_MAPPING_ATTRIBUTE);
-            resourcePath = resourcePath.substring(("/static/" + deployKey).length());
-            if (resourcePath.isEmpty()) {
-                HttpHeaders headers = new HttpHeaders();
-                headers.add("Location", request.getRequestURI() + "/");
-                return new ResponseEntity<>(headers, HttpStatus.MOVED_PERMANENTLY);
-            }
-            if (!resourcePath.startsWith("/") || resourcePath.indexOf('\\') >= 0 || resourcePath.indexOf(':') >= 0) {
-                return ResponseEntity.notFound().build();
-            }
-
             Path relative = Path.of(resourcePath.equals("/") ? "index.html" : resourcePath.substring(1));
             for (Path part : relative) {
                 if (part.toString().equals("..")) {
-                    return ResponseEntity.notFound().build();
+                    return null;
                 }
             }
             Path root = workspaceProperties.getCodeOutputRootDir().toRealPath();
             Path app = root.resolve(deployKey);
             if (relative.getRoot() != null || !app.toRealPath().equals(app)) {
-                return ResponseEntity.notFound().build();
+                return null;
             }
             Path file = app.resolve(relative).normalize().toRealPath();
             if (!file.startsWith(app) || !Files.isRegularFile(file)) {
-                return ResponseEntity.notFound().build();
+                return null;
             }
 
-            Resource resource = file.toString().endsWith(".html")
-                    ? previewHtml(file, resourcePath)
-                    : new FileSystemResource(file);
-            return ResponseEntity.ok()
-                    .header(HttpHeaders.CONTENT_TYPE, getContentTypeWithCharset(file.toString()))
-                    .body(resource);
+            return WorkspaceResponseSnapshot.create(output -> {
+                if (file.toString().endsWith(".html")) {
+                    output.write(previewHtml(file, resourcePath));
+                } else {
+                    Files.copy(file, output);
+                }
+            });
         } catch (IOException | InvalidPathException error) {
-            return ResponseEntity.notFound().build();
+            return null;
         }
     }
 
-    private Resource previewHtml(Path file, String resourcePath) throws IOException {
+    private byte[] previewHtml(Path file, String resourcePath) throws IOException {
         String html = new String(Files.readAllBytes(file), StandardCharsets.UTF_8);
         int depth = (int) resourcePath.chars().filter(character -> character == '/').count();
         String script = "<script defer src=\"" + "../".repeat(depth) + EDITOR_SCRIPT + "\"></script>";
@@ -114,7 +139,7 @@ public class StaticResourceController {
         var start = HTML_START.matcher(html);
         int offset = start.lookingAt() ? start.end() : 0;
         String preview = html.substring(0, offset) + script + html.substring(offset);
-        return new ByteArrayResource(preview.getBytes(StandardCharsets.UTF_8));
+        return preview.getBytes(StandardCharsets.UTF_8);
     }
 
     /**

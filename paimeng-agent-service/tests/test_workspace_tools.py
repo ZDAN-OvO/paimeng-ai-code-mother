@@ -5,7 +5,36 @@ from uuid import uuid4
 
 import pytest
 
+from app.tools.static_validator import validate_static
 from app.tools.workspace_tools import WorkspaceError, WorkspaceTools, generation_workspace, resolve_safe_path, scan_workspace
+
+
+def test_html_tools_only_accept_root_index_and_count_successful_mutations(tmp_path):
+    tools = WorkspaceTools(tmp_path, "html")
+    assert {schema["name"] for schema in tools.schemas()} == {"writeFile", "readFile", "modifyFile", "exit"}
+    assert tools.call("readDir", "{}").is_error
+    assert tools.call("deleteFile", '{"relativeFilePath":"index.html"}').is_error
+    assert tools.call("writeFile", '{"relativeFilePath":"assets/index.html","content":"页面"}').is_error
+    assert tools.call("readFile", '{"relativeFilePath":"secret.txt"}').is_error
+    assert tools.call("modifyFile", '{"relativeFilePath":"style.css","oldContent":"a","newContent":"b"}').is_error
+    assert tools.file_mutation_count == 0
+    assert not tools.call("writeFile", '{"relativeFilePath":"./index.html","content":"页面"}').is_error
+    assert tools.call("readFile", '{"relativeFilePath":"index.html"}').output == "页面"
+    assert not tools.call("modifyFile", '{"relativeFilePath":"index.html","oldContent":"页面","newContent":"首页"}').is_error
+    assert tools.file_mutation_count == 2
+
+
+@pytest.mark.parametrize("source", [
+    "https://example.test/api/app/chat/images/12/content",
+    "https://private-example.cos.ap-shanghai.myqcloud.com/photo",
+    "https://example.test/image?q-signature=test",
+    r"https:\/\/example.test\/chat-attachments\/2026\/photo.png",
+])
+def test_static_artifact_rejects_private_image_urls_in_text(tmp_path, source):
+    (tmp_path / "index.html").write_text("<p>首页</p>", encoding="utf-8")
+    (tmp_path / "assets.json").write_text(source, encoding="utf-8")
+    with pytest.raises(WorkspaceError, match="私有图片地址"):
+        validate_static(tmp_path, "multi_file", "private-example")
 
 
 @pytest.mark.parametrize("name", [

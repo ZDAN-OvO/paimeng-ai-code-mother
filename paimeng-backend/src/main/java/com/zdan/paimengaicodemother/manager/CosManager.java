@@ -1,14 +1,25 @@
 package com.zdan.paimengaicodemother.manager;
 
 import com.qcloud.cos.COSClient;
+import com.qcloud.cos.exception.CosClientException;
+import com.qcloud.cos.http.HttpMethodName;
+import com.qcloud.cos.model.CopyObjectRequest;
+import com.qcloud.cos.model.ObjectMetadata;
 import com.qcloud.cos.model.PutObjectRequest;
 import com.qcloud.cos.model.PutObjectResult;
 import com.zdan.paimengaicodemother.config.CosClientConfig;
+import com.zdan.paimengaicodemother.config.ChatImageProperties;
+import com.zdan.paimengaicodemother.exception.BusinessException;
+import com.zdan.paimengaicodemother.exception.ErrorCode;
 import jakarta.annotation.Resource;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
+import org.springframework.boot.context.properties.EnableConfigurationProperties;
 
 import java.io.File;
+import java.io.InputStream;
+import java.time.Instant;
+import java.util.Date;
 
 /**
  * COS 对象存储管理器
@@ -16,6 +27,7 @@ import java.io.File;
  * @author LXH
  */
 @Component
+@EnableConfigurationProperties(ChatImageProperties.class)
 @Slf4j
 public class CosManager {
 
@@ -24,6 +36,72 @@ public class CosManager {
 
     @Resource
     private COSClient cosClient;
+
+    @Resource
+    private ChatImageProperties chatImages;
+
+    public void uploadPrivate(String key, File file, String mimeType) {
+        var metadata = new ObjectMetadata();
+        metadata.setContentType(mimeType);
+        metadata.setContentLength(file.length());
+        var request = new PutObjectRequest(privateBucket(), key, file);
+        request.setMetadata(metadata);
+        try {
+            if (cosClient.putObject(request) == null) {
+                throw imageStorageError();
+            }
+        } catch (CosClientException error) {
+            throw imageStorageError();
+        }
+    }
+
+    public InputStream openPrivate(String key) {
+        try {
+            return cosClient.getObject(privateBucket(), key).getObjectContent();
+        } catch (CosClientException error) {
+            throw imageStorageError();
+        }
+    }
+
+    public String signPrivate(String key) {
+        try {
+            var expiry = Date.from(Instant.now().plusSeconds(chatImages.signExpireSeconds()));
+            return cosClient.generatePresignedUrl(privateBucket(), key, expiry, HttpMethodName.GET).toExternalForm();
+        } catch (CosClientException error) {
+            throw imageStorageError();
+        }
+    }
+
+    public String publicUrl(String key) {
+        String host = cosClientConfig.getHost();
+        if (host == null || host.isBlank()) {
+            throw imageStorageError();
+        }
+        return host.replaceAll("/+$", "") + "/" + key;
+    }
+
+    public void copyToPublic(String sourceKey, String publicKey) {
+        try {
+            var request = new CopyObjectRequest(privateBucket(), sourceKey, cosClientConfig.getBucket(), publicKey);
+            if (cosClient.copyObject(request) == null) {
+                throw imageStorageError();
+            }
+        } catch (CosClientException error) {
+            throw imageStorageError();
+        }
+    }
+
+    private String privateBucket() {
+        String bucket = chatImages.privateBucket();
+        if (bucket == null || bucket.isBlank() || bucket.equals(cosClientConfig.getBucket())) {
+            throw imageStorageError();
+        }
+        return bucket;
+    }
+
+    private static BusinessException imageStorageError() {
+        return new BusinessException(ErrorCode.OPERATION_ERROR, "图片存储暂不可用，请稍后重试");
+    }
 
     /**
      * 上传对象

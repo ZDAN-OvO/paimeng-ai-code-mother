@@ -1,0 +1,9 @@
+use_default_settings: true
+
+server:
+  # 仅限本机开发。
+  secret_key: paimeng-local-dev-only
+  limiter: false
+
+search:
+  formats: [html, json]

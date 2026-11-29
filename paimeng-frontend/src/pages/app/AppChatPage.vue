@@ -97,26 +97,17 @@
             </button>
           </div>
           <div v-for="entry in messages" :key="entry.key" class="message-item">
-            <div v-if="entry.type === 'user'" class="user-message">{{ entry.content }}</div>
+            <div v-if="entry.type === 'user'" class="user-message">
+              <div v-if="entry.content" class="user-message-text">{{ entry.content }}</div>
+              <MessageImageGrid v-if="entry.attachments?.length" :attachments="entry.attachments" />
+            </div>
             <div v-else class="ai-message">
               <span class="ai-mark" aria-hidden="true">✱</span>
               <div class="ai-content">
                 <strong class="ai-name">派蒙</strong>
+                <AgentProcessFold v-if="entry.process" :model="entry.process" />
                 <MarkdownRenderer v-if="entry.content" :content="entry.content" />
                 <div v-if="entry.error" class="task-error" role="status">{{ entry.error }}</div>
-                <details
-                  v-if="entry !== liveTask?.assistant && entry.statuses?.length"
-                  class="task-details"
-                >
-                  <summary>生成记录</summary>
-                  <div v-for="status in entry.statuses" :key="status.id">{{ status.text }}</div>
-                </details>
-                <div v-if="isGenerating && entry === liveTask?.assistant" class="generation">
-                  <div class="generation-label" role="status">{{ generationLabel }}</div>
-                  <div class="progress-track" role="progressbar" aria-label="生成进度">
-                    <span />
-                  </div>
-                </div>
               </div>
             </div>
           </div>
@@ -180,25 +171,65 @@
 
         <form class="composer-area" @submit.prevent="sendMessage">
           <div class="creation-composer chat-composer">
+            <ImageAttachmentStrip
+              :images="images"
+              :disabled="!isOwner"
+              @remove="removeImage"
+              @retry="retryImage"
+            />
             <textarea
               ref="chatInput"
               v-model="userInput"
               aria-label="对话输入"
               :placeholder="getInputPlaceholder()"
               :maxlength="1000"
-              :disabled="!isOwner || isChatBusy"
+              :disabled="!isOwner"
               @keydown="handleChatKey"
+              @paste="pasteImages($event, isOwner)"
             />
             <div class="composer-controls">
-              <span v-if="isOwner" class="shortcut">回车发送 · ⇧↵ 换行</span>
+              <div v-if="isOwner" class="composer-tools">
+                <input
+                  ref="fileInput"
+                  type="file"
+                  :accept="IMAGE_ACCEPT"
+                  multiple
+                  hidden
+                  @change="onImagesSelected"
+                />
+                <button
+                  type="button"
+                  class="image-picker"
+                  aria-label="添加图片"
+                  @click="fileInput?.click()"
+                >
+                  <PlusOutlined aria-hidden="true" />
+                </button>
+                <span class="shortcut">{{
+                  isGenerating ? '可编辑下一条消息' : '回车发送 · ⇧↵ 换行'
+                }}</span>
+              </div>
               <span v-else class="shortcut">只读</span>
               <button
+                v-if="isGenerating"
+                class="creation-send stop-generation"
+                type="button"
+                :disabled="!isOwner || liveTask?.phase === 'committing' || liveTask?.cancelling"
+                :aria-busy="liveTask?.cancelling"
+                :aria-label="stopLabel"
+                :title="stopLabel"
+                @click="stopGeneration"
+              >
+                <span class="stop-square" aria-hidden="true" />
+              </button>
+              <button
+                v-else
                 class="creation-send"
                 type="submit"
                 aria-label="发送消息"
-                :disabled="!isOwner || isChatBusy"
+                :disabled="!isOwner || isChatBusy || imagesUploading || imagesFailed"
               >
-                <ArrowUpOutlined />
+                <ArrowUpOutlined aria-hidden="true" />
               </button>
             </div>
           </div>
@@ -334,6 +365,7 @@
 import { ref, shallowRef, onMounted, nextTick, onUnmounted, computed, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { message } from 'ant-design-vue'
+import { isAxiosError } from 'axios'
 import { useLoginUserStore } from '@/stores/loginUser'
 import {
   getAppVoById,
@@ -341,12 +373,28 @@ import {
   deleteApp as deleteAppApi,
 } from '@/api/appController'
 import { listAppChatHistory } from '@/api/chatHistoryController'
-import { buildTaskEventsUrl, createChatTask, getActiveChatTask } from '@/api/appTaskController'
+import {
+  buildTaskEventsUrl,
+  cancelChatTask,
+  createChatTask,
+  getActiveChatTask,
+} from '@/api/appTaskController'
 import { CodeGenTypeEnum, formatCodeGenType } from '@/utils/codeGenTypes'
 import request from '@/request'
 
 import MarkdownRenderer from '@/components/MarkdownRenderer.vue'
 import AppDetailModal from '@/components/AppDetailModal.vue'
+import AgentProcessFold from '@/components/AgentProcessFold.vue'
+import ImageAttachmentStrip from '@/components/ImageAttachmentStrip.vue'
+import MessageImageGrid from '@/components/MessageImageGrid.vue'
+import {
+  IMAGE_ACCEPT,
+  MAX_IMAGES,
+  readAttachment,
+  sameImageOrder,
+  useImageAttachments,
+} from '@/composables/useImageAttachments'
+import { applyProcessStatus, buildProcessFold, type FoldViewModel } from '@/utils/processFold'
 import { getDeployUrl, getStaticPreviewUrl } from '@/config/env'
 import { VisualEditor, type ElementInfo } from '@/utils/visualEditor'
 
@@ -381,22 +429,39 @@ interface Message {
   key: string
   type: 'user' | 'ai'
   content: string
-  loading?: boolean
-  statuses?: { id: string; text: string }[]
+  attachments?: API.ChatImageAttachment[] | null
+  process?: FoldViewModel
+  buildResult?: API.ChatTaskTerminalEvent['buildResult']
   error?: string
 }
 
 interface TaskSession {
   id: string
   running: boolean
+  phase: 'running' | 'committing'
+  cancelling: boolean
+  startedAt: number
+  processItems: API.AgentProcessItem[]
   lastEventId?: string
   optimisticUser?: Message
   assistant: Message
   needsUserHistory: boolean
+  awaitingInitialImages: boolean
+}
+
+interface Draft {
+  content: string
+  orderedImageIds: string[]
+  requestId: string
+  attachments: API.ChatImageAttachment[]
 }
 
 const HISTORY_PAGE_SIZE = 10
 const TASK_RECOVERY_DELAY = 2000
+const CANCEL_CONFIRM_DELAY = 5000
+const CANCEL_READ_TIMEOUT = 5000
+const DEFAULT_PROCESS_TITLE = '正在生成网站'
+const STOPPED_MESSAGE = '已停止生成'
 const MIN_CHAT_WIDTH = 300
 const DESKTOP_WIDTH = 800
 const suggestions = ['补充联系信息', '调整为深色主题']
@@ -406,12 +471,31 @@ const historyMessages = ref<Message[]>([])
 const liveTask = ref<TaskSession>()
 const userInput = ref('')
 const chatInput = ref<HTMLTextAreaElement>()
+const fileInput = ref<HTMLInputElement>()
+const {
+  images,
+  readyAttachments,
+  readyImageIds,
+  hasUploading: imagesUploading,
+  hasError: imagesFailed,
+  addFiles,
+  paste: pasteImages,
+  remove: removeImage,
+  retry: retryImage,
+  clear: clearImages,
+} = useImageAttachments((text) => message.warning(text))
+
+function onImagesSelected(event: Event) {
+  const input = event.target as HTMLInputElement
+  if (input.files && isOwner.value) addFiles(input.files)
+  input.value = ''
+}
 const checkingTask = ref(false)
 const submitting = ref(false)
 const isGenerating = computed(() => liveTask.value?.running ?? false)
-const generationLabel = computed(() => {
-  const statuses = liveTask.value?.assistant.statuses ?? []
-  return statuses[statuses.length - 1]?.text || '正在生成网站…'
+const stopLabel = computed(() => {
+  if (liveTask.value?.phase === 'committing') return '正在交付，无法停止'
+  return liveTask.value?.cancelling ? '正在停止生成' : '停止生成'
 })
 const isChatBusy = computed(() => checkingTask.value || submitting.value || isGenerating.value)
 const messages = computed(() => {
@@ -433,7 +517,8 @@ let historyRequest = 0
 let pageController: AbortController | undefined
 let eventSource: EventSource | undefined
 let recoveryTimer: ReturnType<typeof setTimeout> | undefined
-let pendingDraft: { content: string; requestId: string } | undefined
+let cancelTimer: ReturnType<typeof setTimeout> | undefined
+let pendingDraft: Draft | undefined
 
 // 预览相关
 const previewUrl = ref('')
@@ -514,14 +599,21 @@ const showAppDetail = () => {
 }
 
 // 分页游标原样回传，保留同一秒内的排序。
-async function loadChatHistory(page: ChatPage, { more = false, onlyUserTail = false } = {}) {
+async function loadChatHistory(
+  page: ChatPage,
+  {
+    more = false,
+    onlyUserTail = false,
+    timeout,
+  }: { more?: boolean; onlyUserTail?: boolean; timeout?: number } = {},
+) {
   if (page.signal.aborted || (more && (loadingHistory.value || !historyCursor))) return false
   const requestNumber = ++historyRequest
   loadingHistory.value = true
   try {
     const res = await listAppChatHistory(
       { appId: page.appId, pageSize: HISTORY_PAGE_SIZE, ...(more ? historyCursor : {}) },
-      { signal: page.signal },
+      { signal: page.signal, timeout },
     )
     if (page.signal.aborted || requestNumber !== historyRequest) return false
     if (res.data.code !== 0 || !res.data.data) {
@@ -530,12 +622,15 @@ async function loadChatHistory(page: ChatPage, { more = false, onlyUserTail = fa
 
     const records = res.data.data.records ?? []
     // 活跃任务只补已落库的用户消息，助手结果由终态统一对齐。
-    if (onlyUserTail && records[0]?.messageType !== 'user') return false
+    if (onlyUserTail && records[0]?.messageType !== 'user') return true
     const incoming = records
       .map<Message>((chat, index) => ({
         key: `history:${chat.id ?? `${chat.createTime}:${index}`}`,
         type: chat.messageType === 'user' ? 'user' : 'ai',
-        content: chat.message ?? '',
+        content:
+          chat.processRecord?.outcome === 'cancelled' ? STOPPED_MESSAGE : (chat.message ?? ''),
+        attachments: chat.attachments,
+        process: buildProcessFold(chat.processRecord),
       }))
       .reverse()
 
@@ -579,8 +674,8 @@ function getCurrentPage(): ChatPage | undefined {
   }
 }
 
-async function readActiveTask(page: ChatPage) {
-  const res = await getActiveChatTask(page.appId, page.signal)
+async function readActiveTask(page: ChatPage, timeout?: number) {
+  const res = await getActiveChatTask(page.appId, page.signal, timeout)
   if (res.data.code !== 0) throw new Error(res.data.message || '查询生成任务失败')
   return res.data.data ?? null
 }
@@ -637,10 +732,10 @@ async function fetchAppInfo(page: ChatPage) {
     }
 
     if (latestTask && isRunning(latestTask)) {
-      subscribeTaskStream(page, latestTask.taskId)
+      subscribeTaskStream(page, latestTask.taskId, latestTask)
     } else if (!latestTask && !firstTask && loaded && historyMessages.value.length === 0) {
       const prompt = appInfo.value.initPrompt
-      if (prompt) await submitTask(page, prompt, `init:${page.appId}`, true)
+      if (prompt) await submitTask(page, initialDraft(page, prompt), true)
     }
     scrollToBottom()
   } catch (error) {
@@ -651,6 +746,23 @@ async function fetchAppInfo(page: ChatPage) {
       void restorePreview(page)
       message.error('查询生成任务失败，请刷新后重试')
     }
+  }
+}
+
+function initialDraft(page: ChatPage, prompt: string): Draft {
+  const state = window.history?.state?.initialChatImages
+  const attachments: API.ChatImageAttachment[] = []
+  if (state?.appId === page.appId && Array.isArray(state.attachments)) {
+    for (const value of state.attachments.slice(0, MAX_IMAGES)) {
+      const image = readAttachment(value)
+      if (image && !attachments.some(({ id }) => id === image.id)) attachments.push(image)
+    }
+  }
+  return {
+    content: prompt,
+    requestId: 'init:' + page.appId,
+    orderedImageIds: attachments.map(({ id }) => id),
+    attachments,
   }
 }
 
@@ -673,26 +785,52 @@ function newRequestId() {
 async function sendMessage() {
   const page = getCurrentPage()
   const draft = userInput.value.trim()
-  if (!page || !draft || !isOwner.value || isChatBusy.value) return
+  if (!page || !isOwner.value || isChatBusy.value) return
+  if (imagesUploading.value || imagesFailed.value) {
+    message.warning(imagesUploading.value ? '请等待图片上传完成' : '请重试或移除上传失败的图片')
+    return
+  }
+  const orderedImageIds = readyImageIds.value
+  if (!draft && !orderedImageIds.length) return
 
   let content = draft
   const element = selectedElementInfo.value
   if (element) {
-    content += '\n\n选中元素信息：'
-    if (element.pagePath) content += `\n- 页面路径: ${element.pagePath}`
-    content += `\n- 标签: ${element.tagName.toLowerCase()}\n- 选择器: ${element.selector}`
-    if (element.textContent) content += `\n- 当前内容: ${element.textContent.substring(0, 100)}`
+    if (content) content += '\n\n'
+    content += '选中元素信息：'
+    if (element.pagePath) content += '\n- 页面路径: ' + element.pagePath
+    content += '\n- 标签: ' + element.tagName.toLowerCase() + '\n- 选择器: ' + element.selector
+    if (element.textContent) content += '\n- 当前内容: ' + element.textContent.substring(0, 100)
   }
 
-  if (pendingDraft?.content !== content) pendingDraft = { content, requestId: newRequestId() }
-  await submitTask(page, content, pendingDraft.requestId)
+  if (
+    pendingDraft?.content !== content ||
+    !sameImageOrder(pendingDraft.orderedImageIds, orderedImageIds)
+  ) {
+    pendingDraft = {
+      content,
+      requestId: newRequestId(),
+      orderedImageIds,
+      attachments: readyAttachments.value,
+    }
+  }
+  await submitTask(page, pendingDraft)
 }
 
-async function submitTask(page: ChatPage, content: string, requestId: string, initial = false) {
+async function submitTask(page: ChatPage, draft: Draft, initial = false) {
   submitting.value = true
+  const { content, requestId, orderedImageIds } = draft
+  const inputAtSubmit = userInput.value
+  const imagesAtSubmit = images.value.map(({ key }) => key)
+  const elementAtSubmit = selectedElementInfo.value
   try {
     const res = await createChatTask(
-      { appId: page.appId, message: content, clientRequestId: requestId },
+      {
+        appId: page.appId,
+        message: content,
+        clientRequestId: requestId,
+        ...(orderedImageIds.length ? { imageIds: orderedImageIds } : {}),
+      },
       page.signal,
     )
     if (page.signal.aborted) return
@@ -701,7 +839,6 @@ async function submitTask(page: ChatPage, content: string, requestId: string, in
     if (res.data.code !== 0 || !result) {
       throw new Error(res.data.message || '提交生成任务失败，请重试')
     }
-    if (!initial) pendingDraft = undefined
     if (result.code === 'HISTORY_EXISTS') {
       await loadChatHistory(page)
       void restorePreview(page)
@@ -711,12 +848,25 @@ async function submitTask(page: ChatPage, content: string, requestId: string, in
     if (!result.taskId) throw new Error('服务器未返回生成任务编号')
 
     if (result.conflict) message.info('该应用正在生成')
-    const accepted = !result.reused && !result.conflict
-    if (accepted && !initial) {
-      userInput.value = ''
-      if (selectedElementInfo.value) visualEditor.disableEditMode()
+    if (!result.conflict && !initial && pendingDraft?.requestId === requestId) {
+      pendingDraft = undefined
+      if (
+        userInput.value === inputAtSubmit &&
+        images.value.length === imagesAtSubmit.length &&
+        images.value.every(({ key }, index) => key === imagesAtSubmit[index]) &&
+        selectedElementInfo.value === elementAtSubmit
+      ) {
+        userInput.value = ''
+        clearImages()
+        if (elementAtSubmit) visualEditor.disableEditMode()
+      }
     }
-    subscribeTaskStream(page, result.taskId, accepted ? content : undefined)
+    subscribeTaskStream(
+      page,
+      result.taskId,
+      result,
+      !result.conflict && !result.reused ? draft : undefined,
+    )
   } catch (error) {
     if (!page.signal.aborted) {
       message.error(error instanceof Error ? error.message : '提交生成任务失败，请重试')
@@ -734,20 +884,61 @@ function closeTaskStream() {
   source?.close()
 }
 
-function subscribeTaskStream(page: ChatPage, taskId: string, acceptedMessage?: string) {
+function clearCancellation(task?: TaskSession) {
+  clearTimeout(cancelTimer)
+  cancelTimer = undefined
+  if (task) task.cancelling = false
+}
+
+function setTaskPhase(task: TaskSession, status?: API.ChatTaskStatus) {
+  if (status?.toLowerCase() === 'committing') {
+    task.phase = 'committing'
+    showLiveProcess(task, '正在交付网站')
+  }
+}
+
+function showLiveProcess(task: TaskSession, title = DEFAULT_PROCESS_TITLE) {
+  task.assistant.process = buildProcessFold(null, {
+    items: task.processItems,
+    title: task.phase === 'committing' ? '正在交付网站' : title,
+  })
+}
+
+function subscribeTaskStream(
+  page: ChatPage,
+  taskId: string,
+  snapshot?: { status?: API.ChatTaskStatus; startedAt?: string },
+  accepted?: Draft,
+) {
   if (page.signal.aborted || (liveTask.value?.id === taskId && liveTask.value.running)) return
   closeTaskStream()
+  clearCancellation(liveTask.value)
+  // 首轮没有导航附件时，后端仍可能用创建应用时保存的图片补齐。
+  const awaitingInitialImages =
+    accepted?.requestId === 'init:' + page.appId && !accepted.attachments.length
   liveTask.value = {
     id: taskId,
     running: true,
-    needsUserHistory: acceptedMessage === undefined,
-    optimisticUser:
-      acceptedMessage === undefined
-        ? undefined
-        : { key: `task:${taskId}:user`, type: 'user', content: acceptedMessage },
-    assistant: { key: `task:${taskId}:ai`, type: 'ai', content: '', loading: true, statuses: [] },
+    phase: 'running',
+    cancelling: false,
+    startedAt: (snapshot?.startedAt && Date.parse(snapshot.startedAt)) || Date.now(),
+    processItems: [],
+    needsUserHistory: !accepted || awaitingInitialImages || !!accepted.attachments.length,
+    awaitingInitialImages,
+    optimisticUser: accepted
+      ? {
+          key: 'task:' + taskId + ':user',
+          type: 'user',
+          content: accepted.content,
+          attachments: accepted.attachments,
+        }
+      : undefined,
+    assistant: { key: 'task:' + taskId + ':ai', type: 'ai', content: '' },
   }
-  connectTaskStream(page, liveTask.value)
+  const task = liveTask.value
+  setTaskPhase(task, snapshot?.status)
+  showLiveProcess(task)
+  connectTaskStream(page, task)
   scrollToBottom()
 }
 
@@ -761,24 +952,26 @@ function isNewEventId(id: string, previous?: string) {
   return time > 0n || (time === 0n && BigInt(next[2]!) > BigInt(last[2]!))
 }
 
-const statusLabels = {
-  tool_running: '正在调用工具',
-  tool_completed: '工具调用完成',
-  tool_failed: '工具调用失败',
-  building: '正在构建网站',
-  repairing: '正在修复并重新构建',
-  committing: '正在交付网站',
+function taskIsCurrent(page: ChatPage, task: TaskSession) {
+  return !page.signal.aborted && liveTask.value === task && task.running
 }
 
-function formatTaskStatus(status: API.ChatTaskStatusEvent) {
-  if (status.phase === 'resync_required') return ''
-  const label = statusLabels[status.phase]
-  const tool = status.toolName ? ` · ${status.toolName}` : ''
-  const attempt =
-    status.attempt && (status.phase === 'building' || status.phase === 'repairing')
-      ? `（第 ${status.attempt} 次）`
-      : ''
-  return `${label}${tool}${attempt}${status.message ? `：${status.message}` : ''}`
+async function syncTaskUser(page: ChatPage, task: TaskSession, timeout?: number) {
+  const loaded = await loadChatHistory(page, { onlyUserTail: true, timeout })
+  if (!loaded || !taskIsCurrent(page, task)) return loaded
+  const latest = historyMessages.value[historyMessages.value.length - 1]
+  const optimistic = task.optimisticUser
+  if (latest?.type === 'user' && optimistic) {
+    const expected = optimistic.attachments?.map(({ id }) => id) ?? []
+    const actual = latest.attachments?.map(({ id }) => id) ?? []
+    const matches = expected.length
+      ? sameImageOrder(expected, actual)
+      : latest.content === optimistic.content && (task.awaitingInitialImages || !actual.length)
+    if (matches) {
+      task.optimisticUser = undefined
+    }
+  }
+  return loaded
 }
 
 function connectTaskStream(page: ChatPage, task: TaskSession) {
@@ -803,15 +996,15 @@ function connectTaskStream(page: ChatPage, task: TaskSession) {
       if (payload?.taskId !== task.id) return
 
       if (name === 'status' && payload.phase === 'resync_required') {
-        // 回源提示可以使用合成 ID，先处理提示，再判断普通事件是否重复。
+        // 回源提示可能使用合成 ID，须先于普通事件去重。
         closeTaskStream()
         const hadCursor = Boolean(task.lastEventId)
         task.lastEventId = undefined
         task.assistant.content = ''
-        task.assistant.statuses = []
-        task.assistant.loading = true
-        if (hadCursor) void recoverTask(page, task, true)
-        else scheduleTaskRecovery(page, task, true)
+        task.processItems = []
+        showLiveProcess(task)
+        if (hadCursor) void recoverTask(page, task)
+        else scheduleTaskRecovery(page, task)
         return
       }
 
@@ -819,7 +1012,7 @@ function connectTaskStream(page: ChatPage, task: TaskSession) {
       task.lastEventId = event.lastEventId
       if (task.needsUserHistory && (name === 'message' || name === 'status')) {
         task.needsUserHistory = false
-        void loadChatHistory(page, { onlyUserTail: true }).then(scrollToBottom)
+        void syncTaskUser(page, task).then(scrollToBottom)
       }
       apply(payload, event.lastEventId)
       scrollToBottom()
@@ -827,96 +1020,194 @@ function connectTaskStream(page: ChatPage, task: TaskSession) {
   }
 
   listen<API.ChatTaskMessageEvent>('message', (payload) => {
-    if (typeof payload.d === 'string') {
-      task.assistant.content += payload.d
-      task.assistant.loading = false
-    }
+    if (typeof payload.d === 'string') task.assistant.content += payload.d
   })
   listen<API.ChatTaskStatusEvent>('status', (payload, id) => {
-    task.assistant.statuses?.push({ id, text: formatTaskStatus(payload) })
-    task.assistant.loading = false
-  })
-  listen<API.ChatTaskDoneEvent>('done', (payload) => {
-    if (payload.status === 'success') void finishTask(page, task, { previewTaskId: task.id })
-  })
-  listen<API.ChatTaskErrorEvent>('business-error', (payload) => {
-    if (payload.status === 'failed') {
-      void finishTask(page, task, { error: payload.message || '生成过程中出现错误' })
+    if (payload.phase === 'committing') setTaskPhase(task, 'committing')
+    else {
+      const title = applyProcessStatus(task.processItems, payload, id)
+      if (title) showLiveProcess(task, title)
     }
   })
+  const terminalEvents = {
+    done: 'success',
+    'business-error': 'failed',
+    cancelled: 'cancelled',
+  } as const
+  for (const [event, status] of Object.entries(terminalEvents)) {
+    listen<API.ChatTaskTerminalEvent>(event, (payload) => {
+      if (payload.status === status) {
+        void finishTask(page, task, {
+          terminal: payload,
+          previewTaskId: status === 'success' ? task.id : undefined,
+          error: status === 'failed' ? payload.message || '生成过程中出现错误' : undefined,
+        })
+      }
+    })
+  }
 
+  source.onopen = () => {
+    if (eventSource === source) {
+      clearTimeout(recoveryTimer)
+      recoveryTimer = undefined
+    }
+  }
   source.onerror = () => {
-    // CONNECTING 时由浏览器带 Last-Event-ID 自动重连，保留当前气泡和游标。
-    if (eventSource !== source || source.readyState !== EventSource.CLOSED) return
-    closeTaskStream()
-    scheduleTaskRecovery(page, task, false)
+    if (eventSource !== source) return
+    // 短暂断开先交给浏览器续接，持续断开再回源核对。
+    scheduleTaskRecovery(page, task)
   }
 }
 
-function scheduleTaskRecovery(page: ChatPage, task: TaskSession, reloadHistory: boolean) {
-  recoveryTimer = setTimeout(() => void recoverTask(page, task, reloadHistory), TASK_RECOVERY_DELAY)
+function scheduleTaskRecovery(page: ChatPage, task: TaskSession) {
+  if (recoveryTimer !== undefined) return
+  recoveryTimer = setTimeout(() => {
+    closeTaskStream()
+    void recoverTask(page, task)
+  }, TASK_RECOVERY_DELAY)
 }
 
-async function recoverTask(page: ChatPage, task: TaskSession, reloadHistory: boolean) {
+async function recoverTask(page: ChatPage, task: TaskSession) {
+  if (!taskIsCurrent(page, task)) return
   try {
-    if (reloadHistory) {
-      const loaded = await loadChatHistory(page, { onlyUserTail: true })
-      const newest = historyMessages.value[historyMessages.value.length - 1]
-      if (loaded && newest?.content === task.optimisticUser?.content) {
-        task.optimisticUser = undefined
-      }
-    }
-    if (page.signal.aborted || liveTask.value !== task) return
-
     const latest = await readActiveTask(page)
-    if (page.signal.aborted || liveTask.value !== task) return
-    if (latest?.taskId === task.id && !latest.resultCommitted && !isRunning(latest)) {
-      scheduleTaskRecovery(page, task, reloadHistory)
-      return
-    }
-    if (latest && isRunning(latest)) {
-      if (latest.taskId !== task.id) {
-        await loadChatHistory(page, { onlyUserTail: true })
-        if (!page.signal.aborted) subscribeTaskStream(page, latest.taskId)
-      } else if (latest.streamAvailable) {
-        connectTaskStream(page, task)
-      } else {
-        scheduleTaskRecovery(page, task, false)
-      }
-    } else {
-      await finishTask(page, task, {
-        previewTaskId: latest && isSuccessful(latest) ? latest.taskId : undefined,
-      })
-    }
+    if (!taskIsCurrent(page, task)) return
+    const stillRunning = await applyTaskSnapshot(page, task, latest)
+    if (!stillRunning || !taskIsCurrent(page, task)) return
+    await syncTaskUser(page, task)
+    if (!taskIsCurrent(page, task) || eventSource) return
+    if (latest?.streamAvailable) connectTaskStream(page, task)
+    else scheduleTaskRecovery(page, task)
   } catch (error) {
-    if (!page.signal.aborted && liveTask.value === task) {
+    if (taskIsCurrent(page, task)) {
       console.error('恢复生成任务事件流失败：', error)
-      scheduleTaskRecovery(page, task, reloadHistory)
+      scheduleTaskRecovery(page, task)
     }
+  }
+}
+
+async function applyTaskSnapshot(
+  page: ChatPage,
+  task: TaskSession,
+  latest: API.ActiveChatTask | null,
+  timeout?: number,
+) {
+  if (latest?.taskId === task.id && (isRunning(latest) || !latest.resultCommitted)) {
+    setTaskPhase(task, latest.status)
+    return true
+  }
+  await finishTask(page, task, {
+    previewTaskId: latest && isSuccessful(latest) ? latest.taskId : undefined,
+    cancelled: latest?.taskId === task.id && latest.status === 'cancelled',
+    timeout,
+  })
+  if (latest && isRunning(latest) && !page.signal.aborted) {
+    subscribeTaskStream(page, latest.taskId, latest)
+  }
+  return false
+}
+
+async function stopGeneration() {
+  const page = getCurrentPage()
+  const task = liveTask.value
+  if (!page || !isOwner.value || !task?.running || task.cancelling || task.phase === 'committing')
+    return
+
+  task.cancelling = true
+  try {
+    const { data } = await cancelChatTask(task.id, page.signal)
+    if (!taskIsCurrent(page, task)) return
+    const result = data.data
+    if (result?.code === 'TASK_COMMITTING' || result?.status === 'committing') {
+      setTaskPhase(task, 'committing')
+    }
+    if (
+      data.code !== 0 ||
+      result?.code === 'TASK_COMMITTING' ||
+      result?.code === 'TASK_ALREADY_FINISHED'
+    ) {
+      throw new Error(result?.message || data.message || '无法停止生成，请重试')
+    }
+    cancelTimer = setTimeout(() => void confirmCancellation(page, task), CANCEL_CONFIRM_DELAY)
+  } catch (error) {
+    if (!taskIsCurrent(page, task)) return
+    const data = isAxiosError<API.ChatTaskResponse<API.CancelChatTaskResult>>(error)
+      ? error.response?.data
+      : undefined
+    if (data?.data?.code === 'TASK_COMMITTING' || data?.data?.status === 'committing') {
+      setTaskPhase(task, 'committing')
+    }
+    clearCancellation(task)
+    message.warning(
+      data?.data?.message ||
+        data?.message ||
+        (error instanceof Error ? error.message : '停止请求失败，请重试'),
+    )
+  }
+}
+
+async function confirmCancellation(page: ChatPage, task: TaskSession) {
+  if (!taskIsCurrent(page, task)) return
+  try {
+    const latest = await readActiveTask(page, CANCEL_READ_TIMEOUT)
+    if (!taskIsCurrent(page, task)) return
+    const stillRunning = await applyTaskSnapshot(page, task, latest, CANCEL_READ_TIMEOUT)
+    if (!stillRunning || !taskIsCurrent(page, task)) return
+    const loaded = await syncTaskUser(page, task, CANCEL_READ_TIMEOUT)
+    if (!taskIsCurrent(page, task)) return
+    if (!loaded) throw new Error('核对历史失败')
+    if (task.phase === 'running') message.warning('生成仍在运行，可以重试停止')
+  } catch {
+    if (taskIsCurrent(page, task)) message.warning('取消状态待确认，请重试或刷新')
+  } finally {
+    if (taskIsCurrent(page, task)) clearCancellation(task)
   }
 }
 
 async function finishTask(
   page: ChatPage,
   task: TaskSession,
-  result: { previewTaskId?: string; error?: string },
+  result: {
+    previewTaskId?: string
+    error?: string
+    terminal?: API.ChatTaskTerminalEvent
+    cancelled?: boolean
+    timeout?: number
+  },
 ) {
-  const { previewTaskId, error } = result
+  if (!taskIsCurrent(page, task)) return
+  const { previewTaskId, error, terminal, timeout } = result
+  const cancelled = result.cancelled || terminal?.status === 'cancelled'
   closeTaskStream()
+  clearCancellation(task)
   task.running = false
-  task.assistant.loading = false
+  if (cancelled) task.assistant.content = STOPPED_MESSAGE
   task.assistant.error = error
+  task.assistant.buildResult = terminal?.buildResult
+  task.assistant.process = buildProcessFold(terminal?.processRecord)
+  if (terminal && terminal.processRecord === undefined && task.processItems.length) {
+    // 兼容没有终态记录的旧流，历史随后有权替换这份临时记录。
+    const finishedAt = Date.now()
+    task.assistant.process = buildProcessFold({
+      version: 1,
+      startedAt: new Date(task.startedAt).toISOString(),
+      finishedAt: new Date(finishedAt).toISOString(),
+      durationMs: finishedAt - task.startedAt,
+      outcome: terminal.status,
+      items: task.processItems,
+    })
+  }
   checkingTask.value = true
-  if (previewTaskId) updatePreview(previewTaskId)
+  if (previewTaskId && !cancelled) updatePreview(previewTaskId)
 
-  const loaded = await loadChatHistory(page)
-  if (page.signal.aborted) return
-  if (loaded) {
-    const latestMessage = historyMessages.value[historyMessages.value.length - 1]
-    if (error && latestMessage?.type === 'ai' && !latestMessage.content.includes(error)) {
-      latestMessage.error = error
-    }
+  const loaded = await loadChatHistory(page, { timeout })
+  if (page.signal.aborted || liveTask.value !== task) return
+  const latest = historyMessages.value[historyMessages.value.length - 1]
+  if (loaded && latest?.type === 'ai') {
+    if (error && !latest.content.includes(error)) latest.error = error
     liveTask.value = undefined
+  } else if (cancelled && timeout && !loaded) {
+    message.warning('生成已停止，暂时无法同步对话历史')
   }
   checkingTask.value = false
   scrollToBottom()
@@ -925,15 +1216,16 @@ async function finishTask(
 function makePreviewUrl(taskId?: string) {
   const codeGenType = appInfo.value?.codeGenType || CodeGenTypeEnum.HTML
   const url = getStaticPreviewUrl(codeGenType, appId.value)
-  return taskId ? `${url}?${new URLSearchParams({ task: taskId })}` : url
+  return url && taskId ? `${url}?${new URLSearchParams({ task: taskId })}` : url
 }
 
 async function restorePreview(page: ChatPage) {
   if (page.signal.aborted || previewUrl.value) return
   const url = makePreviewUrl()
+  if (!url) return
   try {
     const response = await fetch(url, {
-      credentials: 'include',
+      credentials: 'omit',
       cache: 'no-store',
       signal: page.signal,
     })
@@ -1174,6 +1466,8 @@ watch(
   async (id) => {
     pageController?.abort()
     closeTaskStream()
+    clearCancellation()
+    clearImages()
     pageController = new AbortController()
     appId.value = typeof id === 'string' ? id : ''
     appInfo.value = undefined
@@ -1223,6 +1517,7 @@ onMounted(() => {
 onUnmounted(() => {
   pageController?.abort()
   closeTaskStream()
+  clearCancellation()
   visualEditor.disconnect()
   workspaceObserver?.disconnect()
   dismissDeployNotice()

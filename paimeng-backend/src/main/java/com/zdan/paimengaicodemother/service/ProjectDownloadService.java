@@ -16,5 +16,5 @@ public interface ProjectDownloadService {
      * @param downloadFileName
      * @param response
      */
-    void downloadProjectAsZip(String projectPath, String downloadFileName, HttpServletResponse response);
+    void downloadProjectAsZip(long appId, String projectPath, String downloadFileName, HttpServletResponse response);
 }

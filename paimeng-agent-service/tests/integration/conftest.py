@@ -29,12 +29,14 @@ def postgres_schemas():
             for name in (target, source):
                 admin.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(name)))
             admin.execute(sql.SQL("SET search_path TO {}").format(sql.Identifier(target)))
-            ddl = (SQL_ROOT / "02_init_python_history_db.sql").read_text(encoding="utf-8")
-            admin.execute(ddl)
-            admin.execute(ddl)
-            generation_ddl = (SQL_ROOT / "04_python_generation_history.sql").read_text(encoding="utf-8")
-            admin.execute(generation_ddl)
-            admin.execute(generation_ddl)
+            for filename in (
+                "02_init_python_history_db.sql",
+                "04_python_generation_history.sql",
+                "05_python_process_and_attachments.sql",
+            ):
+                ddl = (SQL_ROOT / filename).read_text(encoding="utf-8")
+                admin.execute(ddl)
+                admin.execute(ddl)
             yield dsn, target, source
         finally:
             for name in (target, source):

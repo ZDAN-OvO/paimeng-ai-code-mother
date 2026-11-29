@@ -26,6 +26,20 @@ services:
       timeout: 3s
       retries: 20
 
+  searxng:
+    image: searxng/searxng:2026.11.28-d96f0ec9b
+    environment:
+      FORCE_OWNERSHIP: "false"
+    ports:
+      - "127.0.0.1:${PAIMENG_SEARXNG_HOST_PORT:-8888}:8080"
+    volumes:
+      - ./searxng/settings.yml:/etc/searxng/settings.yml:ro
+    healthcheck:
+      test: ["CMD", "/usr/local/searxng/.venv/bin/python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=2).close()"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
 volumes:
   postgres-data:
   redis-data:

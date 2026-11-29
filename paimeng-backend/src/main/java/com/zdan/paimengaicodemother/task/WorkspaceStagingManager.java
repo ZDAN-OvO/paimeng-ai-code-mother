@@ -1,7 +1,9 @@
 package com.zdan.paimengaicodemother.task;
 
 import com.zdan.paimengaicodemother.ai.enums.CodeGenTypeEnum;
+import com.zdan.paimengaicodemother.config.ChatImageProperties;
 import com.zdan.paimengaicodemother.config.WorkspaceProperties;
+import com.zdan.paimengaicodemother.utils.SensitiveImageReferences;
 import java.io.IOException;
 import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
@@ -11,15 +13,28 @@ import java.nio.file.Path;
 import java.nio.file.SimpleFileVisitor;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.BasicFileAttributes;
+import java.util.Locale;
+import java.util.Set;
 import java.util.UUID;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
 @Component
 public class WorkspaceStagingManager {
+    private static final Set<String> TEXT_ARTIFACTS = Set.of(
+            "html", "htm", "css", "js", "mjs", "cjs", "ts", "jsx", "tsx", "vue", "svelte",
+            "json", "map", "svg", "xml", "txt", "md", "yaml", "yml");
     private final WorkspaceProperties workspace;
+    private final SensitiveImageReferences sensitiveImages;
 
     public WorkspaceStagingManager(WorkspaceProperties workspace) {
+        this(workspace, new ChatImageProperties("", 900));
+    }
+
+    @Autowired
+    public WorkspaceStagingManager(WorkspaceProperties workspace, ChatImageProperties images) {
         this.workspace = workspace;
+        this.sensitiveImages = new SensitiveImageReferences(images.privateBucket());
     }
 
     Paths paths(long appId, String type, UUID taskId) {
@@ -43,10 +58,27 @@ public class WorkspaceStagingManager {
     boolean verifyCandidate(GenerationTask task) throws IOException {
         Paths paths = checkLayout(task);
         verifyProject(paths.staging(), task.codeGenType());
+        verifyNoPrivateImages(paths.staging());
         if (directory(paths.backup())) {
             throw new IOException("交付备份目录已存在");
         }
         return directory(paths.current());
+    }
+
+    private void verifyNoPrivateImages(Path project) throws IOException {
+        try (var files = Files.walk(project)) {
+            var entries = files.iterator();
+            while (entries.hasNext()) {
+                Path file = entries.next();
+                String name = file.getFileName().toString();
+                int dot = name.lastIndexOf('.');
+                if (dot >= 0 && TEXT_ARTIFACTS.contains(name.substring(dot + 1).toLowerCase(Locale.ROOT))
+                        && Files.isRegularFile(file)) {
+                    require(Files.size(file) <= 16 * 1024 * 1024, "产物文本文件超过校验上限");
+                    require(!sensitiveImages.contains(Files.readString(file)), "产物包含私有图片地址");
+                }
+            }
+        }
     }
 
     /**

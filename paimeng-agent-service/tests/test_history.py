@@ -53,7 +53,7 @@ async def test_cache_append_failure_preserves_committed_message(service, make_me
     service.memory.append.side_effect = ConnectionError
 
     assert await service.append(123, 456, "ai", message.message, 789) == message
-    service.repository.append.assert_awaited_once_with(123, 456, "ai", message.message, 789)
+    service.repository.append.assert_awaited_once_with(123, 456, "ai", message.message, 789, attachments=None)
     service.memory.append.assert_awaited_once_with(123, 1, 2, message)
 
 

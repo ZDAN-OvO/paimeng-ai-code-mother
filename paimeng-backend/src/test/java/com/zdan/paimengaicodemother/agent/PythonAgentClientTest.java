@@ -6,22 +6,33 @@ import com.sun.net.httpserver.HttpServer;
 import com.zdan.paimengaicodemother.config.JsonConfig;
 import com.zdan.paimengaicodemother.controller.ChatHistoryController;
 import com.zdan.paimengaicodemother.model.dto.chathistory.ChatHistoryQueryRequest;
+import com.zdan.paimengaicodemother.model.vo.ChatImageVO;
 import com.zdan.paimengaicodemother.model.entity.App;
 import com.zdan.paimengaicodemother.model.entity.User;
 import com.zdan.paimengaicodemother.service.AppService;
 import com.zdan.paimengaicodemother.service.UserService;
 import com.zdan.paimengaicodemother.service.impl.ChatHistoryServiceImpl;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.net.InetSocketAddress;
+import java.net.ServerSocket;
+import java.net.SocketException;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.springframework.http.MediaType;
 import org.springframework.http.converter.json.Jackson2ObjectMapperBuilder;
 import org.springframework.http.converter.json.MappingJackson2HttpMessageConverter;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
@@ -32,6 +43,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 
 class PythonAgentClientTest {
     private static final String TOKEN = "test-token";
@@ -39,6 +51,10 @@ class PythonAgentClientTest {
     private static final long USER = 1900000000000000002L;
     private static final String TIME = "2026-11-25T21:32:00";
     private static final String TASK = "4caf46cc-6873-42f5-b11c-f9aeeca1af68";
+    private static final String PROCESS = """
+            {"version":1,"startedAt":"2026-11-25T12:31:58Z","finishedAt":"2026-11-25T12:32:00Z",
+             "durationMs":2000,"outcome":"success","items":[{"id":"reply-1","kind":"reply","text":"先查看页面"}]}
+            """;
 
     private final ObjectMapper mapper = new JsonConfig().jacksonObjectMapper(new Jackson2ObjectMapperBuilder());
     private HttpServer server;
@@ -66,8 +82,8 @@ class PythonAgentClientTest {
             long id = query.contains("lastId") ? APP - 2 : APP - 1;
             respond(exchange, 200, """
                     {"records":[{"id":"%d","appId":"%d","userId":"%d","messageType":"ai","message":"正文",
-                    "createTime":"%s","updateTime":"%s","isDelete":0}],"totalRow":2}
-                    """.formatted(id, APP, USER, TIME, TIME));
+                    "createTime":"%s","updateTime":"%s","isDelete":0%s}],"totalRow":2}
+                    """.formatted(id, APP, USER, TIME, TIME, query.contains("lastId") ? "" : ",\"processRecord\":" + PROCESS));
         });
 
         AppService apps = mock(AppService.class);
@@ -86,14 +102,32 @@ class PythonAgentClientTest {
         assertThat(first.path("createTime").textValue()).isEqualTo(TIME);
         assertThat(first.path("appId").textValue()).isEqualTo(Long.toString(APP));
         assertThat(first.path("userId").textValue()).isEqualTo(Long.toString(USER));
+        assertThat(first.path("processRecord")).isEqualTo(mapper.readTree(PROCESS));
 
         var second = mapper.readTree(mvc.perform(get("/chatHistory/app/{id}", APP)
                         .param("pageSize", "1").param("lastId", first.path("id").textValue())
                         .param("lastCreateTime", first.path("createTime").textValue()))
                 .andReturn().getResponse().getContentAsByteArray()).at("/data/records/0");
         assertThat(second.path("id").textValue()).isEqualTo(Long.toString(APP - 2));
+        assertThat(second.path("processRecord").isNull()).isTrue();
         assertThat(received).containsExactly("pageSize=1",
                 "pageSize=1&lastCreateTime=" + TIME + "&lastId=" + (APP - 1));
+    }
+
+    @Test
+    void adminHistoryReturnsStructuredAndLegacyRecordsWithoutChangingTheProcess() throws Exception {
+        server.createContext("/internal/v1/admin/messages/page", exchange -> respond(exchange, 200,
+                "{\"records\":[{\"message\":\"摘要\",\"processRecord\":" + PROCESS
+                        + "},{\"message\":\"旧消息\",\"processRecord\":null}],\"totalRow\":2}"));
+        var mvc = MockMvcBuilders.standaloneSetup(new ChatHistoryController(
+                        new ChatHistoryServiceImpl(mock(AppService.class), client), mock(UserService.class)))
+                .setMessageConverters(new MappingJackson2HttpMessageConverter(mapper)).build();
+
+        var records = mapper.readTree(mvc.perform(post("/chatHistory/admin/list/page/vo")
+                        .contentType(MediaType.APPLICATION_JSON).content("{\"pageNum\":1,\"pageSize\":10}"))
+                .andReturn().getResponse().getContentAsByteArray()).at("/data/records");
+        assertThat(records.get(0).path("processRecord")).isEqualTo(mapper.readTree(PROCESS));
+        assertThat(records.get(1).path("processRecord").isNull()).isTrue();
     }
 
     @Test
@@ -137,28 +171,126 @@ class PythonAgentClientTest {
         client.registerFailedGeneration(APP, TASK, Long.toString(USER), "原始内容");
         assertThat(mapper.readTree(registered.get()).path("taskId").textValue()).isEqualTo(TASK);
         assertThat(mapper.readTree(registered.get()).path("messageType").textValue()).isEqualTo("user");
+        var image = new ChatImageVO(APP, ChatImageVO.contentUrl(APP), "image/png", 75, 2, 2);
+        client.registerFailedGeneration(APP, TASK, Long.toString(USER), "原始内容", List.of(image));
+        var attachment = mapper.readTree(registered.get()).at("/attachments/0");
+        assertThat(attachment.path("id").textValue()).isEqualTo(Long.toString(APP));
+        assertThat(attachment.path("url").textValue()).isEqualTo(ChatImageVO.contentUrl(APP));
+        assertThat(registered.get()).doesNotContain("inputImageUrl", "executionToken");
 
         var build = mapper.readTree("{\"ok\":true}");
-        client.commitResult(APP, new PythonAgentClient.CommitResult(TASK, "success", "中文", build));
-        assertThat(mapper.readTree(committed.get()).path("buildResult")).isEqualTo(build);
-        client.commitResult(APP, new PythonAgentClient.CommitResult(TASK, "failed", "", null));
+        var process = mapper.readTree(PROCESS);
+        client.commitResult(APP, new PythonAgentClient.CommitResult(TASK, "success", "中文", build, process));
+        var posted = mapper.readTree(committed.get());
+        assertThat(posted.path("buildResult")).isEqualTo(build);
+        assertThat(posted.path("processRecord")).isEqualTo(process);
+        client.commitResult(APP, new PythonAgentClient.CommitResult(TASK, "failed", "", null, null));
         assertThat(mapper.readTree(committed.get()).path("buildResult").isNull()).isTrue();
+        assertThat(mapper.readTree(committed.get()).path("processRecord").isNull()).isTrue();
     }
 
     @Test
-    void parsesMultilineSseAndDistinguishesAbruptEofFromCandidateResult() {
-        var reply = new AtomicReference<>(": keepalive\r\nevent: delta\r\ndata: {\"text\":\r\n"
-                + "data: \"  中文  \"}\r\n\r\nevent: completed\r\ndata: {\"content\":\"  中文  \"}\r\n\r\n");
+    void parsesProcessReplyAndMultilineSseAndDistinguishesAbruptEofFromCandidateResult() throws Exception {
+        var reply = new AtomicReference<>(": keepalive\r\nevent: process_reply\r\n"
+                + "data: {\"itemId\":\"reply-1\",\"text\":\"先查看页面\"}\r\n\r\n"
+                + "event: delta\r\ndata: {\"text\":\r\ndata: \"  中文  \"}\r\n\r\n"
+                + "event: completed\r\ndata: {\"content\":\"  中文  \","
+                + "\"processRecord\":" + mapper.writeValueAsString(mapper.readTree(PROCESS)) + "}\r\n\r\n");
         server.createContext("/internal/v1/generation/runs", exchange -> respond(exchange, 200, reply.get()));
 
         var request = new PythonAgentClient.GenerationRequest(Long.toString(APP), Long.toString(USER), TASK, "html", "prompt");
         var events = new ArrayList<PythonAgentClient.GenerationEvent>();
         client.generate(request, events::add);
-        assertThat(events).extracting(PythonAgentClient.GenerationEvent::type).containsExactly("delta", "completed");
-        assertThat(events.getFirst().data().path("text").asText()).isEqualTo("  中文  ");
+        assertThat(events).extracting(PythonAgentClient.GenerationEvent::type)
+                .containsExactly("process_reply", "delta", "completed");
+        assertThat(events.getFirst().data().path("itemId").asText()).isEqualTo("reply-1");
+        assertThat(events.get(1).data().path("text").asText()).isEqualTo("  中文  ");
+        assertThat(events.getLast().data().path("processRecord")).isEqualTo(mapper.readTree(PROCESS));
         reply.set("event: delta\ndata: {\"text\":\"unfinished\"}\n\n");
         assertThatThrownBy(() -> client.generate(request, events::add))
                 .isInstanceOf(PythonAgentClient.AgentException.class).hasMessageContaining("关闭");
+    }
+
+    @Test
+    void cancellationCallsOnlyTheTaskScopedPythonEndpointAndRejectsUnknownStatuses() {
+        var reply = new AtomicReference<>("pending");
+        var request = new AtomicReference<List<String>>();
+        server.createContext("/internal/v1/generation/runs/" + TASK + "/cancel", exchange -> {
+            request.set(List.of(exchange.getRequestMethod(), exchange.getRequestHeaders().getFirst("X-Internal-Token")));
+            respond(exchange, 200, "{\"status\":\"" + reply.get() + "\"}");
+        });
+        assertThat(client.cancelGeneration(TASK)).isEqualTo(PythonAgentClient.CancelStatus.PENDING);
+        assertThat(request.get()).containsExactly("POST", TOKEN);
+        reply.set("stopped");
+        assertThat(client.cancelGeneration(TASK)).isEqualTo(PythonAgentClient.CancelStatus.STOPPED);
+        reply.set("unknown");
+        assertThatThrownBy(() -> client.cancelGeneration(TASK)).isInstanceOf(PythonAgentClient.AgentException.class);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void closesTheActualHttpConnectionBeforeOrAfterResponseHeaders(boolean headersSent) throws Exception {
+        try (var socketServer = new ServerSocket(0, 1, java.net.InetAddress.getByName("127.0.0.1"));
+             ExecutorService callers = Executors.newVirtualThreadPerTaskExecutor()) {
+            var requestArrived = new CountDownLatch(1);
+            var frameArrived = new CountDownLatch(1);
+            var peerClosed = callers.submit(() -> {
+                try (var socket = socketServer.accept()) {
+                    socket.setSoTimeout(5000);
+                    var input = socket.getInputStream();
+                    var headers = new ByteArrayOutputStream();
+                    for (int next; (next = input.read()) != -1; ) {
+                        headers.write(next);
+                        if (headers.toString(StandardCharsets.US_ASCII).endsWith("\r\n\r\n")) {
+                            break;
+                        }
+                    }
+                    int length = headers.toString(StandardCharsets.US_ASCII).lines()
+                            .filter(line -> line.toLowerCase(java.util.Locale.ROOT).startsWith("content-length:"))
+                            .mapToInt(line -> Integer.parseInt(line.substring("content-length:".length()).trim()))
+                            .findFirst().orElseThrow();
+                    assertThat(input.readNBytes(length)).hasSize(length);
+                    if (headersSent) {
+                        byte[] frame = "event: process_reply\ndata: {}\n\n".getBytes(StandardCharsets.US_ASCII);
+                        String prefix = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+                                + "Transfer-Encoding: chunked\r\n\r\n" + Integer.toHexString(frame.length) + "\r\n";
+                        var output = socket.getOutputStream();
+                        output.write(prefix.getBytes(StandardCharsets.US_ASCII));
+                        output.write(frame);
+                        output.write("\r\n".getBytes(StandardCharsets.US_ASCII));
+                        output.flush();
+                    }
+                    requestArrived.countDown();
+                    try {
+                        assertThat(input.read()).isEqualTo(-1);
+                    } catch (SocketException closed) {
+                        // Windows 也可能把对端关流报告为连接重置。
+                    }
+                    return System.nanoTime();
+                }
+            });
+
+            var rawClient = new PythonAgentClient(new AgentServiceProperties(
+                    URI.create("http://127.0.0.1:" + socketServer.getLocalPort()), TOKEN), mapper);
+            var request = new PythonAgentClient.GenerationRequest(Long.toString(APP), Long.toString(USER),
+                    TASK, "html", "test");
+            try (var active = new PythonAgentClient.ActiveRun()) {
+                var readerClosed = callers.submit(() -> {
+                    assertThatThrownBy(() -> rawClient.generate(request, active, frame -> frameArrived.countDown()))
+                            .isInstanceOf(PythonAgentClient.AgentException.class);
+                    return System.nanoTime();
+                });
+                assertThat(requestArrived.await(5, TimeUnit.SECONDS)).isTrue();
+                if (headersSent) {
+                    assertThat(frameArrived.await(5, TimeUnit.SECONDS)).isTrue();
+                }
+                long started = System.nanoTime();
+                active.close();
+                long latestClose = Math.max(readerClosed.get(1, TimeUnit.SECONDS),
+                        peerClosed.get(1, TimeUnit.SECONDS));
+                assertThat(latestClose - started).isBetween(0L, TimeUnit.SECONDS.toNanos(1));
+            }
+        }
     }
 
     private static void respond(HttpExchange exchange, int status, String content) throws IOException {

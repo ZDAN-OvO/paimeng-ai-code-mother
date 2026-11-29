@@ -21,6 +21,26 @@ class Settings(BaseSettings):
     paimeng_workspace_root: Path | None = None
     generation_context_tokens: int = Field(default=16_000, ge=1_000)
     internal_api_token: SecretStr
+    java_backend_base_url: str = Field(default="http://localhost:8123/api", min_length=1)
+    cos_private_client_bucket: str | None = None
+    searxng_base_url: str | None = "http://127.0.0.1:8888"
+    pexels_api_key: SecretStr | None = None
+    external_tool_timeout_seconds: float = Field(default=10.0, gt=0, allow_inf_nan=False)
+    web_fetch_max_bytes: int = Field(default=2_000_000, gt=0, le=2_000_000)
+    web_fetch_max_chars: int = Field(default=8_000, gt=0, le=8_000)
+
+    @field_validator("searxng_base_url")
+    @classmethod
+    def normalize_searxng_url(cls, value: str | None) -> str | None:
+        return (value or "").strip() or None
+
+    @field_validator("pexels_api_key")
+    @classmethod
+    def normalize_pexels_key(cls, value: SecretStr | None) -> SecretStr | None:
+        if value is None:
+            return None
+        key = value.get_secret_value().strip()
+        return SecretStr(key) if key else None
 
     @field_validator("python_pg_password", "model_api_key", "internal_api_token")
     @classmethod

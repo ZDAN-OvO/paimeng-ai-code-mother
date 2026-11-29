@@ -1,10 +1,13 @@
 package com.zdan.paimengaicodemother.task;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.List;
 import java.util.UUID;
+import java.util.function.Consumer;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.data.domain.Range;
@@ -16,6 +19,8 @@ import org.springframework.data.redis.connection.stream.StreamReadOptions;
 import org.springframework.data.redis.core.StreamOperations;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.script.DefaultRedisScript;
+import org.springframework.data.redis.listener.ChannelTopic;
+import org.springframework.data.redis.listener.RedisMessageListenerContainer;
 import org.springframework.stereotype.Service;
 
 @Service
@@ -48,6 +53,13 @@ public class TaskEventStreamService {
                 redis.call('PSETEX', KEYS[4], ARGV[5], id)
                 redis.call('PEXPIRE', KEYS[3], ARGV[5])
             end
+            return 1
+            """);
+    private static final DefaultRedisScript<Long> APPEND_PERSISTED_TERMINAL = script("""
+            if redis.call('EXISTS', KEYS[2]) ~= 0 then return 1 end
+            local id = redis.call('XADD', KEYS[1], '*', 'event', ARGV[1], 'data', ARGV[2])
+            redis.call('PSETEX', KEYS[2], ARGV[3], id)
+            redis.call('PEXPIRE', KEYS[1], ARGV[3])
             return 1
             """);
     private static final DefaultRedisScript<Long> RELEASE = script("""
@@ -85,6 +97,10 @@ public class TaskEventStreamService {
                 lease.token(), Long.toString(ttl.toMillis())) == 1;
     }
 
+    public boolean authorize(long appId, UUID taskId, String token) {
+        return token != null && !token.isBlank() && renew(new Lease(appId, taskId, token));
+    }
+
     Duration renewalInterval() {
         return ttl.dividedBy(3);
     }
@@ -104,6 +120,49 @@ public class TaskEventStreamService {
         }
     }
 
+    void appendPersistedTerminal(GenerationTask task, Object payload) {
+        if (!task.resultCommitted() || task.commitPayload() == null) {
+            throw new IllegalArgumentException("任务终态尚未持久化");
+        }
+        String type = switch (task.status()) {
+            case SUCCEEDED -> "done";
+            case FAILED -> "business-error";
+            case CANCELLED -> "cancelled";
+            default -> throw new IllegalArgumentException("任务终态尚未持久化");
+        };
+        try {
+            String stream = streamKey(task.id());
+            redis.execute(APPEND_PERSISTED_TERMINAL, List.of(stream, stream + ":terminal"),
+                    type, mapper.writeValueAsString(payload), Long.toString(RETENTION.toMillis()));
+        } catch (JsonProcessingException error) {
+            throw new IllegalStateException("终态事件序列化失败", error);
+        }
+    }
+
+    void publishCancellation(UUID taskId) {
+        redis.convertAndSend(cancellationChannel(), taskId.toString());
+    }
+
+    RedisMessageListenerContainer cancellationListener(Consumer<UUID> closeRun) {
+        var listener = new RedisMessageListenerContainer();
+        listener.setConnectionFactory(redis.getRequiredConnectionFactory());
+        listener.addMessageListener((message, pattern) -> {
+            UUID taskId;
+            try {
+                taskId = UUID.fromString(new String(message.getBody(), StandardCharsets.UTF_8));
+            } catch (IllegalArgumentException invalid) {
+                return;
+            }
+            closeRun.accept(taskId);
+        }, new ChannelTopic(cancellationChannel()));
+        listener.afterPropertiesSet();
+        return listener;
+    }
+
+    private String cancellationChannel() {
+        return prefix + "generation.cancel";
+    }
+
     boolean available(UUID taskId) {
         return Boolean.TRUE.equals(redis.hasKey(streamKey(taskId)));
     }
@@ -120,6 +179,26 @@ public class TaskEventStreamService {
     List<MapRecord<String, String, String>> read(UUID taskId, String after) {
         return streams.read(StreamReadOptions.empty().count(100).block(Duration.ofSeconds(1)),
                 StreamOffset.create(streamKey(taskId), ReadOffset.from(after)));
+    }
+
+    void replayStatuses(UUID taskId, Consumer<JsonNode> accept) {
+        // 只读取任务已保留的过程事件，不等待新帧。
+        String after = "0-0";
+        List<MapRecord<String, String, String>> page;
+        do {
+            page = streams.range(streamKey(taskId), Range.rightUnbounded(Range.Bound.exclusive(after)),
+                    Limit.limit().count(100));
+            for (var record : page) {
+                if ("status".equals(record.getValue().get("event"))) {
+                    try {
+                        accept.accept(mapper.readTree(record.getValue().get("data")));
+                    } catch (JsonProcessingException e) {
+                        throw new IllegalStateException("无法恢复任务过程事件", e);
+                    }
+                }
+                after = record.getId().getValue();
+            }
+        } while (page.size() == 100);
     }
 
     private List<String> leaseKeys(long appId) {
