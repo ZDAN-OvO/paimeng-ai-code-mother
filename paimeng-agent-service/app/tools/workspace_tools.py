@@ -10,6 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from app.agent.reasoning import THINK_TAG
 from app.routing.type_router import CodeGenType
+from app.tools.sensitive_urls import SensitiveURLs
 
 PROTECTED_NAMES = frozenset({
     "package.json", "package-lock.json", "yarn.lock", "pnpm-lock.yaml",
@@ -129,6 +130,8 @@ TOOL_SCHEMAS = [
     {"type": "function", "name": name, "description": description, "parameters": arguments.model_json_schema()}
     for name, (arguments, description) in TOOL_ARGUMENTS.items()
 ]
+HTML_TOOLS = frozenset({"writeFile", "readFile", "modifyFile", "exit"})
+MUTATION_TOOLS = frozenset({"writeFile", "modifyFile", "deleteFile"})
 
 
 @dataclass(frozen=True)
@@ -150,16 +153,36 @@ def _check_file_text(text: str) -> None:
 
 
 class WorkspaceTools:
-    def __init__(self, workspace: Path):
+    def __init__(
+        self, workspace: Path, mode: CodeGenType = "vue_project", *, sensitive_urls: SensitiveURLs | None = None,
+    ):
         self.workspace = workspace
+        self.mode = mode
+        self.sensitive_urls = sensitive_urls or SensitiveURLs()
+        self.file_mutation_count = 0
+
+    def _validate_content(self, content: str) -> None:
+        _check_file_text(content)
+        if self.sensitive_urls.contains(content):
+            raise WorkspaceError("文件内容包含私有图片地址，请使用 publishImage 返回的公开素材地址")
+
+    def schemas(self) -> list[dict]:
+        if self.mode == "html":
+            return [schema for schema in TOOL_SCHEMAS if schema["name"] in HTML_TOOLS]
+        return TOOL_SCHEMAS
 
     def call(self, name: str, raw_arguments: str) -> ToolResult:
         try:
             if name not in TOOL_ARGUMENTS:
                 raise WorkspaceError("未知工具")
+            if self.mode == "html" and name not in HTML_TOOLS:
+                raise WorkspaceError("HTML 模式不提供此工具")
             schema, _ = TOOL_ARGUMENTS[name]
             arguments = schema.model_validate(json.loads(raw_arguments))
-            return self._execute(name, arguments)
+            result = self._execute(name, arguments)
+            if name in MUTATION_TOOLS and not result.is_error:
+                self.file_mutation_count += 1
+            return result
         except (ValidationError, json.JSONDecodeError):
             message = "工具参数格式错误，请按工具定义重试"
         except WorkspaceError as exc:
@@ -178,9 +201,13 @@ class WorkspaceTools:
             return ToolResult(self._directory(target), f"已读取目录 {arguments.relativeDirPath or '.'}")
         assert isinstance(arguments, _FileArguments)
         relative = arguments.relativeFilePath
+        if self.mode == "html" and PurePosixPath(relative.replace("\\", "/")).as_posix() != "index.html":
+            raise WorkspaceError("HTML 模式只允许操作根目录的 index.html")
         target = resolve_safe_path(self.workspace, relative)
+        if self.mode == "html" and target.relative_to(self.workspace.resolve()).as_posix() != "index.html":
+            raise WorkspaceError("HTML 模式只允许操作根目录的 index.html")
         if isinstance(arguments, _WriteArguments):
-            _check_file_text(arguments.content)
+            self._validate_content(arguments.content)
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(arguments.content, encoding="utf-8", newline="")
             message = f"文件写入成功：{relative}"
@@ -189,7 +216,8 @@ class WorkspaceTools:
             raise WorkspaceError("指定路径不存在或不是文件")
         if name == "readFile":
             with target.open(encoding="utf-8", newline="") as file:
-                return ToolResult(_bounded(file.read(MAX_TOOL_OUTPUT + 1)), f"已读取文件 {relative}")
+                text = self.sensitive_urls.redact(file.read(MAX_TOOL_OUTPUT + 1))
+                return ToolResult(_bounded(text), f"已读取文件 {relative}")
         if name == "deleteFile":
             source_name = PureWindowsPath(relative).name.lower()
             if source_name in PROTECTED_NAMES or target.name.lower() in PROTECTED_NAMES:
@@ -203,7 +231,7 @@ class WorkspaceTools:
         if arguments.oldContent not in original:
             raise WorkspaceError("文件中未找到要替换的内容")
         updated = original.replace(arguments.oldContent, arguments.newContent)
-        _check_file_text(updated)
+        self._validate_content(updated)
         target.write_text(updated, encoding="utf-8", newline="")
         message = f"文件修改成功：{relative}"
         return ToolResult(message, message)

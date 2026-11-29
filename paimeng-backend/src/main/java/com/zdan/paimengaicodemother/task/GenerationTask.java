@@ -1,21 +1,33 @@
 package com.zdan.paimengaicodemother.task;
 
+import com.zdan.paimengaicodemother.model.vo.ChatImageVO;
+import java.time.Instant;
+import java.util.List;
 import java.util.Locale;
 import java.util.UUID;
 
 record GenerationTask(UUID id, long appId, long userId, String clientRequestId, String codeGenType,
                       String message, Status status, Phase phase, String commitPayload, String failureCode,
                       String failureMessage, WorkspaceStagingManager.Paths paths, Boolean hadCurrent,
-                      boolean started, boolean resultCommitted) {
+                      boolean started, boolean resultCommitted, Instant cancelRequestedAt,
+                      List<ChatImageVO> imageAttachments,
+                      List<ImageAssetReservation> imageAssetReservations, List<ImageAssetReservation> assetPublishManifest) {
+    GenerationTask(UUID id, long appId, long userId, String clientRequestId, String codeGenType, String message,
+                   Status status, Phase phase, String commitPayload, String failureCode, String failureMessage,
+                   WorkspaceStagingManager.Paths paths, Boolean hadCurrent, boolean started, boolean resultCommitted) {
+        this(id, appId, userId, clientRequestId, codeGenType, message, status, phase, commitPayload, failureCode,
+                failureMessage, paths, hadCurrent, started, resultCommitted, null, List.of(), List.of(), List.of());
+    }
+
     enum Status {
-        RUNNING, COMMITTING, SUCCEEDED, FAILED;
+        RUNNING, COMMITTING, SUCCEEDED, FAILED, CANCELLED;
 
         String apiValue() {
             return name().toLowerCase(Locale.ROOT);
         }
 
         boolean terminal() {
-            return this == SUCCEEDED || this == FAILED;
+            return this == SUCCEEDED || this == FAILED || this == CANCELLED;
         }
     }
 

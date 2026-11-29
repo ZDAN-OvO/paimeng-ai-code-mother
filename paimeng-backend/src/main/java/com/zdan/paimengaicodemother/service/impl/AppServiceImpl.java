@@ -26,11 +26,14 @@ import com.zdan.paimengaicodemother.ai.enums.CodeGenTypeEnum;
 import com.zdan.paimengaicodemother.model.vo.AppVO;
 import com.zdan.paimengaicodemother.model.vo.UserVO;
 import com.zdan.paimengaicodemother.service.AppService;
+import com.zdan.paimengaicodemother.service.ChatImageService;
 import com.zdan.paimengaicodemother.service.ScreenshotService;
 import com.zdan.paimengaicodemother.service.UserService;
 import com.zdan.paimengaicodemother.task.GenerationTaskCoordinator;
 import com.zdan.paimengaicodemother.task.GenerationTaskStore;
 import com.zdan.paimengaicodemother.task.WorkspaceStagingManager;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 
@@ -65,6 +68,7 @@ public class AppServiceImpl extends ServiceImpl<AppMapper, App> implements AppSe
     private final GenerationTaskStore taskStore;
     private final WorkspaceProperties workspaceProperties;
     private final WriteBarrier writeBarrier;
+    private final TransactionTemplate transactions;
 
     public AppServiceImpl(UserService userService,
                           ScreenshotService screenshotService,
@@ -72,7 +76,8 @@ public class AppServiceImpl extends ServiceImpl<AppMapper, App> implements AppSe
                           GenerationTaskCoordinator tasks,
                           GenerationTaskStore taskStore,
                           WorkspaceProperties workspaceProperties,
-                          WriteBarrier writeBarrier) {
+                          WriteBarrier writeBarrier,
+                          PlatformTransactionManager transactionManager) {
         this.userService = userService;
         this.screenshotService = screenshotService;
         this.agent = agent;
@@ -80,17 +85,22 @@ public class AppServiceImpl extends ServiceImpl<AppMapper, App> implements AppSe
         this.taskStore = taskStore;
         this.workspaceProperties = workspaceProperties;
         this.writeBarrier = writeBarrier;
+        this.transactions = new TransactionTemplate(transactionManager);
     }
 
     @Override
     public Long createApp(AppAddRequest appAddRequest, User loginUser) {
-        // 参数校验
+        var imageIds = ChatImageService.resolveImageIds(appAddRequest.getInitImageIds());
         String initPrompt = appAddRequest.getInitPrompt();
-        ThrowUtils.throwIf(StrUtil.isBlank(initPrompt), ErrorCode.PARAMS_ERROR, "初始化prompt不能为空");
+        if (StrUtil.isBlank(initPrompt)) {
+            ThrowUtils.throwIf(imageIds.isEmpty(), ErrorCode.PARAMS_ERROR, "请填写指令或上传图片");
+            initPrompt = ChatImageService.IMAGE_ONLY_PROMPT;
+        }
 
         // 构造入库对象
         App app = new App();
-        BeanUtil.copyProperties(appAddRequest, app);
+        app.setInitPrompt(initPrompt);
+        app.setInitImageIds(imageIds.isEmpty() ? null : imageIds);
         app.setUserId(loginUser.getId());
 
         // 应用名称暂时为 initPrompt 前 12 位
@@ -107,11 +117,16 @@ public class AppServiceImpl extends ServiceImpl<AppMapper, App> implements AppSe
                 "生成类型无效");
         app.setCodeGenType(selectedCodeGenType);
 
-        // 插入数据库
-        boolean result = this.save(app);
-        ThrowUtils.throwIf(!result, ErrorCode.OPERATION_ERROR);
-        log.info("应用创建成功，ID: {}，类型: {}", app.getId(), selectedCodeGenType);
-        return app.getId();
+        long appId = transactions.execute(status -> {
+            ThrowUtils.throwIf(!this.save(app), ErrorCode.OPERATION_ERROR);
+            for (long imageId : imageIds.stream().sorted().toList()) {
+                ThrowUtils.throwIf(getMapper().bindImage(imageId, app.getUserId(), app.getId()) != 1,
+                        ErrorCode.NO_AUTH_ERROR, "图片不存在、无权访问或已绑定其他应用");
+            }
+            return app.getId();
+        });
+        log.info("应用创建成功，ID: {}，类型: {}", appId, selectedCodeGenType);
+        return appId;
     }
 
     @Override

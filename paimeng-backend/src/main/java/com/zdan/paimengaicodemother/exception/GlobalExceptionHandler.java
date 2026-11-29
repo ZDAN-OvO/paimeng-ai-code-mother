@@ -3,12 +3,15 @@ package com.zdan.paimengaicodemother.exception;
 import cn.hutool.json.JSONUtil;
 import com.zdan.paimengaicodemother.common.BaseResponse;
 import com.zdan.paimengaicodemother.common.ResultUtils;
+import com.zdan.paimengaicodemother.task.WorkspaceDeliveryInProgressException;
 import io.swagger.v3.oas.annotations.Hidden;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
+import org.springframework.web.multipart.MaxUploadSizeExceededException;
 import org.springframework.web.context.request.RequestContextHolder;
 import org.springframework.web.context.request.ServletRequestAttributes;
 
@@ -24,6 +27,17 @@ import java.util.Map;
 @RestControllerAdvice
 @Slf4j
 public class GlobalExceptionHandler {
+
+    @ExceptionHandler(MaxUploadSizeExceededException.class)
+    public BaseResponse<?> uploadTooLarge(MaxUploadSizeExceededException error, HttpServletResponse response) {
+        response.setStatus(HttpServletResponse.SC_REQUEST_ENTITY_TOO_LARGE);
+        return ResultUtils.error(ErrorCode.PARAMS_ERROR, "请选择 5MB 以内的图片");
+    }
+
+    @ExceptionHandler(WorkspaceDeliveryInProgressException.class)
+    public ResponseEntity<BaseResponse<?>> deliveryInProgress(WorkspaceDeliveryInProgressException e) {
+        return ResponseEntity.status(409).body(ResultUtils.error(ErrorCode.OPERATION_ERROR.getCode(), e.getMessage()));
+    }
 
     @ExceptionHandler(BusinessException.class)
     public BaseResponse<?> businessExceptionHandler(BusinessException e) {

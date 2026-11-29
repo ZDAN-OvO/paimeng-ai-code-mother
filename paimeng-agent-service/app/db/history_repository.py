@@ -2,15 +2,19 @@ from dataclasses import dataclass
 from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import ColumnElement, func, insert, select, text, tuple_, update
+from sqlalchemy import ColumnElement, func, insert, or_, select, text, tuple_, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from app.db.models import (
-    ChatMessage, ChatSession, GenerationMessageTask, GenerationStatus, HistoryMessage, MessageType, SHANGHAI_NOW,
+    Attachments, ChatMessage, ChatSession, GenerationMessageTask, GenerationStatus, HistoryMessage, MessageType,
+    ProcessRecord, SHANGHAI_NOW,
 )
 
 CONTEXT_MESSAGE_LIMIT = 20
+CONTEXT_FIELDS = frozenset({
+    "id", "app_id", "user_id", "message_type", "message", "created_at", "updated_at", "is_deleted", "attachments",
+})
 
 MESSAGES = ChatMessage.__table__
 SESSIONS = ChatSession.__table__
@@ -81,11 +85,15 @@ async def _insert_message(
     message_type: MessageType,
     message: str,
     task_id: int | None = None,
+    *,
+    process_record: ProcessRecord | None = None,
+    attachments: list[dict] | None = None,
 ) -> MessageWrite:
     row = (
         await connection.execute(
             insert(MESSAGES).values(
                 app_id=app_id, user_id=user_id, message_type=message_type, message=message, task_id=task_id,
+                process_record=process_record, attachments=attachments,
             ).returning(MESSAGES)
         )
     ).mappings().one()
@@ -105,7 +113,10 @@ class HistoryRepository:
         message_type: MessageType,
         message: str,
         task_id: int | None = None,
+        *,
+        attachments: Attachments | None = None,
     ) -> MessageWrite:
+        attachment_rows = [image.model_dump() for image in attachments] if attachments is not None else None
         async with self.engine.begin() as connection:
             session = await _lock_session(connection, app_id)
             if session["is_deleted"]:
@@ -113,9 +124,10 @@ class HistoryRepository:
 
             previous_version = session["version"]
             if task_id is not None:
+                same_attachments = MESSAGES.c.attachments.is_not_distinct_from(attachment_rows)
                 existing = (
                     await connection.execute(
-                        select(MESSAGES).where(
+                        select(MESSAGES, same_attachments.label("same_attachments")).where(
                             MESSAGES.c.app_id == app_id,
                             MESSAGES.c.task_id == task_id,
                             MESSAGES.c.message_type == message_type,
@@ -123,34 +135,45 @@ class HistoryRepository:
                     )
                 ).mappings().one_or_none()
                 if existing is not None:
-                    if existing["user_id"] != user_id or existing["message"] != message:
+                    if (
+                        existing["user_id"] != user_id or existing["message"] != message
+                        or not existing["same_attachments"]
+                    ):
                         raise MessageConflict
                     return MessageWrite(HistoryMessage.model_validate(existing), None, previous_version)
 
             return await _insert_message(
-                connection, previous_version, app_id, user_id, message_type, message, task_id
+                connection, previous_version, app_id, user_id, message_type, message, task_id, attachments=attachment_rows,
             )
 
     async def start_generation(
-        self, app_id: int, user_id: int, task_id: UUID, content: str, *, allow_existing: bool = False
+        self, app_id: int, user_id: int, task_id: UUID, content: str, *,
+        allow_existing: bool = False, attachments: Attachments | None = None,
     ) -> MessageWrite:
+        attachment_rows = [image.model_dump() for image in attachments] if attachments is not None else None
         async with self.engine.begin() as connection:
             session = await _lock_session(connection, app_id)
             if session["is_deleted"]:
                 raise HistoryDeleted
             if allow_existing:
+                same_attachments = MESSAGES.c.attachments.is_not_distinct_from(attachment_rows)
                 existing = (
                     await connection.execute(
-                        select(MESSAGES)
+                        select(MESSAGES, same_attachments.label("same_attachments"))
                         .join(GENERATION_TASKS, GENERATION_TASKS.c.user_message_id == MESSAGES.c.id)
                         .where(GENERATION_TASKS.c.app_id == app_id, GENERATION_TASKS.c.task_id == task_id, VISIBLE)
                     )
                 ).mappings().one_or_none()
                 if existing is not None:
-                    if existing["user_id"] != user_id or existing["message"] != content:
+                    if (
+                        existing["user_id"] != user_id or existing["message"] != content
+                        or not existing["same_attachments"]
+                    ):
                         raise MessageConflict
                     return MessageWrite(HistoryMessage.model_validate(existing), None, session["version"])
-            result = await _insert_message(connection, session["version"], app_id, user_id, "user", content)
+            result = await _insert_message(
+                connection, session["version"], app_id, user_id, "user", content, attachments=attachment_rows,
+            )
             started = await connection.scalar(
                 pg_insert(GENERATION_TASKS)
                 .values(app_id=app_id, task_id=task_id, user_message_id=result.message.id)
@@ -163,7 +186,8 @@ class HistoryRepository:
             return result
 
     async def commit_generation_result(
-        self, app_id: int, task_id: UUID, status: GenerationStatus, content: str, build_result: dict | None
+        self, app_id: int, task_id: UUID, status: GenerationStatus, content: str, build_result: dict | None,
+        process_record: ProcessRecord | None = None,
     ) -> MessageWrite:
         async with self.engine.begin() as connection:
             session = await _lock_session(connection, app_id)
@@ -180,19 +204,27 @@ class HistoryRepository:
                 raise GenerationTaskNotFound
 
             if task["result_message_id"] is not None:
+                # Python 中 True == 1，交给 JSONB 判断结构化结果是否确实相同。
                 existing = (
-                    await connection.execute(select(MESSAGES).where(MESSAGES.c.id == task["result_message_id"]))
-                ).mappings().one()
-                # Python 中 True == 1，交给 JSONB 判断构建结果是否确实相同。
-                same_build = await connection.scalar(
-                    select(GENERATION_TASKS.c.build_result.is_not_distinct_from(build_result))
-                    .where(GENERATION_TASKS.c.app_id == app_id, GENERATION_TASKS.c.task_id == task_id)
-                )
-                if existing["message"] != content or task["status"] != status or not same_build:
+                    await connection.execute(
+                        select(MESSAGES)
+                        .join(GENERATION_TASKS, GENERATION_TASKS.c.result_message_id == MESSAGES.c.id)
+                        .where(
+                            MESSAGES.c.id == task["result_message_id"],
+                            GENERATION_TASKS.c.status == status,
+                            GENERATION_TASKS.c.build_result.is_not_distinct_from(build_result),
+                            MESSAGES.c.message == content,
+                            MESSAGES.c.process_record.is_not_distinct_from(process_record),
+                        )
+                    )
+                ).mappings().one_or_none()
+                if existing is None:
                     raise MessageConflict
                 return MessageWrite(HistoryMessage.model_validate(existing), None, session["version"])
 
-            result = await _insert_message(connection, session["version"], app_id, task["user_id"], "ai", content)
+            result = await _insert_message(
+                connection, session["version"], app_id, task["user_id"], "ai", content, process_record=process_record,
+            )
             await connection.execute(
                 update(GENERATION_TASKS).where(
                     GENERATION_TASKS.c.app_id == app_id, GENERATION_TASKS.c.task_id == task_id,
@@ -210,14 +242,26 @@ class HistoryRepository:
         async with self.engine.begin() as connection:
             await connection.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"))
             version = await self._read_version(connection, app_id)
+            cancelled = select(GENERATION_TASKS.c.task_id).where(
+                GENERATION_TASKS.c.app_id == MESSAGES.c.app_id, GENERATION_TASKS.c.status == "cancelled",
+                or_(
+                    GENERATION_TASKS.c.user_message_id == MESSAGES.c.id,
+                    GENERATION_TASKS.c.result_message_id == MESSAGES.c.id,
+                ),
+            ).exists()
             rows = (
                 await connection.execute(
-                    select(MESSAGES).where(ChatMessage.app_id == app_id, VISIBLE)
+                    select(*(column for column in MESSAGES.c if column.name in CONTEXT_FIELDS))
+                    .where(ChatMessage.app_id == app_id, VISIBLE, ~cancelled)
                     .order_by(ChatMessage.created_at.desc(), ChatMessage.id.desc())
                     .limit(CONTEXT_MESSAGE_LIMIT)
                 )
             ).mappings().all()
-            messages = [HistoryMessage.model_validate(row) for row in reversed(rows)]
+            messages = []
+            for row in reversed(rows):
+                message = HistoryMessage.model_validate(row)
+                message.attachments = message.context_attachments()
+                messages.append(message)
             return HistorySnapshot(version, messages)
 
     async def _read_version(self, connection: AsyncConnection, app_id: int) -> int:

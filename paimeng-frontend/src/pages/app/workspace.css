@@ -179,7 +179,12 @@
   background: var(--bubble);
   line-height: 1.8;
   overflow-wrap: anywhere;
+}
+.user-message-text {
   white-space: pre-wrap;
+}
+.user-message-text + :deep(.message-image-grid) {
+  margin-top: 7px;
 }
 .ai-message {
   display: grid;
@@ -218,13 +223,9 @@
   color: #a33227;
   font-size: 13px;
 }
-.task-details,
 .read-only-note {
   color: var(--muted);
   font-size: 12px;
-}
-.task-details {
-  margin-top: 8px;
 }
 .read-only-note {
   margin: 4px 0;
@@ -243,47 +244,6 @@
   padding: 3px 9px;
   color: #55534f;
 }
-.generation {
-  max-width: 325px;
-  margin-top: 8px;
-}
-.generation-label {
-  display: flex;
-  align-items: baseline;
-  gap: 7px;
-  color: var(--orange-ink);
-  font-size: 12px;
-  font-weight: 600;
-  overflow-wrap: anywhere;
-}
-.generation-label::before {
-  display: inline-block;
-  flex: 0 0 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: var(--orange);
-  content: '';
-}
-.progress-track {
-  height: 3px;
-  overflow: hidden;
-  margin-top: 10px;
-  border-radius: 5px;
-  background: #f3e8dd;
-}
-.progress-track span {
-  display: block;
-  width: 36%;
-  height: 100%;
-  border-radius: inherit;
-  background: var(--orange);
-  animation: generation-progress 1.2s ease-in-out infinite alternate;
-}
-@keyframes generation-progress {
-  to {
-    transform: translateX(176%);
-  }
-}
 .composer-area {
   flex: none;
   padding: 10px 18px 18px;
@@ -301,6 +261,18 @@
   height: 31px;
   border-radius: 8px;
   font-size: 15px;
+}
+.stop-generation:not(:disabled),
+.stop-generation:hover:not(:disabled) {
+  background: var(--ink);
+  color: var(--white);
+  box-shadow: none;
+}
+.stop-square {
+  width: 10px;
+  height: 10px;
+  border-radius: 2px;
+  background: currentColor;
 }
 .shortcut {
   padding-left: 3px;

@@ -6,6 +6,8 @@ import com.zdan.paimengaicodemother.exception.BusinessException;
 import com.zdan.paimengaicodemother.exception.ErrorCode;
 import com.zdan.paimengaicodemother.exception.ThrowUtils;
 import com.zdan.paimengaicodemother.service.ProjectDownloadService;
+import com.zdan.paimengaicodemother.task.GenerationTaskStore;
+import com.zdan.paimengaicodemother.task.WorkspaceResponseSnapshot;
 import jakarta.servlet.http.HttpServletResponse;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
@@ -25,6 +27,11 @@ import java.util.Set;
 @Service
 @Slf4j
 public class ProjectDownloadServiceImpl implements ProjectDownloadService {
+    private final GenerationTaskStore taskStore;
+
+    public ProjectDownloadServiceImpl(GenerationTaskStore taskStore) {
+        this.taskStore = taskStore;
+    }
 
     /**
      * 需要过滤的文件和目录名称
@@ -53,26 +60,20 @@ public class ProjectDownloadServiceImpl implements ProjectDownloadService {
 
 
     @Override
-    public void downloadProjectAsZip(String projectPath, String downloadFileName, HttpServletResponse response) {
+    public void downloadProjectAsZip(long appId, String projectPath, String downloadFileName, HttpServletResponse response) {
         // 基础校验
         ThrowUtils.throwIf(StrUtil.isBlank(projectPath), ErrorCode.PARAMS_ERROR, "项目路径不能为空");
         ThrowUtils.throwIf(StrUtil.isBlank(downloadFileName), ErrorCode.PARAMS_ERROR, "下载文件名不能为空");
         File projectDir = new File(projectPath);
-        ThrowUtils.throwIf(!projectDir.exists(), ErrorCode.PARAMS_ERROR, "项目路径不存在");
-        ThrowUtils.throwIf(!projectDir.isDirectory(), ErrorCode.PARAMS_ERROR, "项目路径不是一个目录");
-        log.info("开始打包下载项目: {} -> {}.zip", projectPath, downloadFileName);
-        // 设置 HTTP 响应头
-        response.setStatus(HttpServletResponse.SC_OK);
-        response.setContentType("application/zip");
-        response.addHeader("Content-Disposition",
-                String.format("attachment; filename=\"%s.zip\"", downloadFileName));
-        // 定义文件过滤器
-        FileFilter filter = file -> isPathAllowed(projectDir.toPath(), file.toPath());
-        // 压缩
-        try {
-            // 使用 Hutool 的 ZipUtil 直接将过滤后的目录压缩到响应输出流
-            ZipUtil.zip(response.getOutputStream(), StandardCharsets.UTF_8, false, filter, projectDir);
-            log.info("打包下载项目成功: {} -> {}.zip", projectPath, downloadFileName);
+        try (var snapshot = taskStore.snapshotDeliveredWorkspace(appId, () -> {
+            ThrowUtils.throwIf(!projectDir.isDirectory(), ErrorCode.NOT_FOUND_ERROR, "应用代码不存在，请先生成代码");
+            FileFilter filter = file -> isPathAllowed(projectDir.toPath(), file.toPath());
+            return WorkspaceResponseSnapshot.create(
+                    output -> ZipUtil.zip(output, StandardCharsets.UTF_8, false, filter, projectDir));
+        })) {
+            response.setContentType("application/zip");
+            response.setHeader("Content-Disposition", String.format("attachment; filename=\"%s.zip\"", downloadFileName));
+            snapshot.send(response);
         } catch (IOException e) {
             log.error("打包下载项目失败", e);
             throw new BusinessException(ErrorCode.SYSTEM_ERROR, "打包下载项目失败");

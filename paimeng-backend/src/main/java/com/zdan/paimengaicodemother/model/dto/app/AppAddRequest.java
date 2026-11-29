@@ -4,6 +4,7 @@ import lombok.Data;
 
 import java.io.Serial;
 import java.io.Serializable;
+import java.util.List;
 
 /**
  * 应用创建请求
@@ -20,4 +21,6 @@ public class AppAddRequest implements Serializable {
      * 应用初始化的 prompt
      */
     private String initPrompt;
+
+    private List<Long> initImageIds;
 }

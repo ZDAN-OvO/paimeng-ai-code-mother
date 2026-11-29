@@ -1,11 +1,15 @@
 package com.zdan.paimengaicodemother.agent;
 
 import com.fasterxml.jackson.annotation.JsonInclude;
+import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.zdan.paimengaicodemother.config.ChatImageProperties;
 import com.zdan.paimengaicodemother.model.dto.chathistory.ChatHistoryQueryRequest;
 import com.zdan.paimengaicodemother.model.entity.ChatHistory;
+import com.zdan.paimengaicodemother.model.vo.ChatImageVO;
+import com.zdan.paimengaicodemother.utils.SensitiveImageReferences;
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStream;
@@ -20,10 +24,13 @@ import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.function.Consumer;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.stereotype.Component;
 import org.springframework.web.util.UriComponentsBuilder;
@@ -31,16 +38,24 @@ import org.springframework.web.util.UriComponentsBuilder;
 @Component
 @EnableConfigurationProperties(AgentServiceProperties.class)
 public class PythonAgentClient {
+    private static final Duration CANCEL_TIMEOUT = Duration.ofSeconds(3);
     private static final Duration REQUEST_TIMEOUT = Duration.ofSeconds(10);
     private static final DateTimeFormatter HISTORY_TIME = DateTimeFormatter.ofPattern("uuuu-MM-dd'T'HH:mm:ss");
 
     private final AgentServiceProperties properties;
     private final ObjectMapper mapper;
+    private final SensitiveImageReferences sensitiveImages;
     private final HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(2)).build();
 
     public PythonAgentClient(AgentServiceProperties properties, ObjectMapper mapper) {
+        this(properties, mapper, new ChatImageProperties("", 900));
+    }
+
+    @Autowired
+    public PythonAgentClient(AgentServiceProperties properties, ObjectMapper mapper, ChatImageProperties images) {
         this.properties = properties;
         this.mapper = mapper;
+        this.sensitiveImages = new SensitiveImageReferences(images.privateBucket());
     }
 
     public String route(String initPrompt) {
@@ -93,40 +108,138 @@ public class PythonAgentClient {
     }
 
     public void registerFailedGeneration(long appId, String taskId, String userId, String message) {
+        registerFailedGeneration(appId, taskId, userId, message, List.of());
+    }
+
+    public void registerFailedGeneration(long appId, String taskId, String userId, String message,
+                                         List<ChatImageVO> attachments) {
+        var body = mapper.createObjectNode().put("taskId", taskId).put("userId", userId)
+                .put("messageType", "user").put("message", message);
+        if (!attachments.isEmpty()) {
+            body.set("attachments", mapper.valueToTree(attachments));
+        }
         json(appPath(appId) + "/messages", "POST",
-                Map.of("taskId", taskId, "userId", userId, "messageType", "user", "message", message), Void.class);
+                body, Void.class);
     }
 
     public void commitResult(long appId, CommitResult result) {
         json(appPath(appId) + "/messages/commit-result", "POST", result, Void.class);
     }
 
+    public CancelStatus cancelGeneration(String taskId) {
+        var request = request("generation/runs/" + taskId + "/cancel", CANCEL_TIMEOUT);
+        return switch (exchange(withBody(request, "POST", null), JsonNode.class).path("status").asText()) {
+            case "stopped" -> CancelStatus.STOPPED;
+            case "pending" -> CancelStatus.PENDING;
+            default -> throw new AgentException("Python 返回未知取消状态", null);
+        };
+    }
+
     public void generate(GenerationRequest body, Consumer<GenerationEvent> consumer) {
+        try (var run = new ActiveRun()) {
+            generate(body, run, consumer);
+        }
+    }
+
+    public void generate(GenerationRequest body, ActiveRun run, Consumer<GenerationEvent> consumer) {
         var request = request("generation/runs", REQUEST_TIMEOUT).header("Accept", "text/event-stream");
         try {
-            var response = http.send(withBody(request, "POST", body), HttpResponse.BodyHandlers.ofInputStream());
-            try (InputStream stream = response.body()) {
-                requireSuccess(response.statusCode(), null);
-                try (var lines = new BufferedReader(new InputStreamReader(stream, StandardCharsets.UTF_8))) {
-                    readEvents(lines, consumer);
+            var pending = run.start(http, withBody(request, "POST", body));
+            var response = pending.get();
+            requireSuccess(response.statusCode(), null);
+            try (var lines = new BufferedReader(new InputStreamReader(response.body(), StandardCharsets.UTF_8))) {
+                readEvents(lines, consumer);
+            }
+        } catch (IOException | ExecutionException | CancellationException error) {
+            throw new AgentException("读取生成事件失败", error);
+        } catch (InterruptedException error) {
+            run.close();
+            Thread.currentThread().interrupt();
+            throw new AgentException("读取生成事件被中断", error);
+        }
+    }
+
+    public enum CancelStatus {
+        STOPPED, PENDING
+    }
+
+    public static final class ActiveRun implements AutoCloseable {
+        private CompletableFuture<HttpResponse<InputStream>> pending;
+        private InputStream stream;
+        private boolean closed;
+
+        private synchronized CompletableFuture<HttpResponse<InputStream>> start(HttpClient http, HttpRequest request) {
+            if (closed) {
+                throw new CancellationException();
+            }
+            pending = http.sendAsync(request, HttpResponse.BodyHandlers.ofInputStream());
+            pending.thenAccept(response -> attachStream(response.body()));
+            return pending;
+        }
+
+        private void attachStream(InputStream body) {
+            synchronized (this) {
+                if (!closed) {
+                    stream = body;
+                    return;
                 }
             }
-        } catch (IOException e) {
-            throw new AgentException("读取生成事件失败", e);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            throw new AgentException("读取生成事件被中断", e);
+            closeStream(body);
+        }
+
+        @Override
+        public void close() {
+            CompletableFuture<?> request;
+            InputStream body;
+            synchronized (this) {
+                if (closed) {
+                    return;
+                }
+                closed = true;
+                request = pending;
+                body = stream;
+            }
+            if (request != null) {
+                request.cancel(true);
+            }
+            closeStream(body);
+        }
+
+        private static void closeStream(InputStream body) {
+            if (body != null) {
+                try {
+                    body.close();
+                } catch (IOException ignored) {
+                    // 连接关闭失败时，数据库仍保留取消意图，Python 停止确认由恢复器重试。
+                }
+            }
         }
     }
 
     private void readEvents(BufferedReader lines, Consumer<GenerationEvent> consumer) throws IOException {
         String type = null;
         var data = new StringBuilder();
+        var pendingDelta = new StringBuilder();
         for (String line; (line = lines.readLine()) != null; ) {
             if (line.isEmpty()) {
                 if (type != null && !data.isEmpty()) {
-                    consumer.accept(new GenerationEvent(type, mapper.readTree(data.toString())));
-                    if (type.equals("completed") || type.equals("failed")) {
+                    JsonNode event = readEvent(data);
+                    boolean terminal = type.equals("completed") || type.equals("failed") || type.equals("cancelled");
+                    if (type.equals("delta")) {
+                        String text = event.path("text").asText();
+                        // 含 ASCII 的片段可能携带跨帧 URL。等摘要完成后再脱敏输出。
+                        if (!pendingDelta.isEmpty() || text.chars().anyMatch(c -> c >= '!' && c <= '~')) {
+                            pendingDelta.append(text);
+                        } else {
+                            consumer.accept(new GenerationEvent(type, sensitiveImages.redact(event)));
+                        }
+                    } else {
+                        if (terminal) {
+                            emitPendingDelta(consumer, pendingDelta);
+                        }
+                        consumer.accept(new GenerationEvent(sensitiveImages.redact(type), sensitiveImages.redact(event)));
+                    }
+                    if (terminal) {
                         return;
                     }
                 }
@@ -141,7 +254,24 @@ public class PythonAgentClient {
                 data.append(sseValue(line, 5));
             }
         }
+        emitPendingDelta(consumer, pendingDelta);
         throw new AgentException("生成连接在结果事件前关闭", null);
+    }
+
+    private JsonNode readEvent(StringBuilder data) {
+        try {
+            return mapper.readTree(data.toString());
+        } catch (JsonProcessingException error) {
+            throw new AgentException("生成事件格式无效", null);
+        }
+    }
+
+    private void emitPendingDelta(Consumer<GenerationEvent> consumer, StringBuilder pending) {
+        if (!pending.isEmpty()) {
+            consumer.accept(new GenerationEvent("delta",
+                    mapper.createObjectNode().put("text", sensitiveImages.redact(pending.toString()))));
+            pending.setLength(0);
+        }
     }
 
 
@@ -215,14 +345,19 @@ public class PythonAgentClient {
     public record HistoryPage(List<ChatHistory> records, long totalRow) {
     }
 
-    public record GenerationRequest(String appId, String userId, String taskId, String codeGenType, String message) {
+    @JsonInclude(JsonInclude.Include.NON_EMPTY)
+    public record GenerationRequest(String appId, String userId, String taskId, String codeGenType, String message,
+                                    List<ChatImageVO> attachments, String executionToken) {
+        public GenerationRequest(String appId, String userId, String taskId, String codeGenType, String message) {
+            this(appId, userId, taskId, codeGenType, message, List.of(), null);
+        }
     }
 
     public record GenerationEvent(String type, JsonNode data) {
     }
 
     @JsonInclude(JsonInclude.Include.ALWAYS)
-    public record CommitResult(String taskId, String status, String content, JsonNode buildResult) {
+    public record CommitResult(String taskId, String status, String content, JsonNode buildResult, JsonNode processRecord) {
     }
 
     public static class AgentException extends RuntimeException {

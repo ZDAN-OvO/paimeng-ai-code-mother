@@ -18,6 +18,7 @@ import com.zdan.paimengaicodemother.model.entity.App;
 import com.zdan.paimengaicodemother.model.entity.ChatHistory;
 import com.zdan.paimengaicodemother.model.entity.User;
 import com.zdan.paimengaicodemother.service.AppService;
+import com.zdan.paimengaicodemother.service.ChatImageService;
 import com.zdan.paimengaicodemother.service.ChatHistoryService;
 import com.zdan.paimengaicodemother.service.ScreenshotService;
 import com.zdan.paimengaicodemother.service.UserService;
@@ -44,9 +45,16 @@ import org.springframework.test.context.ContextConfiguration;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.context.junit.jupiter.SpringJUnitConfig;
 import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.time.LocalDateTime;
+import java.util.List;
+import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -186,6 +194,73 @@ class PostgresRepositoryTest {
         query.setSortOrder("ascend");
         assertThat(appService.page(Page.of(1, 10), appService.getQueryWrapper(query)).getRecords())
                 .extracting(App::getId).containsExactly(LEGACY_APP_ID, LEGACY_APP_ID + 1);
+    }
+
+    @Test
+    @Transactional(propagation = Propagation.NOT_SUPPORTED)
+    void appCreationAtomicallyBindsOwnedImagesAndStoresStringIds() throws Exception {
+        long ownerId = ThreadLocalRandom.current().nextLong(1_000_000, Long.MAX_VALUE - 10);
+        long unbound = ownerId + 1;
+        long shared = ownerId + 2;
+        long missing = ownerId + 3;
+        var owner = User.builder().id(ownerId).build();
+        when(agent.route(anyString())).thenReturn("html");
+        try {
+            for (long id : List.of(unbound, shared)) {
+                jdbc.update("""
+                        INSERT INTO user_image_attachment (id, user_id, object_key, mime_type, size_bytes, width, height)
+                        VALUES (?, ?, ?, 'image/png', 75, 2, 2)
+                        """, id, ownerId, "chat-attachments/" + UUID.randomUUID() + ".png");
+            }
+            var rejected = new AppAddRequest();
+            rejected.setInitImageIds(List.of(unbound, missing));
+            assertThatThrownBy(() -> appService.createApp(rejected, owner)).isInstanceOf(BusinessException.class);
+            assertThat(jdbc.queryForObject("SELECT app_id FROM user_image_attachment WHERE id = ?", Long.class, unbound))
+                    .isNull();
+            assertThat(jdbc.queryForObject("SELECT count(*) FROM app WHERE \"userId\" = ?", Integer.class, ownerId))
+                    .isZero();
+
+            var request = new AppAddRequest();
+            request.setInitImageIds(List.of(shared, unbound, shared));
+            var ready = new CountDownLatch(2);
+            var begin = new CountDownLatch(1);
+            try (var calls = Executors.newVirtualThreadPerTaskExecutor()) {
+                java.util.concurrent.Callable<Long> create = () -> {
+                    ready.countDown();
+                    if (!begin.await(10, TimeUnit.SECONDS)) {
+                        throw new IllegalStateException("并发建站未开始");
+                    }
+                    try {
+                        return appService.createApp(request, owner);
+                    } catch (BusinessException error) {
+                        return 0L;
+                    }
+                };
+                var first = calls.submit(create);
+                var second = calls.submit(create);
+                assertThat(ready.await(10, TimeUnit.SECONDS)).isTrue();
+                begin.countDown();
+                long firstId = first.get(10, TimeUnit.SECONDS);
+                long secondId = second.get(10, TimeUnit.SECONDS);
+                assertThat(List.of(firstId, secondId)).contains(0L);
+                long appId = Math.max(firstId, secondId);
+                assertThat(appId).isPositive();
+                var app = appService.getById(appId);
+                assertThat(app.getInitPrompt()).isEqualTo(ChatImageService.IMAGE_ONLY_PROMPT);
+                assertThat(app.getInitImageIds()).containsExactly(shared, unbound);
+                assertThat(jdbc.queryForObject("""
+                        SELECT jsonb_typeof(init_image_ids -> 0) FROM app WHERE id = ?
+                        """, String.class, appId)).isEqualTo("string");
+                assertThat(jdbc.queryForList("""
+                        SELECT app_id FROM user_image_attachment WHERE user_id = ?
+                        """, Long.class, ownerId)).containsExactly(appId, appId);
+                assertThat(jdbc.queryForObject("SELECT count(*) FROM app WHERE \"userId\" = ?", Integer.class, ownerId))
+                        .isEqualTo(1);
+            }
+        } finally {
+            jdbc.update("DELETE FROM user_image_attachment WHERE user_id = ?", ownerId);
+            jdbc.update("DELETE FROM app WHERE \"userId\" = ?", ownerId);
+        }
     }
 
     @Test

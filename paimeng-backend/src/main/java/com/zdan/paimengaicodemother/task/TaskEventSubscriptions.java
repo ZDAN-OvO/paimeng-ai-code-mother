@@ -49,6 +49,7 @@ public class TaskEventSubscriptions {
         String after = cursor == null || cursor.isEmpty() ? BEGINNING : cursor;
         try {
             if (!EVENT_ID.matcher(after).matches() || (!after.equals(BEGINNING) && !events.contains(id, after))) {
+                store.awaitSuccessfulDelivery(store.byId(id));
                 resync(id, BEGINNING, legacy, emitter);
                 return;
             }
@@ -60,9 +61,12 @@ public class TaskEventSubscriptions {
                 var records = events.read(id, after);
                 if (records == null || records.isEmpty()) {
                     GenerationTask task = store.byId(id);
-                    if (task.status().terminal() && !events.available(id)) {
-                        resync(id, after, legacy, emitter);
-                        return;
+                    if (task.status().terminal()) {
+                        store.awaitSuccessfulDelivery(task);
+                        if (events.terminalId(id) == null || !events.available(id)) {
+                            resync(id, after, legacy, emitter);
+                            return;
+                        }
                     }
                     if (++idle == 15) {
                         emitter.send(SseEmitter.event().id(after).comment("keepalive"));
@@ -83,7 +87,7 @@ public class TaskEventSubscriptions {
                     } else {
                         emitter.send(SseEmitter.event().id(after).name(name).data(data));
                     }
-                    if (name.equals("done") || name.equals("business-error")) {
+                    if (name.equals("done") || name.equals("business-error") || name.equals("cancelled")) {
                         return;
                     }
                 }
@@ -104,6 +108,9 @@ public class TaskEventSubscriptions {
                 emitter.send(SseEmitter.event().id(id).data(mapper.writeValueAsString(Map.of("d", chunk.asText()))));
             }
             case "done" -> emitter.send(SseEmitter.event().id(id).name("done").data("{}"));
+            case "cancelled" -> emitter.send(SseEmitter.event().id(id).name("business-error")
+                    .data(mapper.writeValueAsString(Map.of(
+                            "error", true, "code", "TASK_CANCELLED", "message", "已停止生成"))));
             case "business-error" -> {
                 var error = mapper.readTree(data);
                 emitter.send(SseEmitter.event().id(id).name(name).data(mapper.writeValueAsString(Map.of(

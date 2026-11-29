@@ -1,17 +1,17 @@
+import json
 from datetime import datetime
 from typing import Annotated, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, Response
-from pydantic import BaseModel, BeforeValidator, Field, StringConstraints
+from pydantic import AfterValidator, BaseModel, BeforeValidator, ConfigDict, Field, StringConstraints
 
 from app.api.dependencies import HistoryDependency, require_internal_token
 from app.db.history_repository import HistoryDeleted, HistoryPage, MessageConflict
-from app.db.models import HistoryMessage, MessageType
+from app.db.models import MAX_BIGINT, Attachments, HistoryMessage, MessageType, ProcessRecord
 
 router = APIRouter(prefix="/internal/v1", dependencies=[Depends(require_internal_token)])
 
-MAX_BIGINT = 2**63 - 1
 MAX_JAVA_INT = 2**31 - 1
 ID = Annotated[int, Field(gt=0, le=MAX_BIGINT)]
 AppID = Annotated[int, Path(gt=0, le=MAX_BIGINT)]
@@ -35,11 +35,36 @@ def _canonical_message_type(message_type: InputMessageType) -> MessageType:
     return "ai" if message_type == "assistant" else message_type
 
 
+def pg_text(value: str) -> str:
+    value.encode("utf-8")
+    if "\x00" in value:
+        raise ValueError("文本不能包含空字符")
+    return value
+
+
+def pg_json[T](value: T) -> T:
+    pending = [value]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, dict):
+            pending.extend(item.keys())
+            pending.extend(item.values())
+        elif isinstance(item, list):
+            pending.extend(item)
+        elif isinstance(item, str):
+            pg_text(item)
+    json.dumps(value, allow_nan=False)
+    return value
+
+
 class MessageBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     userId: ID
     messageType: InputMessageType
-    message: Annotated[str, StringConstraints(min_length=1, pattern=r"\S")]
+    message: Annotated[str, StringConstraints(min_length=1, pattern=r"\S"), AfterValidator(pg_text)]
     taskId: ID | UUID | None = None
+    attachments: Attachments | None = None
 
 
 class AdminPageRequest(BaseModel):
@@ -56,6 +81,8 @@ class AdminPageRequest(BaseModel):
 
 
 class MessageRecord(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     id: str
     appId: str
     userId: str
@@ -64,6 +91,8 @@ class MessageRecord(BaseModel):
     createTime: str
     updateTime: str
     isDelete: int
+    processRecord: ProcessRecord | None = None
+    attachments: Attachments | None = None
 
     @classmethod
     def from_history(cls, message: HistoryMessage) -> "MessageRecord":
@@ -76,6 +105,8 @@ class MessageRecord(BaseModel):
             createTime=message.created_at.isoformat(timespec="seconds"),
             updateTime=message.updated_at.isoformat(timespec="seconds"),
             isDelete=int(message.is_deleted),
+            processRecord=message.process_record,
+            attachments=message.attachments,
         )
 
 
@@ -108,10 +139,13 @@ async def write_app_message(app_id: AppID, body: MessageBody, history: HistoryDe
         if isinstance(body.taskId, UUID):
             if body.messageType != "user":
                 raise HTTPException(status_code=422, detail="UUID 任务只允许通过此接口补登记用户消息")
-            message = await history.register_generation_user(app_id, body.userId, body.taskId, body.message)
+            message = await history.register_generation_user(
+                app_id, body.userId, body.taskId, body.message, attachments=body.attachments,
+            )
         else:
             message = await history.append(
-                app_id, body.userId, _canonical_message_type(body.messageType), body.message, body.taskId
+                app_id, body.userId, _canonical_message_type(body.messageType), body.message, body.taskId,
+                attachments=body.attachments,
             )
     except HistoryDeleted as exc:
         raise HTTPException(status_code=410, detail="应用历史已删除") from exc

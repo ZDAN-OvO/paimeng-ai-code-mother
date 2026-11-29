@@ -1,13 +1,17 @@
 package com.zdan.paimengaicodemother.model.entity;
 
 import com.fasterxml.jackson.annotation.JsonFormat;
+import com.fasterxml.jackson.annotation.JsonInclude;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.mybatisflex.annotation.Column;
 import com.mybatisflex.annotation.Id;
 import com.mybatisflex.annotation.KeyType;
 import com.mybatisflex.annotation.Table;
+import com.zdan.paimengaicodemother.model.vo.ChatImageVO;
 
 import java.io.Serializable;
 import java.time.LocalDateTime;
+import java.util.List;
 
 import java.io.Serial;
 
@@ -43,6 +47,14 @@ public class ChatHistory implements Serializable {
      */
     @Column("message")
     private String message;
+
+    @Column(ignore = true)
+    @JsonInclude(JsonInclude.Include.ALWAYS)
+    private JsonNode processRecord;
+
+    @Column(ignore = true)
+    @JsonInclude(JsonInclude.Include.NON_EMPTY)
+    private List<ChatImageVO> attachments;
 
     /**
      * user/ai

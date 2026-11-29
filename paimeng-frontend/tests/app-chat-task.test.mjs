@@ -7,22 +7,28 @@ import ts from 'typescript'
 import { createRenderer, reactive } from 'vue'
 
 const require = createRequire(import.meta.url)
-const file = new URL('../src/pages/app/AppChatPage.vue', import.meta.url)
-const script = compileScript(parse(readFileSync(file, 'utf8')).descriptor, { id: 'app-chat-task' })
 const transpile = (source) =>
-  ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS } }).outputText
-const pageCode = transpile(script.content)
-const readApi = (filename) =>
-  transpile(readFileSync(new URL(`../src/api/${filename}`, import.meta.url), 'utf8'))
-const taskApiCode = readApi('appTaskController.ts')
-const historyApiCode = readApi('chatHistoryController.ts')
-const editorCode = transpile(
-  readFileSync(new URL('../src/utils/visualEditor.ts', import.meta.url), 'utf8'),
-)
+  ts.transpileModule(source, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2021 },
+  }).outputText
+const readTypeScript = (filename) =>
+  transpile(readFileSync(new URL('../src/' + filename, import.meta.url), 'utf8'))
+const readComponent = (filename) => {
+  const file = new URL('../src/' + filename, import.meta.url)
+  const script = compileScript(parse(readFileSync(file, 'utf8')).descriptor, { id: filename })
+  return transpile(script.content)
+}
+const pageCode = readComponent('pages/app/AppChatPage.vue')
+const homeCode = readComponent('pages/HomePage.vue')
+const taskApiCode = readTypeScript('api/appTaskController.ts')
+const historyApiCode = readTypeScript('api/chatHistoryController.ts')
+const editorCode = readTypeScript('utils/visualEditor.ts')
+const attachmentsCode = readTypeScript('composables/useImageAttachments.ts')
+const processCode = readTypeScript('utils/processFold.ts')
 
 const appId = '1900000000000000059'
 const time = '2026-11-25T21:32:01'
-const preview = `http://test/api/static/html_${appId}/`
+const preview = `http://preview.test/api/static/html_${appId}/`
 const initialPrompt = '生成一张预约页面'
 const row = (id, messageType, message) => ({
   id: String(id),
@@ -37,8 +43,8 @@ const active = (taskId, status = 'running') => ({
   taskId,
   appId,
   status,
-  resultCommitted: ['succeeded', 'failed'].includes(status),
-  streamAvailable: status === 'running',
+  resultCommitted: ['succeeded', 'failed', 'cancelled'].includes(status),
+  streamAvailable: status === 'running' || status === 'committing',
 })
 const response = (data) => ({ data: { code: 0, data } })
 const flush = () => new Promise((resolve) => setImmediate(resolve))
@@ -63,10 +69,21 @@ function mountChat(t, server) {
   const requests = []
   const request = async (url, config = {}) => {
     requests.push({ url, ...config })
-    if (url === '/app/chat/tasks/active') return response(await server.active(config.params.appId))
-    if (url === '/app/chat/tasks') return response(await server.submit(config.data))
+    if (url === '/app/chat/tasks/active') {
+      const task = await server.active(config.params.appId)
+      return task?.data ? task : response(task)
+    }
+    if (url === '/app/chat/tasks') {
+      const result = await server.submit(config.data)
+      return result?.data ? result : response(result)
+    }
+    if (/\/tasks\/[^/]+\/cancel$/.test(url)) {
+      return server.cancel(url.split('/').at(-2), config)
+    }
+    if (url === '/app/chat/images/upload') return server.upload(config.data.get('file'), config)
     if (url.startsWith('/chatHistory/app/')) {
-      return response({ records: await server.history(config.params, url.split('/').at(-1)) })
+      const result = await server.history(config.params, url.split('/').at(-1))
+      return Array.isArray(result) ? response({ records: result }) : result
     }
     throw new Error(`未模拟的请求 ${url}`)
   }
@@ -76,7 +93,7 @@ function mountChat(t, server) {
   const env = {
     API_BASE_URL: request.defaults.baseURL,
     getDeployUrl: (key) => `https://publish.test/${key}`,
-    getStaticPreviewUrl: (type, id) => `http://test/api/static/${type}_${id}/`,
+    getStaticPreviewUrl: (type, id) => `http://preview.test/api/static/${type}_${id}/`,
   }
   const taskApi = evaluate(taskApiCode, { '@/request': { default: request }, '@/config/env': env })
   const historyApi = evaluate(historyApiCode, { '@/request': { default: request } })
@@ -135,6 +152,13 @@ function mountChat(t, server) {
       '@/request': { default: request },
       '@/components/MarkdownRenderer.vue': {},
       '@/components/AppDetailModal.vue': {},
+      '@/components/AgentProcessFold.vue': {},
+      '@/components/ImageAttachmentStrip.vue': {},
+      '@/components/MessageImageGrid.vue': {},
+      '@/composables/useImageAttachments': evaluate(attachmentsCode, {
+        '@/api/appTaskController': taskApi,
+      }),
+      '@/utils/processFold': evaluate(processCode, {}),
       '@/config/env': env,
       '@/utils/codeGenTypes': { CodeGenTypeEnum: { HTML: 'html' } },
       '@/utils/visualEditor': evaluate(
@@ -148,7 +172,7 @@ function mountChat(t, server) {
       EventSource: FakeEventSource,
       fetch: async (url, options) => {
         assert.match(url, /\/api\/static\//)
-        assert.equal(options.credentials, 'include')
+        assert.equal(options.credentials, 'omit')
         assert.ok(options.signal instanceof AbortSignal)
         const exists = server.previewExists ? await server.previewExists(url, options) : true
         return new Response(null, {
@@ -156,10 +180,14 @@ function mountChat(t, server) {
           headers: exists ? { 'content-type': 'text/html; charset=utf-8' } : {},
         })
       },
-      window: { addEventListener() {}, removeEventListener() {} },
-      setTimeout: (callback) => {
+      window: {
+        addEventListener() {},
+        removeEventListener() {},
+        history: { state: server.routerState },
+      },
+      setTimeout: (callback, delay) => {
         const id = Symbol()
-        timers.set(id, callback)
+        timers.set(id, { callback, delay })
         return id
       },
       clearTimeout: (id) => timers.delete(id),
@@ -182,8 +210,10 @@ function mountChat(t, server) {
     requests,
     notices,
     unmount,
-    runTimers() {
-      for (const [id, callback] of [...timers]) {
+    pendingTimers: () => [...timers.values()].map(({ delay }) => delay),
+    runTimers(onlyDelay) {
+      for (const [id, { callback, delay }] of [...timers]) {
+        if (onlyDelay != null && onlyDelay !== delay) continue
         timers.delete(id)
         callback()
       }
@@ -404,9 +434,11 @@ test('并发撞车原样保留输入，重连事件去重，失败时保留旧�
   await flush()
   for (const tab of [a, b, c]) {
     assert.deepEqual(tab.text(), ['创建网站', '旧预览已交付', '修改标题', '构建一次'])
-    assert.deepEqual(tab.state.messages.at(-1).statuses, [
-      { id: '31-11', text: '正在修复并重新构建（第 2 次）' },
-    ])
+    assert.equal(tab.state.messages.at(-1).process.liveTitle, '正在修复并重新构建（第 2 次）')
+    assert.deepEqual(
+      tab.state.messages.at(-1).process.entries.map(({ id }) => id),
+      ['31-11'],
+    )
     assert.equal(tab.state.previewUrl, preview)
   }
 
@@ -726,4 +758,425 @@ test('预览脚本点选 SVG 后，聊天提交选择器并在任务交付后更
   tab.streams[0].emit('done', '50-1', { taskId, status: 'success' })
   await flush()
   assert.equal(tab.state.previewUrl, preview + '?task=' + taskId)
+})
+
+const attachment = (id) => ({
+  id: String(id),
+  url: '/api/app/chat/images/' + id + '/content',
+  mimeType: 'image/png',
+  sizeBytes: 9,
+  width: 10,
+  height: 10,
+})
+const imageFile = (name = '参考图.png') => new File(['png bytes'], name, { type: 'image/png' })
+const stoppedProcess = {
+  version: 1,
+  startedAt: '2026-11-29T02:00:00Z',
+  finishedAt: '2026-11-29T02:00:11Z',
+  durationMs: 11_000,
+  outcome: 'cancelled',
+  items: [{ id: 'reply-saved', kind: 'reply', text: '历史中保存的过程' }],
+}
+const businessError = (message, data) => ({ data: { code: 40000, message, data } })
+
+test('刷新恢复提交阶段，运行中 Enter 保留草稿，提交阶段禁止取消', async (t) => {
+  const taskId = 'committing-task'
+  const tab = mountChat(t, {
+    active: () => active(taskId, 'committing'),
+    history: () => oldHistory,
+    cancel: () => assert.fail('交付中不得调用取消'),
+    submit: () => assert.fail('运行中 Enter 不得重新提交'),
+  })
+  await flush()
+  assert.equal(tab.state.stopLabel, '正在交付，无法停止')
+  assert.equal(tab.state.messages.at(-1).process.liveTitle, '正在交付网站')
+  tab.state.userInput = '下一轮'
+  let prevented = false
+  tab.state.handleChatKey({
+    key: 'Enter',
+    preventDefault() {
+      prevented = true
+    },
+  })
+  await tab.state.stopGeneration()
+  assert.equal(prevented, true)
+  assert.equal(tab.state.userInput, '下一轮')
+  tab.streams[0].emit('status', '22-0', { taskId, phase: 'building', itemId: 'bld-1', attempt: 1 })
+  assert.equal(tab.state.messages.at(-1).process.liveTitle, '正在交付网站')
+  assert.equal(tab.state.messages.at(-1).process.entries.length, 1)
+})
+
+test('取消业务拒绝或网络失败时恢复按钮，交付竞态时切成禁用态', async (t) => {
+  const answers = [
+    () => businessError('暂时不能停止'),
+    () => {
+      throw new Error('网络连接断开')
+    },
+    () => businessError('任务正在交付', { code: 'TASK_COMMITTING' }),
+  ]
+  const tab = mountChat(t, {
+    active: () => active('stop-errors'),
+    history: () => oldHistory,
+    cancel: (id, { timeout, signal }) => {
+      assert.equal(id, 'stop-errors')
+      assert.equal(timeout, 10_000)
+      assert.ok(signal instanceof AbortSignal)
+      return answers.shift()()
+    },
+  })
+  await flush()
+  for (const [expected, notice] of [
+    ['停止生成', '暂时不能停止'],
+    ['停止生成', '网络连接断开'],
+    ['正在交付，无法停止', '任务正在交付'],
+  ]) {
+    const cancelling = tab.state.stopGeneration()
+    assert.equal(tab.state.liveTask.cancelling, true)
+    await cancelling
+    assert.equal(tab.state.liveTask.cancelling, false)
+    assert.equal(tab.state.stopLabel, expected)
+    assert.deepEqual(tab.notices.at(-1), { text: notice, type: 'warning' })
+    assert.deepEqual(tab.pendingTimers(), [])
+  }
+})
+
+test('取消受理后 SSE 仍在线时只主动核对一次，并处理快照和历史读取失败', async (t) => {
+  let snapshot = active('stop-timeout')
+  let records = oldHistory
+  let cancelCalls = 0
+  const tab = mountChat(t, {
+    active: () => snapshot,
+    history: () => records,
+    cancel: () => {
+      cancelCalls++
+      return response({ status: 'running' })
+    },
+  })
+  await flush()
+  assert.equal(tab.state.stopLabel, '停止生成')
+  for (const { nextSnapshot, nextRecords, expected } of [
+    { nextSnapshot: snapshot, nextRecords: oldHistory, expected: '生成仍在运行，可以重试停止' },
+    {
+      nextSnapshot: businessError('快照暂不可用'),
+      nextRecords: oldHistory,
+      expected: '取消状态待确认，请重试或刷新',
+    },
+    {
+      nextSnapshot: snapshot,
+      nextRecords: businessError('历史暂不可用'),
+      expected: '取消状态待确认，请重试或刷新',
+    },
+  ]) {
+    snapshot = nextSnapshot
+    records = nextRecords
+    const first = tab.state.stopGeneration()
+    await tab.state.stopGeneration()
+    await first
+    assert.equal(tab.state.stopLabel, '正在停止生成')
+    assert.equal(tab.streams[0].readyState, 1)
+    assert.deepEqual(tab.pendingTimers(), [5000])
+    const requestCount = tab.requests.length
+    tab.runTimers(5000)
+    await flush()
+    assert.equal(tab.state.stopLabel, '停止生成')
+    assert.deepEqual(tab.notices.at(-1), { text: expected, type: 'warning' })
+    const newRequests = tab.requests.slice(requestCount)
+    assert.equal(newRequests.filter(({ url }) => url.endsWith('/active')).length, 1)
+    assert.ok(newRequests.every(({ timeout }) => timeout === 5000))
+    assert.deepEqual(tab.pendingTimers(), [])
+  }
+  assert.equal(cancelCalls, 3)
+  assert.equal(tab.streams.length, 1)
+})
+
+test('取消终态立即显示权威过程，多标签页同步并保留各自预览和草稿', async (t) => {
+  const taskId = 'cancel-shared'
+  let task = active(taskId)
+  let records = [row(3, 'user', '本轮请求'), ...oldHistory]
+  let resolveHistory
+  let delayedHistory
+  const server = {
+    active: () => task,
+    history: () => delayedHistory ?? records,
+    cancel: () => response({ status: 'running' }),
+  }
+  const a = mountChat(t, server)
+  const b = mountChat(t, server)
+  await flush()
+  a.state.userInput = '下一轮 A'
+  b.state.userInput = '下一轮 B'
+  await a.state.stopGeneration()
+  await b.state.stopGeneration()
+  for (const tab of [a, b]) {
+    await flush()
+    tab.streams[0].emit('status', '51-1', {
+      taskId,
+      phase: 'process_reply',
+      itemId: 'older',
+      text: '本地未保存',
+    })
+  }
+  await flush()
+  delayedHistory = new Promise((resolve) => {
+    resolveHistory = resolve
+  })
+  task = active(taskId, 'cancelled')
+  records = [{ ...row(4, 'ai', '已停止生成'), processRecord: stoppedProcess }, ...records]
+  const buildResult = { success: false }
+  for (const tab of [a, b]) {
+    tab.streams[0].emit('cancelled', '51-2', {
+      taskId,
+      status: 'cancelled',
+      processRecord: stoppedProcess,
+      buildResult,
+    })
+    assert.equal(tab.text().at(-1), '已停止生成')
+    const latest = tab.state.messages.at(-1)
+    assert.deepEqual(latest.buildResult, buildResult)
+    assert.deepEqual(latest.process.entries, stoppedProcess.items)
+    assert.equal(latest.process.durationMs, 11_000)
+    assert.equal(tab.state.previewUrl, preview)
+    assert.deepEqual(tab.pendingTimers(), [])
+  }
+  const realtime = a.state.messages.at(-1).process
+  resolveHistory(records)
+  await flush()
+  assert.equal(a.state.liveTask, undefined)
+  assert.equal(b.state.liveTask, undefined)
+  assert.equal(a.state.userInput, '下一轮 A')
+  assert.equal(b.state.userInput, '下一轮 B')
+  const refreshed = mountChat(t, server)
+  await flush()
+  assert.deepEqual(refreshed.state.messages.at(-1).process, realtime)
+  assert.equal(refreshed.state.previewUrl, preview)
+  assert.equal(refreshed.streams.length, 0)
+})
+
+test('取消终态丢失时一次核对找回已停止状态，过期事件也读取历史', async (t) => {
+  for (const expired of [false, true]) {
+    const taskId = 'stop-recover-' + expired
+    let task = active(taskId)
+    let records = [row(3, 'user', '本轮请求'), ...oldHistory]
+    const tab = mountChat(t, {
+      active: () => task,
+      history: () => records,
+      cancel: () => response({ status: 'running' }),
+    })
+    await flush()
+    tab.streams[0].emit('message', '1-1', { taskId, d: '应被终态替换的临时文本' })
+    await tab.state.stopGeneration()
+    task = active(taskId, 'cancelled')
+    records = [{ ...row(4, 'ai', '已停止生成'), processRecord: stoppedProcess }, ...records]
+    if (expired) tab.streams[0].emit('status', '0-0', { taskId, phase: 'resync_required' })
+    else tab.runTimers(5000)
+    await flush()
+    assert.equal(tab.state.isChatBusy, false)
+    assert.equal(tab.text().at(-1), '已停止生成')
+    assert.equal(tab.state.messages.at(-1).process.outcome, 'cancelled')
+    assert.equal(tab.state.previewUrl, preview)
+    assert.equal(tab.streams[0].readyState, 2)
+    assert.deepEqual(tab.pendingTimers(), [])
+  }
+})
+
+test('首页纯图创建只用返回 ID 导航并携带当前附件，工作区首轮补图不读公开详情', async (t) => {
+  const image = attachment('1900000000000000081')
+  const pushes = []
+  const addRequests = []
+  const toast = { warning: assert.fail, error: assert.fail }
+  const home = evaluate(homeCode, {
+    'vue-router': {
+      useRouter: () => ({
+        async push(value) {
+          pushes.push(value)
+        },
+      }),
+    },
+    'ant-design-vue': { message: toast },
+    '@ant-design/icons-vue': {},
+    '@/stores/loginUser': { useLoginUserStore: () => ({ loginUser: { id: '456' } }) },
+    '@/api/appController': {
+      addApp: async (data) => {
+        addRequests.push(data)
+        return response(appId)
+      },
+      listMyAppVoByPage: async () => response({ records: [] }),
+      listGoodAppVoByPage: async () => response({ records: [] }),
+    },
+    '@/components/AppCard.vue': {},
+    '@/components/ImageAttachmentStrip.vue': {},
+    '@/composables/useImageAttachments': evaluate(attachmentsCode, {
+      '@/api/appTaskController': { uploadChatImage: async () => response(image) },
+    }),
+  }).default
+  home.render = () => null
+  const renderer = createRenderer({ createComment: () => ({}), insert() {}, remove() {} })
+  const ui = renderer.createApp(home)
+  t.after(() => ui.unmount())
+  const state = ui.mount({}).$.setupState
+  state.addFiles([imageFile()])
+  await flush()
+  await state.createApp()
+  assert.deepEqual(addRequests, [{ initPrompt: '', initImageIds: [image.id] }])
+  assert.deepEqual(pushes, [
+    {
+      name: '应用对话',
+      params: { id: appId },
+      state: { initialChatImages: { appId, attachments: [image] } },
+    },
+  ])
+
+  for (const routerState of [
+    pushes[0].state,
+    undefined,
+    { initialChatImages: { appId: 'other', attachments: [image] } },
+  ]) {
+    let records = []
+    const tab = mountChat(t, {
+      routerState,
+      app: () => ({ initImages: [attachment('999')], initPrompt: '请根据图片生成网站' }),
+      active: () => null,
+      history: () => records,
+      submit: (data) => {
+        assert.equal(data.clientRequestId, 'init:' + appId)
+        assert.deepEqual(data.imageIds, routerState === pushes[0].state ? [image.id] : undefined)
+        records = [{ ...row(3, 'user', data.message), attachments: [image] }]
+        return { taskId: 'init-image', status: 'running', reused: false, conflict: false }
+      },
+    })
+    await flush()
+    if (routerState === pushes[0].state)
+      assert.deepEqual(tab.state.messages[0].attachments, [image])
+    tab.streams[0].emit('status', '11-1', {
+      taskId: 'init-image',
+      phase: 'process_reply',
+      itemId: 'reply-1',
+      text: '开始',
+    })
+    await flush()
+    assert.deepEqual(tab.state.messages[0].attachments, [image])
+    assert.equal(tab.state.messages[0].key, 'history:3')
+    assert.equal(tab.state.messages.filter((entry) => entry.type === 'user').length, 1)
+    assert.equal(tab.streams[0].readyState, 1)
+  }
+})
+
+test('工作区纯图发送，重试复用请求 ID 而顺序变化生成新 ID，接受后保留刚编辑的新草稿', async (t) => {
+  const first = attachment('1900000000000000081')
+  const second = attachment('1900000000000000082')
+  const requests = []
+  let finish
+  const tab = mountChat(t, {
+    active: () => null,
+    history: () => oldHistory,
+    upload: (file) => response(file.name.startsWith('one') ? first : second),
+    submit: (data) => {
+      requests.push(data)
+      if (requests.length < 3) return businessError('请求失败')
+      return new Promise((resolve) => {
+        finish = resolve
+      })
+    },
+  })
+  await flush()
+  tab.state.addFiles([imageFile('one.png'), imageFile('two.png')])
+  await tab.state.sendMessage()
+  assert.equal(requests.length, 0)
+  await flush()
+  await tab.state.sendMessage()
+  await tab.state.sendMessage()
+  assert.equal(requests[0].message, '')
+  assert.deepEqual(requests[0].imageIds, [first.id, second.id])
+  assert.equal(requests[0].clientRequestId, requests[1].clientRequestId)
+
+  tab.state.removeImage(tab.state.images[0].key)
+  tab.state.addFiles([imageFile('one.png')])
+  await flush()
+  const sending = tab.state.sendMessage()
+  assert.deepEqual(requests[2].imageIds, [second.id, first.id])
+  assert.notEqual(requests[2].clientRequestId, requests[1].clientRequestId)
+  tab.state.userInput = '等待提交时写的新草稿'
+  finish({ taskId: 'image-task', status: 'running', conflict: false, reused: false })
+  await sending
+  assert.equal(tab.state.userInput, '等待提交时写的新草稿')
+  assert.deepEqual(tab.state.readyImageIds, [second.id, first.id])
+  assert.deepEqual(tab.state.messages.at(-2).attachments, [second, first])
+})
+
+test('上传失败的图片阻止工作区提交，重试成功后清除被接受的纯图草稿', async (t) => {
+  const image = attachment('1900000000000000081')
+  let attempts = 0
+  let records = oldHistory
+  const tab = mountChat(t, {
+    active: () => null,
+    history: () => records,
+    upload: () => (++attempts === 1 ? businessError('图片上传失败') : response(image)),
+    submit: (data) => {
+      assert.deepEqual(data.imageIds, [image.id])
+      assert.equal(data.message, '')
+      records = [{ ...row(3, 'user', '请根据图片生成网站'), attachments: [image] }, ...records]
+      return { taskId: 'image-retry', conflict: false, reused: false }
+    },
+  })
+  await flush()
+  tab.state.addFiles([imageFile()])
+  await flush()
+  assert.equal(tab.state.imagesFailed, true)
+  await tab.state.sendMessage()
+  assert.equal(tab.streams.length, 0)
+  tab.state.retryImage(tab.state.images[0].key)
+  await flush()
+  await tab.state.sendMessage()
+  assert.equal(tab.state.images.length, 0)
+  tab.streams[0].emit('message', '20-1', { taskId: 'image-retry', d: '开始生成' })
+  await flush()
+  assert.deepEqual(tab.state.messages.at(-2).attachments, [image])
+  assert.equal(tab.state.messages.at(-2).content, '请根据图片生成网站')
+  assert.equal(tab.state.messages.length, 4)
+})
+
+test('成功与失败终态也使用权威过程，正式预览只在成功时切换', async (t) => {
+  for (const [event, status] of [
+    ['done', 'success'],
+    ['business-error', 'failed'],
+  ]) {
+    const taskId = 'terminal-' + status
+    let history = oldHistory
+    let reconcile
+    let resolveHistory
+    const tab = mountChat(t, {
+      active: () => active(taskId),
+      history: () => reconcile ?? history,
+    })
+    await flush()
+    const stream = tab.streams[0]
+    stream.emit('status', '20-1', {
+      taskId,
+      phase: 'process_reply',
+      itemId: 'partial-reply',
+      text: '回放中的步骤',
+    })
+    await flush()
+    const processRecord = { ...stoppedProcess, outcome: status }
+    const buildResult = { success: status === 'success' }
+    const finalSummary = '生成摘要'
+    history = [{ ...row(3, 'ai', finalSummary), processRecord }, ...oldHistory]
+    reconcile = new Promise((resolve) => {
+      resolveHistory = resolve
+    })
+    stream.emit('message', '20-2', { taskId, d: finalSummary })
+    stream.emit(event, '20-3', { taskId, status, processRecord, buildResult })
+    const realtime = tab.state.messages.at(-1)
+    assert.equal(realtime.content, finalSummary)
+    assert.equal(realtime.process.outcome, status)
+    assert.deepEqual(realtime.process.entries, processRecord.items)
+    assert.deepEqual(realtime.buildResult, buildResult)
+    const expectedPreview = status === 'success' ? preview + '?task=' + taskId : preview
+    assert.equal(tab.state.previewUrl, expectedPreview)
+
+    resolveHistory(history)
+    await flush()
+    assert.deepEqual(tab.state.messages.at(-1).process, realtime.process)
+    assert.equal(tab.state.previewUrl, expectedPreview)
+  }
 })

@@ -1,12 +1,25 @@
+import asyncio
 import json
 import os
 import subprocess
+import sys
+from unittest.mock import AsyncMock
 from uuid import uuid4
 
+import httpx
 import pytest
 
+from app.agent.execution_authorizer import ExecutionAuthorizer
+from app.agent.responses import FunctionCall
+from app.agent.run_registry import RunRegistry
+from app.agent.runner import GenerationRunner
+from app.api.dependencies import get_history
 from app.builder import npm_builder
 from app.builder.npm_builder import NpmBuilder, _run_container
+from app.db.history_repository import HistorySnapshot
+from app.main import create_app
+from app.tools.external_tools import ExternalTools
+from app.tools.sensitive_urls import REDACTED, SensitiveURLs
 
 pytestmark = [
     pytest.mark.integration,
@@ -67,6 +80,7 @@ async def test_npm_lifecycle_and_build_only_see_task_files_and_safe_env(tmp_path
 
     execute_docker = npm_builder._docker
     networks = []
+    task_id = uuid4()
 
     async def inspect_then_run(args, log):
         if args[0] == "start":
@@ -74,6 +88,7 @@ async def test_npm_lifecycle_and_build_only_see_task_files_and_safe_env(tmp_path
                 ["docker", "inspect", args[-1]], capture_output=True, check=True,
             )
             [container] = json.loads(inspected.stdout)
+            assert container["Config"]["Labels"]["paimeng.task_id"] == str(task_id)
             host = container["HostConfig"]
             [mount] = host["Mounts"]
             assert mount["Type"] == "bind" and mount["Target"] == "/workspace"
@@ -83,7 +98,7 @@ async def test_npm_lifecycle_and_build_only_see_task_files_and_safe_env(tmp_path
         return await execute_docker(args, log)
 
     monkeypatch.setattr(npm_builder, "_docker", inspect_then_run)
-    builder = NpmBuilder()
+    builder = NpmBuilder(task_id=task_id)
     first = await builder.build(workspace)
     assert not first.success and first.step == "build", first
     assert "fixture needs repair" in first.log
@@ -112,3 +127,188 @@ async def test_timeout_removes_container_and_its_child_processes(tmp_path, monke
         capture_output=True, check=True,
     )
     assert not check.stdout.strip()
+
+
+async def test_container_diagnostics_redacted_and_daemon_logs_disabled(tmp_path, monkeypatch):
+    signed = "https://private-gateway.example/object?synthetic=private-value"
+    urls = SensitiveURLs()
+    urls.register(signed)
+    execute_docker = npm_builder._docker
+    daemon_logs = []
+
+    async def read_after_attach(args, log):
+        code = await execute_docker(args, log)
+        if args[0] == "start":
+            inspected = subprocess.run(["docker", "inspect", args[-1]], capture_output=True, check=True)
+            [container] = json.loads(inspected.stdout)
+            assert container["HostConfig"]["LogConfig"]["Type"] == "none"
+            daemon_logs.append(subprocess.run(["docker", "logs", args[-1]], capture_output=True, check=False))
+        return code
+
+    monkeypatch.setattr(npm_builder, "_docker", read_after_attach)
+    (tmp_path / "log.cjs").write_text(
+        f"process.stderr.write('error: fixture {signed}'); process.exitCode = 1", encoding="utf-8",
+    )
+    result = await _run_container(tmp_path, "build", ["node", "log.cjs"], 60, sensitive_urls=urls)
+    assert not result.success and result.step == "build"
+    assert f"error: fixture {REDACTED}" in result.log and signed not in result.log
+    [docker_logs] = daemon_logs
+    assert docker_logs.returncode != 0 and b"does not support reading" in docker_logs.stderr
+    assert signed.encode() not in docker_logs.stdout + docker_logs.stderr
+
+
+async def test_cancel_recovers_a_real_container_after_builder_process_is_killed(tmp_path, settings, monkeypatch):
+    task_id = uuid4()
+    decoy = f"cancellation-foreign-{uuid4().hex}"
+    child_code = """
+import asyncio
+import sys
+from pathlib import Path
+from uuid import UUID
+
+from app.builder import npm_builder
+
+execute_docker = npm_builder._docker_output
+
+async def report_ready(arguments, push):
+    seen = b''
+    def observe(chunk):
+        nonlocal seen
+        if arguments[0] == 'start' and seen is not None:
+            seen += chunk
+            if b'paimeng-build-started' in seen:
+                print('paimeng-build-started', flush=True)
+                seen = None
+        push(chunk)
+    return await execute_docker(arguments, observe)
+
+npm_builder._docker_output = report_ready
+asyncio.run(npm_builder._run_container(
+    Path(sys.argv[1]), 'build',
+    ['node', '-e', "console.log('paimeng-build-started'); setInterval(() => {}, 1000)"],
+    60, task_id=UUID(sys.argv[2]),
+))
+"""
+    child = await asyncio.create_subprocess_exec(
+        sys.executable, "-c", child_code, str(tmp_path), str(task_id),
+        stdout=asyncio.subprocess.PIPE,
+    )
+    try:
+        assert (await asyncio.wait_for(child.stdout.readline(), 20)).strip() == b"paimeng-build-started"
+        [active] = await npm_builder._task_containers(task_id)
+        child.kill()
+        await asyncio.wait_for(child.wait(), 5)
+        assert await npm_builder._task_containers(task_id) == [active]
+
+        # Docker 按标签值精确匹配，共享任务 ID 前缀的容器也不会被清理。
+        subprocess.run(
+            ["docker", "create", "--name", decoy, "--label", f"paimeng.task_id={task_id}-other",
+             "--network=none", npm_builder.NODE_IMAGE],
+            capture_output=True, check=True, timeout=10,
+        )
+        app = create_app(settings)
+        app.state.settings = settings
+        app.state.runs = RunRegistry()
+        path = f"/internal/v1/generation/runs/{task_id}/cancel"
+        docker = npm_builder._docker
+
+        async def fail_remove(arguments, log):
+            if arguments[0] == "rm":
+                return 1
+            return await docker(arguments, log)
+
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test",
+            headers={"X-Internal-Token": settings.internal_api_token.get_secret_value()},
+        ) as client:
+            with monkeypatch.context() as fail:
+                fail.setattr(npm_builder, "_docker", fail_remove)
+                assert (await client.post(path)).json() == {"status": "pending"}
+                assert await npm_builder._task_containers(task_id) == [active]
+            assert (await client.post(path)).json() == {"status": "stopped"}
+            assert (await client.post(path)).json() == {"status": "stopped"}
+        assert await npm_builder._task_containers(task_id) == []
+        assert subprocess.run(
+            ["docker", "inspect", decoy], capture_output=True, timeout=10,
+        ).returncode == 0
+    finally:
+        if child.returncode is None:
+            child.kill()
+            await child.wait()
+        await npm_builder.stop_task_containers(task_id)
+        subprocess.run(["docker", "rm", "--force", decoy], capture_output=True, timeout=10)
+
+
+async def test_cancel_running_vue_waits_for_real_build_container_exit(tmp_path, settings, make_message, monkeypatch):
+    task_id = uuid4()
+    workspace = tmp_path / "code_staging" / "vue_project_123" / str(task_id)
+    workspace.mkdir(parents=True)
+    (workspace / "package.json").write_text(json.dumps({
+        "name": "cancellation-fixture", "version": "1.0.0", "scripts": {"build": "node build.cjs"},
+    }), encoding="utf-8")
+    (workspace / "build.cjs").write_text(
+        "console.log('paimeng-build-running'); setInterval(() => {}, 1000)", encoding="utf-8",
+    )
+
+    entered = asyncio.Event()
+    execute_docker = npm_builder._docker_output
+
+    async def tap_start(arguments, push):
+        seen = bytearray()
+
+        def observe(chunk):
+            if arguments[0] == "start" and not entered.is_set():
+                seen.extend(chunk)
+                if b"paimeng-build-running" in seen:
+                    entered.set()
+            push(chunk)
+
+        return await execute_docker(arguments, observe)
+
+    monkeypatch.setattr(npm_builder, "_docker_output", tap_start)
+
+    class Model:
+        token_count = staticmethod(len)
+
+        async def stream(self, turn, _items, schemas):
+            assert schemas is not None, "取消期间不得发起总结"
+            turn.calls[0] = FunctionCall("exit", "exit", "{}")
+            yield ""
+
+    app = create_app(settings)
+    app.state.settings = settings
+    app.state.runs = RunRegistry()
+    app.state.execution_authorizer = ExecutionAuthorizer(
+        settings, transport=httpx.MockTransport(lambda _: httpx.Response(204)),
+    )
+    app.state.generation = GenerationRunner(Model(), tmp_path, 10_000, ExternalTools(settings))
+    history = AsyncMock()
+    user = make_message(20)
+    history.start_generation.return_value = user
+    history.load_context.return_value = HistorySnapshot(1, [user])
+    app.dependency_overrides[get_history] = lambda: history
+    path = "/internal/v1/generation/runs"
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test",
+            headers={"X-Internal-Token": settings.internal_api_token.get_secret_value()},
+        ) as client, asyncio.TaskGroup() as group:
+            run = group.create_task(client.post(path, json={
+                "appId": "123", "userId": "456", "taskId": str(task_id), "codeGenType": "vue_project",
+                "message": "生成页面", "executionToken": "fixture-execution",
+            }))
+            await asyncio.wait_for(entered.wait(), 30)
+            assert len(await npm_builder._task_containers(task_id)) == 1
+            assert (await client.post(f"{path}/{task_id}/cancel")).json() == {"status": "pending"}
+            response = await asyncio.wait_for(run, 5)
+        assert response.status_code == 200
+        event, data = response.text.strip().split("\n\n")[-1].splitlines()
+        assert event == "event: cancelled"
+        cancelled = json.loads(data.removeprefix("data: "))
+        assert cancelled["buildResult"] is None
+        build = cancelled["processRecord"]["items"][-1]
+        assert build["kind"] == "build" and build["status"] == "failed"
+        assert await npm_builder._task_containers(task_id) == []
+        assert workspace.is_dir()
+    finally:
+        await npm_builder.stop_task_containers(task_id)

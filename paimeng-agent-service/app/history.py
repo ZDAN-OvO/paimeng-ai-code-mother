@@ -4,16 +4,20 @@ from uuid import UUID
 from redis.exceptions import RedisError
 
 from app.db.history_repository import HistoryRepository, HistorySnapshot, MessageWrite
-from app.db.models import GenerationStatus, HistoryMessage, MessageType
+from app.db.models import Attachments, GenerationStatus, HistoryMessage, MessageType, ProcessRecord
 from app.memory.versioned_redis_memory import VersionedRedisMemory
+from app.tools.sensitive_urls import SensitiveURLs
 
 logger = logging.getLogger(__name__)
 
 
 class HistoryService:
-    def __init__(self, repository: HistoryRepository, memory: VersionedRedisMemory):
+    def __init__(
+        self, repository: HistoryRepository, memory: VersionedRedisMemory, *, sensitive_urls: SensitiveURLs | None = None,
+    ):
         self.repository = repository
         self.memory = memory
+        self.sensitive_urls = sensitive_urls or SensitiveURLs()
 
     async def append(
         self,
@@ -22,21 +26,47 @@ class HistoryService:
         message_type: MessageType,
         message: str,
         task_id: int | None = None,
+        *,
+        attachments: Attachments | None = None,
     ) -> HistoryMessage:
-        result = await self.repository.append(app_id, user_id, message_type, message, task_id)
+        result = await self.repository.append(
+            app_id, user_id, message_type, self.sensitive_urls.redact(message), task_id, attachments=attachments,
+        )
         return await self._cache_write(app_id, result)
 
-    async def start_generation(self, app_id: int, user_id: int, task_id: UUID, content: str) -> HistoryMessage:
-        return await self._cache_write(app_id, await self.repository.start_generation(app_id, user_id, task_id, content))
+    async def start_generation(
+        self, app_id: int, user_id: int, task_id: UUID, content: str, *, attachments: Attachments | None = None,
+    ) -> HistoryMessage:
+        result = await self.repository.start_generation(
+            app_id, user_id, task_id, self.sensitive_urls.redact(content), attachments=attachments,
+        )
+        return await self._cache_write(app_id, result)
 
-    async def register_generation_user(self, app_id: int, user_id: int, task_id: UUID, content: str) -> HistoryMessage:
-        result = await self.repository.start_generation(app_id, user_id, task_id, content, allow_existing=True)
+    async def register_generation_user(
+        self, app_id: int, user_id: int, task_id: UUID, content: str, *, attachments: Attachments | None = None,
+    ) -> HistoryMessage:
+        result = await self.repository.start_generation(
+            app_id, user_id, task_id, self.sensitive_urls.redact(content), allow_existing=True, attachments=attachments,
+        )
         return await self._cache_write(app_id, result)
 
     async def commit_generation_result(
-        self, app_id: int, task_id: UUID, status: GenerationStatus, content: str, build_result: dict | None
+        self, app_id: int, task_id: UUID, status: GenerationStatus, content: str, build_result: dict | None,
+        process_record: ProcessRecord | None = None,
     ) -> HistoryMessage:
-        result = await self.repository.commit_generation_result(app_id, task_id, status, content, build_result)
+        result = await self.repository.commit_generation_result(
+            app_id, task_id, status, self.sensitive_urls.redact(content),
+            self.sensitive_urls.redact_json(build_result), self.sensitive_urls.redact_json(process_record),
+        )
+        if status == "cancelled":
+            # 这个版本同时移除两条消息，不能通过增量追加推进 Redis 的版本。
+            try:
+                observed = await self.memory.observe(app_id)
+                snapshot = await self.repository.snapshot(app_id)
+                await self.memory.rebuild(app_id, observed, snapshot)
+            except RedisError:
+                logger.warning("取消任务后重建对话缓存失败，appId=%d", app_id)
+            return result.message
         return await self._cache_write(app_id, result)
 
     async def _cache_write(self, app_id: int, result: MessageWrite) -> HistoryMessage:

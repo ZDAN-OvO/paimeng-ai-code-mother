@@ -7,13 +7,15 @@ import os
 import re
 import shutil
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from time import monotonic
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from anyio import CancelScope
 
+from app.tools.sensitive_urls import SensitiveURLs
 from app.tools.workspace_tools import WorkspaceError, resolve_safe_path, scan_workspace
 
 logger = logging.getLogger(__name__)
@@ -21,8 +23,10 @@ NODE_IMAGE = "node:22.22.0-bookworm-slim@sha256:dd9d21971ec4395903fa6143c2b9267d
 INSTALL_TIMEOUT = 300
 BUILD_TIMEOUT = 180
 MAX_BUILD_LOG = 4000
+MAX_LOG_LINE_BYTES = 8192
 ERROR_LINE = re.compile(r"\b(error|failed|cannot|exception|enoent|npm err)\b", re.IGNORECASE)
 PROXY_VARIABLES = ("HTTP_PROXY", "HTTPS_PROXY", "FTP_PROXY", "NO_PROXY", "ALL_PROXY")
+TASK_LABEL = "paimeng.task_id"
 
 
 @dataclass(frozen=True)
@@ -33,13 +37,16 @@ class BuildResult:
 
 
 class _CommandLog:
-    def __init__(self):
+    def __init__(self, sensitive_urls: SensitiveURLs | None = None):
+        self.sensitive_urls = sensitive_urls or SensitiveURLs()
         self.partial = b""
+        self.skipping_long_line = False
         self.tail: deque[str] = deque(maxlen=36)
         self.errors: deque[str] = deque(maxlen=20)
 
     def _line(self, encoded: bytes) -> None:
-        line = encoded.decode("utf-8", errors="replace").replace("\x00", "").strip()[:1000]
+        text = encoded.decode("utf-8", errors="replace").replace("\x00", "").strip()
+        line = self.sensitive_urls.redact(text)[:1000]
         if not line:
             return
         if ERROR_LINE.search(line):
@@ -47,13 +54,23 @@ class _CommandLog:
         self.tail.append(line)
 
     def push(self, chunk: bytes) -> None:
+        if self.skipping_long_line:
+            _, separator, chunk = chunk.partition(b"\n")
+            if not separator:
+                return
+            self.skipping_long_line = False
         *lines, self.partial = (self.partial + chunk).split(b"\n")
         for line in lines:
-            self._line(line)
-        self.partial = self.partial[-8192:]
+            if len(line) <= MAX_LOG_LINE_BYTES:
+                self._line(line)
+        if len(self.partial) > MAX_LOG_LINE_BYTES:
+            # 不截取超长行的任意一端，以免地址与用于识别它的前缀分离。
+            self.partial = b""
+            self.skipping_long_line = True
 
     def excerpt(self) -> str:
         self._line(self.partial)
+        self.partial = b""
         tail = "\n".join(self.tail)
         if not self.errors:
             return tail[-MAX_BUILD_LOG:]
@@ -62,6 +79,10 @@ class _CommandLog:
 
 
 async def _docker(arguments: list[str], log: _CommandLog) -> int:
+    return await _docker_output(arguments, log.push)
+
+
+async def _docker_output(arguments: list[str], push: Callable[[bytes], None]) -> int:
     process = await asyncio.create_subprocess_exec(
         "docker", *arguments, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
         stdin=asyncio.subprocess.DEVNULL,
@@ -69,7 +90,7 @@ async def _docker(arguments: list[str], log: _CommandLog) -> int:
     assert process.stdout is not None
     try:
         while chunk := await process.stdout.read(8192):
-            log.push(chunk)
+            push(chunk)
         return await process.wait()
     finally:
         if process.returncode is None:
@@ -81,6 +102,46 @@ async def _docker(arguments: list[str], log: _CommandLog) -> int:
                 await process.wait()
 
 
+async def _task_containers(task_id: UUID) -> list[str] | None:
+    output = bytearray()
+    code = await _docker_output(
+        ["ps", "--all", "--quiet", "--no-trunc", "--filter", f"label={TASK_LABEL}={task_id}"],
+        output.extend,
+    )
+    ids = output.split()
+    if code != 0 or any(not re.fullmatch(rb"[0-9a-f]{64}", id_) for id_ in ids):
+        return None
+    return [id_.decode("ascii") for id_ in ids]
+
+
+async def stop_task_containers(task_id: UUID) -> bool:
+    try:
+        async with asyncio.timeout(2.5):
+            ids = await _task_containers(task_id)
+            if not ids:
+                return ids == []
+            await _docker(["rm", "--force", *ids], _CommandLog())
+            # 另一个请求也可能先删掉容器，以重查结果为准。
+            return await _task_containers(task_id) == []
+    except (OSError, TimeoutError):
+        return False
+
+
+async def _create_container(arguments: list[str], log: _CommandLog, deadline: float) -> int:
+    async def create() -> int:
+        async with asyncio.timeout_at(deadline):
+            return await _docker(arguments, log)
+
+    creating = asyncio.create_task(create())
+    try:
+        return await asyncio.shield(creating)
+    except asyncio.CancelledError:
+        # 等 daemon 完成创建，再按名称清理，避免先 rm 后创建。
+        with CancelScope(shield=True):
+            await asyncio.gather(creating, return_exceptions=True)
+        raise
+
+
 def _mount(workspace: Path) -> str:
     result = io.StringIO()
     csv.writer(result, lineterminator="").writerow(
@@ -90,7 +151,8 @@ def _mount(workspace: Path) -> str:
 
 
 async def _run_container(
-    workspace: Path, step: str, command: list[str], timeout: int, *, network: bool = False
+    workspace: Path, step: str, command: list[str], timeout: int, *, network: bool = False,
+    sensitive_urls: SensitiveURLs | None = None, task_id: UUID | None = None,
 ) -> BuildResult:
     name = f"paimeng-npm-{uuid4().hex}"
     user = "1000:1000"
@@ -99,7 +161,7 @@ async def _run_container(
     # Docker CLI 可以把本机配置的代理 URL 自动注入容器，其中可能带认证信息。
     empty_proxies = [f"--env={name}=" for key in PROXY_VARIABLES for name in (key, key.lower())]
     create = [
-        "create", "--name", name, "--pull", "missing", "--init", "--entrypoint", command[0],
+        "create", "--name", name, "--pull", "missing", "--init", "--log-driver=none", "--entrypoint", command[0],
         "--user", user, "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges=true",
         "--pids-limit", "128", "--memory", "768m", "--memory-swap", "768m", "--cpus", "2",
         "--network", "bridge" if network else "none",
@@ -107,14 +169,16 @@ async def _run_container(
         "--tmpfs", "/tmp:rw,nosuid,nodev,size=512m,mode=1777",
         "--env", "HOME=/tmp", "--env", "NPM_CONFIG_CACHE=/tmp/npm-cache", "--env", "CI=true",
         *empty_proxies,
+        *([f"--label={TASK_LABEL}={task_id}"] if task_id is not None else []),
         NODE_IMAGE, *command[1:],
     ]
-    log = _CommandLog()
+    log = _CommandLog(sensitive_urls)
     try:
-        async with asyncio.timeout(timeout):
-            if await _docker(create, log) != 0:
-                return BuildResult(False, "container", log.excerpt() or "无法创建构建容器")
-            log = _CommandLog()
+        deadline = asyncio.get_running_loop().time() + timeout
+        if await _create_container(create, log, deadline) != 0:
+            return BuildResult(False, "container", log.excerpt() or "无法创建构建容器")
+        log = _CommandLog(sensitive_urls)
+        async with asyncio.timeout_at(deadline):
             code = await _docker(["start", "--attach", name], log)
             return BuildResult(code == 0, step, "" if code == 0 else log.excerpt() or f"退出码 {code}")
     except TimeoutError:
@@ -127,7 +191,7 @@ async def _run_container(
         with CancelScope(shield=True):
             try:
                 async with asyncio.timeout(20):
-                    cleanup_log = _CommandLog()
+                    cleanup_log = _CommandLog(sensitive_urls)
                     removed = await _docker(["rm", "--force", name], cleanup_log)
                     if removed and "No such container" not in cleanup_log.excerpt():
                         logger.error("清理构建容器失败，name=%s", name)
@@ -136,7 +200,9 @@ async def _run_container(
 
 
 class NpmBuilder:
-    def __init__(self):
+    def __init__(self, *, sensitive_urls: SensitiveURLs | None = None, task_id: UUID | None = None):
+        self.sensitive_urls = sensitive_urls or SensitiveURLs()
+        self.task_id = task_id
         self._installed_signature: tuple[bytes, bytes | None] | None = None
 
     async def build(self, workspace: Path) -> BuildResult:
@@ -152,7 +218,7 @@ class NpmBuilder:
             install = await _run_container(
                 workspace, "install",
                 ["npm", "install", "--ignore-scripts", "--no-audit", "--no-fund"],
-                INSTALL_TIMEOUT, network=True,
+                INSTALL_TIMEOUT, network=True, sensitive_urls=self.sensitive_urls, task_id=self.task_id,
             )
             if not install.success:
                 return install
@@ -160,7 +226,10 @@ class NpmBuilder:
             remaining = int(deadline - monotonic())
             if remaining <= 0:
                 return BuildResult(False, "install", f"安装依赖超过 {INSTALL_TIMEOUT} 秒")
-            rebuild = await _run_container(workspace, "install", ["npm", "rebuild", "--offline"], remaining)
+            rebuild = await _run_container(
+                workspace, "install", ["npm", "rebuild", "--offline"], remaining,
+                sensitive_urls=self.sensitive_urls, task_id=self.task_id,
+            )
             if not rebuild.success:
                 return rebuild
             scan_workspace(workspace)
@@ -174,7 +243,10 @@ class NpmBuilder:
             shutil.rmtree(dist)
         elif dist.exists():
             dist.unlink()
-        result = await _run_container(workspace, "build", ["npm", "run", "build"], BUILD_TIMEOUT)
+        result = await _run_container(
+            workspace, "build", ["npm", "run", "build"], BUILD_TIMEOUT,
+            sensitive_urls=self.sensitive_urls, task_id=self.task_id,
+        )
         scan_workspace(workspace)
         if not result.success:
             return result

@@ -8,7 +8,7 @@ import java.nio.file.Path;
 import java.util.UUID;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
-import org.springframework.http.HttpStatus;
+import org.springframework.mock.web.MockHttpServletResponse;
 import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.web.servlet.HandlerMapping;
 
@@ -51,19 +51,26 @@ class WorkspaceStagingTest {
         Path junction = entry.resolve("redirect");
         createDirectoryLink(junction, outside);
         try {
-            var controller = new StaticResourceController(workspace);
-            assertThat(controller.serveStaticResource("html_42", request("/static/html_42/index.html")).getStatusCode())
-                    .isEqualTo(HttpStatus.OK);
-            assertThat(controller.serveStaticResource("html_42",
-                    request("/static/html_42/redirect/secret.txt")).getStatusCode()).isEqualTo(HttpStatus.NOT_FOUND);
-            assertThat(controller.serveStaticResource("html_42",
-                    request("/static/html_42/../../outside/secret.txt")).getStatusCode()).isEqualTo(HttpStatus.NOT_FOUND);
+            var store = org.mockito.Mockito.mock(GenerationTaskStore.class);
+            org.mockito.Mockito.when(store.snapshotDeliveredWorkspace(org.mockito.ArgumentMatchers.anyLong(),
+                            org.mockito.ArgumentMatchers.any()))
+                    .thenAnswer(invocation -> invocation.<java.util.function.Supplier<?>>getArgument(1).get());
+            var controller = new StaticResourceController(workspace, store);
+            assertThat(previewStatus(controller, "/static/html_42/index.html")).isEqualTo(200);
+            assertThat(previewStatus(controller, "/static/html_42/redirect/secret.txt")).isEqualTo(404);
+            assertThat(previewStatus(controller, "/static/html_42/../../outside/secret.txt")).isEqualTo(404);
             assertThatThrownBy(() -> WorkspaceStagingManager.verifyProject(entry, "html"))
                     .isInstanceOf(IOException.class);
         } finally {
             Files.delete(junction);
         }
         assertThat(outside.resolve("secret.txt")).hasContent("outside");
+    }
+
+    private static int previewStatus(StaticResourceController controller, String path) throws IOException {
+        var response = new MockHttpServletResponse();
+        controller.serveStaticResource("html_42", request(path), response);
+        return response.getStatus();
     }
 
     private WorkspaceProperties workspace() {

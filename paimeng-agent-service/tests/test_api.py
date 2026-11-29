@@ -1,6 +1,7 @@
 import json
 from functools import partial
 from unittest.mock import AsyncMock
+from uuid import uuid4
 
 import httpx
 import pytest
@@ -15,6 +16,59 @@ from app.routing.type_router import InvalidRouteOutput, parse_code_gen_type
 HEADERS = {"X-Internal-Token": "test_internal_token"}
 ROUTE = "/internal/v1/routing/code-gen-type"
 MESSAGES = "/internal/v1/apps/123/messages"
+RUN = "/internal/v1/generation/runs"
+
+
+@pytest.mark.parametrize("patch", [
+    {"inputImageUrl": "https://fixture.test/image?q-signature=mock-private"},
+    {"url": "https://fixture.test/image?q-signature=mock-private"},
+    {"url": "/api/app/chat/images/23/content"},
+    {"id": 12}, {"id": "9223372036854775808"}, {"mimeType": "image/svg+xml"},
+    {"sizeBytes": 5 * 1024 * 1024 + 1}, {"width": 16_000, "height": 16_000},
+])
+def test_image_attachment_contract_rejects_signed_or_invalid_values(settings, patch):
+    history = AsyncMock()
+    app = create_app(settings)
+    app.dependency_overrides[get_history] = lambda: history
+    images = [{
+        "id": "12", "url": "/api/app/chat/images/12/content", "mimeType": "image/png",
+        "width": 1, "height": 1, "sizeBytes": 68, **patch,
+    }]
+    common = {"message": "做个网页", "userId": "456", "taskId": str(uuid4()), "attachments": images}
+    with TestClient(app) as client:
+        history_error = client.post(MESSAGES, json={**common, "messageType": "user"}, headers=HEADERS)
+        run_error = client.post(RUN, json={
+            **common, "appId": "123", "codeGenType": "html", "executionToken": "lease-fixture",
+        }, headers=HEADERS)
+
+    assert history_error.status_code == run_error.status_code == 422
+    assert "mock-private" not in history_error.text + run_error.text
+    assert "lease-fixture" not in run_error.text
+    history.start_generation.assert_not_called()
+    history.register_generation_user.assert_not_called()
+
+
+def test_images_require_runtime_token_and_history_forbids_it(settings):
+    app = create_app(settings)
+    history = AsyncMock()
+    app.dependency_overrides[get_history] = lambda: history
+    common = {"message": "参考图片", "userId": "456", "taskId": str(uuid4()), "attachments": [{
+        "id": "12", "url": "/api/app/chat/images/12/content", "mimeType": "image/png",
+        "width": 1, "height": 1, "sizeBytes": 68,
+    }]}
+    run = {**common, "appId": "123", "codeGenType": "html"}
+    with TestClient(app) as client:
+        assert client.post(RUN, json=run, headers=HEADERS).status_code == 422
+        assert client.post(RUN, json={**run, "executionToken": "  "}, headers=HEADERS).status_code == 422
+        assert client.post(RUN, json={
+            **run, "executionToken": "lease-fixture", "attachments": common["attachments"] * 2,
+        }, headers=HEADERS).status_code == 422
+        response = client.post(MESSAGES, json={
+            **common, "messageType": "user", "executionToken": "lease-fixture",
+        }, headers=HEADERS)
+        assert response.status_code == 422 and "lease-fixture" not in response.text
+    history.start_generation.assert_not_called()
+    history.register_generation_user.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -61,6 +115,8 @@ def test_admin_filter_preserves_java_paging_and_assistant_alias(settings, make_m
             "createTime": "2026-11-25T21:32:01",
             "updateTime": "2026-11-25T21:32:01",
             "isDelete": 0,
+            "processRecord": None,
+            "attachments": None,
         }],
         "totalRow": 11,
     }

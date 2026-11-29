@@ -1,22 +1,29 @@
 package com.zdan.paimengaicodemother.controller;
 
+import com.zdan.paimengaicodemother.agent.AgentServiceProperties;
 import com.zdan.paimengaicodemother.exception.BusinessException;
 import com.zdan.paimengaicodemother.exception.ErrorCode;
 import com.zdan.paimengaicodemother.exception.GlobalExceptionHandler;
 import com.zdan.paimengaicodemother.model.entity.User;
 import com.zdan.paimengaicodemother.service.UserService;
+import com.zdan.paimengaicodemother.task.GenerationTaskCoordinator;
 import com.zdan.paimengaicodemother.task.TaskEventSubscriptions;
 import jakarta.servlet.http.HttpServletRequest;
+import java.net.URI;
 import java.util.UUID;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.springframework.dao.DataAccessResourceFailureException;
 import org.springframework.http.MediaType;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
@@ -54,5 +61,21 @@ class TaskEventsAuthorizationTest {
                         .header("Last-Event-ID", cursor))
                 .andExpect(status().is(expectedStatus))
                 .andExpect(content().string(""));
+    }
+
+    @Test
+    void internalExecutionAuthorizationFailsClosedWhenItCannotReadTheLease() throws Exception {
+        long appId = 42;
+        UUID taskId = UUID.randomUUID();
+        var coordinator = mock(GenerationTaskCoordinator.class);
+        doThrow(new DataAccessResourceFailureException("租约不可读")).when(coordinator)
+                .authorizeExecution(appId, taskId, "lease");
+        var mvc = MockMvcBuilders.standaloneSetup(new InternalChatImageController(coordinator,
+                        new AgentServiceProperties(URI.create("http://127.0.0.1"), "test-token")))
+                .setControllerAdvice(new GlobalExceptionHandler()).build();
+        mvc.perform(post("/internal/v1/apps/{appId}/tasks/{taskId}/authorize-execution", appId, taskId)
+                        .contentType(MediaType.APPLICATION_JSON).header("X-Internal-Token", "test-token")
+                        .content("{\"executionToken\":\"lease\"}"))
+                .andExpect(status().isServiceUnavailable()).andExpect(content().string(""));
     }
 }

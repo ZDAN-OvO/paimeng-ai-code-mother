@@ -1,5 +1,6 @@
 package com.zdan.paimengaicodemother.model.entity;
 
+import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.mybatisflex.annotation.Column;
 import com.mybatisflex.annotation.Id;
 import com.mybatisflex.annotation.KeyType;
@@ -7,11 +8,12 @@ import com.mybatisflex.annotation.Table;
 
 import java.io.Serializable;
 import java.time.LocalDateTime;
+import java.util.List;
 
 import java.io.Serial;
 
-import com.mybatisflex.codegen.constant.GenTypeConst;
 import com.mybatisflex.core.keygen.KeyGenerators;
+import com.zdan.paimengaicodemother.utils.LongListJsonbTypeHandler;
 import lombok.AllArgsConstructor;
 import lombok.Builder;
 import lombok.Data;
@@ -55,6 +57,10 @@ public class App implements Serializable {
      */
     @Column("initPrompt")
     private String initPrompt;
+
+    @JsonIgnore
+    @Column(value = "init_image_ids", typeHandler = LongListJsonbTypeHandler.class)
+    private List<Long> initImageIds;
 
     /**
      * 代码生成类型（枚举）

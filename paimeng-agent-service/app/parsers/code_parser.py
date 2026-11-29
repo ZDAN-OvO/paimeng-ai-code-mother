@@ -1,3 +1,5 @@
+"""已弃用：仅保留旧版 Markdown 代码块落盘实现。生成流程使用文件工具。"""
+
 import re
 from html.parser import HTMLParser
 from pathlib import Path

@@ -60,7 +60,7 @@ jobs:
         run: |
           docker exec "$POSTGRES_CONTAINER" createdb -U postgres paimeng_java
           docker exec "$POSTGRES_CONTAINER" createdb -U postgres paimeng_agent
-          for schema in sql/pg/01_init_java_db.sql sql/pg/03_generation_task.sql; do
+          for schema in sql/pg/01_init_java_db.sql sql/pg/03_generation_task.sql sql/pg/06_java_image_attachments.sql sql/pg/05_java_task_cancel.sql; do
             if [[ -f "$schema" ]]; then
               docker exec -i "$POSTGRES_CONTAINER" psql -X -U postgres -d paimeng_java -v ON_ERROR_STOP=1 < "$schema"
             fi
@@ -88,7 +88,7 @@ jobs:
         working-directory: paimeng-frontend
         run: |
           npm ci
-          if [[ -f tests/app-chat-task.test.mjs ]]; then
-            node --test tests/app-chat-task.test.mjs
+          if compgen -G 'tests/*.test.mjs' > /dev/null; then
+            node --test tests/*.test.mjs
           fi
           npm run build
