@@ -8,6 +8,7 @@ type FoldEntry =
 export interface FoldViewModel {
   isLive: boolean
   liveTitle: string
+  pendingHistory?: boolean
   durationMs?: number
   outcome?: API.AgentProcessOutcome
   entries: FoldEntry[]
@@ -149,4 +150,37 @@ export function formatProcessDuration(durationMs: number) {
   if (seconds < 60) return '用时 ' + seconds + ' 秒'
   const remainder = seconds % 60
   return '用时 ' + Math.floor(seconds / 60) + ' 分' + (remainder ? ' ' + remainder + ' 秒' : '钟')
+}
+
+export function getProcessFoldTitle(model: FoldViewModel) {
+  if (model.isLive) return model.liveTitle
+  if (model.pendingHistory) return '结果待同步'
+  const duration = formatProcessDuration(model.durationMs ?? 0)
+  if (model.outcome === 'failed') return '执行失败，' + duration
+  if (model.outcome === 'cancelled') return '已停止，' + duration
+  return duration
+}
+
+export function sameProcessRecord(
+  streamed: API.AgentProcessRecord,
+  saved: API.AgentProcessRecord | null | undefined,
+) {
+  if (
+    !saved ||
+    streamed.version !== saved.version ||
+    streamed.startedAt !== saved.startedAt ||
+    streamed.finishedAt !== saved.finishedAt ||
+    streamed.durationMs !== saved.durationMs ||
+    streamed.outcome !== saved.outcome ||
+    streamed.items.length !== saved.items.length
+  ) {
+    return false
+  }
+
+  return streamed.items.every((item, index) => {
+    const other = saved.items[index]!
+    return Object.keys({ ...item, ...other }).every(
+      (key) => Reflect.get(item, key) === Reflect.get(other, key),
+    )
+  })
 }

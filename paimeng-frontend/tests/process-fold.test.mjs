@@ -2,8 +2,9 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import test from 'node:test'
+import { compileScript, parse } from '@vue/compiler-sfc'
 import ts from 'typescript'
-import { effectScope } from 'vue'
+import { createRenderer, effectScope, h, nextTick, reactive } from 'vue'
 
 const require = createRequire(import.meta.url)
 function load(path, imports = {}, globals = {}) {
@@ -93,6 +94,82 @@ test('权威终态覆盖本地过程，旧历史只显示 Markdown 正文，用�
   assert.equal(formatProcessDuration(view.durationMs), '用时 26 秒')
   assert.equal(formatProcessDuration(60_000), '用时 1 分钟')
   assert.equal(formatProcessDuration(62_300), '用时 1 分 2 秒')
+})
+
+test('折叠组件按下方可见内容画横线，并标出组内工具、构建和终态失败', async () => {
+  const source = readFileSync(new URL('../src/components/AgentProcessFold.vue', import.meta.url), 'utf8')
+  const script = compileScript(parse(source).descriptor, { id: 'fold', inlineTemplate: true })
+  const code = ts.transpileModule(script.content, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2021 },
+  }).outputText
+  const exports = {}
+  new Function('require', 'exports', code)((id) => {
+    if (id === '@/components/MarkdownRenderer.vue') return { default: { render: () => null } }
+    if (id === '@/utils/processFold') return load('utils/processFold.ts')
+    return require(id)
+  }, exports)
+
+  const node = (tag, text = '') => ({ tag, text, children: [], props: {} })
+  const renderer = createRenderer({
+    createElement: node,
+    createText: (text) => node('#text', text),
+    createComment: (text) => node('#comment', text),
+    insert(child, parent, anchor) {
+      child.parent = parent
+      if (anchor) parent.children.splice(parent.children.indexOf(anchor), 0, child)
+      else parent.children.push(child)
+    },
+    remove(child) { child.parent.children.splice(child.parent.children.indexOf(child), 1) },
+    parentNode: (child) => child.parent,
+    nextSibling: (child) => child.parent.children[child.parent.children.indexOf(child) + 1],
+    setElementText: (child, text) => { child.text = text },
+    setText: (child, text) => { child.text = text },
+    patchProp: (child, key, _previous, value) => { child.props[key] = value },
+  })
+  const items = [
+    { id: 'tool-1', kind: 'tool', toolName: 'writeFile', status: 'completed' },
+    { id: 'tool-2', kind: 'tool', toolName: 'modifyFile', status: 'failed', summary: '找不到文件' },
+    { id: 'build-1', kind: 'build', status: 'failed', summary: '构建超时' },
+  ]
+  const state = reactive({
+    model: buildProcessFold(undefined, { items, title: '正在更新页面' }),
+    open: true,
+    showDivider: false,
+  })
+  const root = node('root')
+  renderer.createApp({
+    render: () => h(exports.default, { ...state, 'onUpdate:open': (open) => { state.open = open } }),
+  }).mount(root)
+  const byClass = (name, parent = root) => parent.children.flatMap((child) => [
+    ...(child.props.class?.split(' ').includes(name) ? [child] : []),
+    ...byClass(name, child),
+  ])
+
+  const [toggle] = byClass('process-toggle')
+  assert.equal(toggle.props['aria-expanded'], true)
+  assert.equal(byClass('process-divider').length, 0)
+  const [group] = byClass('group-toggle')
+  assert.equal(group.props['aria-expanded'], false)
+  group.props.onClick()
+  await nextTick()
+  assert.equal(group.props['aria-expanded'], true)
+  assert.equal(byClass('is-failed').length, 2)
+  assert.ok(!group.props.class.includes('is-failed'))
+  const failedText = byClass('is-failed').map((step) => step.children.map(({ text }) => text).join(''))
+  assert.match(failedText.join(' '), /找不到文件.*构建超时/)
+
+  toggle.props.onClick()
+  state.showDivider = true
+  state.model = buildProcessFold({ ...record(items), outcome: 'failed' })
+  await nextTick()
+  assert.equal(toggle.props['aria-expanded'], false)
+  assert.equal(toggle.props['aria-label'], '执行失败，用时 26 秒')
+  assert.ok(toggle.props.class.includes('is-failed'))
+  assert.equal(byClass('process-divider').length, 1)
+  state.model = buildProcessFold({ ...record(items), outcome: 'cancelled' })
+  await nextTick()
+  assert.equal(toggle.props['aria-label'], '已停止，用时 26 秒')
+  assert.ok(!toggle.props.class.includes('is-failed'))
 })
 
 test('上传校验与并发受限，文本粘贴保留，失败重试及 ObjectURL 释放', async () => {

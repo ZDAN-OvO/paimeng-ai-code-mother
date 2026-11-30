@@ -49,6 +49,10 @@ public class ChatHistory implements Serializable {
     private String message;
 
     @Column(ignore = true)
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    private String taskId;
+
+    @Column(ignore = true)
     @JsonInclude(JsonInclude.Include.ALWAYS)
     private JsonNode processRecord;
 

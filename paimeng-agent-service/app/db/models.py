@@ -107,6 +107,7 @@ class HistoryMessage(BaseModel):
     created_at: datetime
     updated_at: datetime
     is_deleted: bool
+    generation_task_id: UUID | None = None
     process_record: ProcessRecord | None = None
     attachments: Attachments | list[ImageReference] | None = None
 

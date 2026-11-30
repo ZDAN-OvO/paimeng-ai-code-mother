@@ -232,6 +232,7 @@ declare namespace API {
     messageType?: string
     appId?: string
     userId?: string
+    taskId?: string
     createTime?: string
     updateTime?: string
     isDelete?: number

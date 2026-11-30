@@ -461,7 +461,7 @@ test('并发撞车原样保留输入，重连事件去重，失败时保留旧�
     assert.equal(tab.state.previewUrl, preview)
   }
 
-  records = [row(4, 'ai', '未生成新版本'), ...records]
+  records = [{ ...row(4, 'ai', '未生成新版本'), taskId }, ...records]
   for (const tab of [a, b, c]) {
     const source = tab.streams[0]
     source.emit('business-error', '31-12', {
@@ -1198,4 +1198,257 @@ test('成功与失败终态也使用权威过程，正式预览只在成功时�
     assert.deepEqual(tab.state.messages.at(-1).process, realtime.process)
     assert.equal(tab.state.previewUrl, expectedPreview)
   }
+})
+
+
+test('实时过程默认展开，只在可见摘要开始时自动收起，失败后可按任务 UUID 交接', async (t) => {
+  const taskId = 'ed975901-3abe-488a-ba15-4ebe747d5439'
+  const otherId = 'c3709a17-3b76-41f8-9bcf-52af931d4d56'
+  let records = [row(3, 'user', '本轮请求'), ...oldHistory]
+  const tab = mountChat(t, { active: () => active(taskId), history: () => records })
+  await flush()
+  const stream = tab.streams[0]
+  const reply = () => tab.state.messages.at(-1)
+  assert.equal(reply().processOpen, true)
+  stream.emit('status', '40-1', { taskId, phase: 'process_reply', itemId: 'r1', text: '**正在核对**' })
+  stream.emit('message', '40-2', { taskId, d: '  \n' })
+  stream.emit('status', '40-3', { taskId, phase: 'committing' })
+  assert.equal(reply().processOpen, true)
+  assert.equal(reply().content.trim(), '')
+  assert.equal(reply().process.liveTitle, '正在交付网站')
+  await flush()
+
+  stream.emit('message', '40-4', { taskId, d: '部分摘要' })
+  assert.equal(reply().processOpen, false)
+  const failure = { ...stoppedProcess, outcome: 'failed' }
+  records = [
+    { ...row(6, 'ai', '相同摘要'), taskId: otherId, processRecord: failure },
+    row(5, 'user', '另一轮请求'),
+    { ...row(4, 'ai', '相同摘要'), taskId, processRecord: failure },
+    ...records,
+  ]
+  stream.emit('business-error', '40-5', {
+    taskId, status: 'failed', processRecord: failure, message: '构建失败',
+  })
+  assert.equal(reply().processOpen, true)
+  assert.equal(reply().error, '构建失败')
+  await flush()
+  const saved = tab.state.messages.filter((entry) => entry.content === '相同摘要')
+  assert.deepEqual(saved.map(({ processOpen, error }) => [processOpen, error]), [
+    [true, '构建失败'],
+    [false, undefined],
+  ])
+  assert.equal(tab.state.messages.length, 6)
+
+  const refreshed = mountChat(t, { active: () => active(otherId, 'failed'), history: () => records })
+  await flush()
+  assert.deepEqual(
+    refreshed.state.messages.filter((entry) => entry.process).map((entry) => entry.processOpen),
+    [false, false],
+  )
+})
+
+test('失败历史尚未出现或读取失败时保留实时结果，下次同步匹配且保留手动状态', async (t) => {
+  const taskId = '65663d87-7a01-4e89-93eb-57e45609918f'
+  const otherId = '24595c40-7586-4951-b1aa-3796d5dd4ed0'
+  const firstPage = Array.from({ length: 10 }, (_, i) => ({
+    ...row(20 - i, 'ai', '另一轮结果 ' + i),
+    taskId: otherId,
+  }))
+  let records = firstPage
+  let older = []
+  const tab = mountChat(t, {
+    active: () => active(taskId),
+    history: ({ lastId }) => (lastId ? older : records),
+  })
+  await flush()
+  const stream = tab.streams[0]
+  const reply = () => tab.state.messages.at(-1)
+  tab.state.setProcessOpen(reply(), false)
+  stream.emit('message', '60-1', { taskId, d: '部分摘要' })
+  await flush()
+  records = businessError('历史暂不可用')
+  const failure = { ...stoppedProcess, outcome: 'failed' }
+  stream.emit('business-error', '60-2', {
+    taskId, status: 'failed', processRecord: failure, message: '构建失败',
+  })
+  await flush()
+  assert.equal(reply().content, '部分摘要')
+  assert.equal(reply().processOpen, false)
+
+  older = [{ ...row(10, 'ai', '构建失败\n\n最终摘要'), taskId, processRecord: failure }]
+  tab.state.loadMoreHistory()
+  await flush()
+  const matches = tab.state.messages.filter((entry) => entry.process)
+  assert.equal(matches.length, 1)
+  assert.equal(matches[0].key, 'history:10')
+  assert.equal(matches[0].processOpen, false)
+  assert.equal(matches[0].error, undefined)
+})
+
+
+test('断线时另一轮接手且历史回读失败，旧过程只显示等待同步', async (t) => {
+  const taskId = 'superseded'
+  const nextTaskId = 'new-task'
+  let snapshot = active(taskId)
+  let records = [row(3, 'user', '旧任务'), ...oldHistory]
+  const tab = mountChat(t, { active: () => snapshot, history: () => records })
+  await flush()
+  tab.streams[0].emit('status', '19-1', {
+    taskId, phase: 'process_reply', itemId: 'reply-1', text: '正在核对页面',
+  })
+  await flush()
+  snapshot = active(nextTaskId)
+  records = businessError('历史暂不可用')
+  tab.streams[0].disconnect(2)
+  tab.runTimers()
+  await flush()
+
+  assert.equal(tab.streams.length, 2)
+  const shown = tab.state.messages.filter((entry) => entry.process)
+  assert.equal(shown.length, 2)
+  assert.equal(shown[0].process.isLive, false)
+  assert.equal(shown[0].process.pendingHistory, true)
+  assert.equal(shown[0].process.outcome, undefined)
+  assert.equal(shown[0].process.entries.length, 1)
+  assert.equal(shown[1].process.isLive, true)
+})
+
+test('成功和主动停止都保留手动重开，未收到摘要的成功仍自动收起', async (t) => {
+  for (const [event, outcome, reopen] of [
+    ['done', 'success', true],
+    ['cancelled', 'cancelled', true],
+    ['done', 'success', false],
+  ]) {
+    const taskId = outcome + '-' + reopen
+    const saved = { ...stoppedProcess, outcome }
+    let records = oldHistory
+    const tab = mountChat(t, { active: () => active(taskId), history: () => records })
+    await flush()
+    const stream = tab.streams[0]
+    const reply = () => tab.state.messages.at(-1)
+    assert.equal(reply().processOpen, true)
+    if (reopen) {
+      stream.emit('message', '11-1', { taskId, d: '已经' })
+      assert.equal(reply().processOpen, false)
+      tab.state.setProcessOpen(reply(), true)
+      stream.emit('message', '11-2', { taskId, d: '完成' })
+      assert.equal(reply().processOpen, true)
+      await flush()
+    }
+    records = [{ ...row(3, 'ai', '最终正文'), taskId, processRecord: saved }, ...oldHistory]
+    stream.emit(event, '11-3', { taskId, status: outcome, processRecord: saved })
+    assert.equal(reply().processOpen, reopen)
+    await flush()
+    assert.equal(reply().key, 'history:3')
+    assert.equal(reply().processOpen, reopen)
+    assert.equal(reply().content, outcome === 'cancelled' ? '已停止生成' : '最终正文')
+  }
+})
+
+test('旧历史接口仅在唯一新记录与 SSE 权威过程匹配时继承手动状态', async (t) => {
+  for (const matchingRows of [0, 1, 2]) {
+    const taskId = 'legacy-' + matchingRows
+    const saved = { ...stoppedProcess, outcome: 'success' }
+    const sameRecord = {
+      ...Object.fromEntries(Object.entries(saved).reverse()),
+      items: saved.items.map((item) => Object.fromEntries(Object.entries(item).reverse())),
+    }
+    const unrelated = { ...saved, durationMs: saved.durationMs + 1 }
+    let records = [{ ...oldHistory[0], processRecord: saved }, oldHistory[1]]
+    const tab = mountChat(t, { active: () => active(taskId), history: () => records })
+    await flush()
+    const stream = tab.streams[0]
+    tab.state.setProcessOpen(tab.state.messages.at(-1), true)
+    records = [
+      { ...row(4, 'ai', '相同正文'), processRecord: matchingRows === 2 ? saved : unrelated },
+      { ...row(3, 'ai', '相同正文'), processRecord: matchingRows ? sameRecord : unrelated },
+      ...records,
+    ]
+    stream.emit('done', '12-1', { taskId, status: 'success', processRecord: saved })
+    await flush()
+    assert.deepEqual(tab.state.messages.map(({ key, processOpen }) => [key, processOpen]), [
+      ['history:1', false],
+      ['history:2', false],
+      ['history:3', matchingRows === 1],
+      ['history:4', false],
+    ])
+  }
+})
+
+test('断线快照只认已提交的本任务，另一轮先落库时使用原 UUID 对应的历史终态', async (t) => {
+  const taskId = '8df8ee1d-1367-43c3-a39b-1ec564ff0830'
+  const otherId = '10527a06-3ebe-41a3-a63b-945130ef886b'
+  let snapshot = active(taskId)
+  let records = [row(3, 'user', '本轮请求'), ...oldHistory]
+  const tab = mountChat(t, { active: () => snapshot, history: () => records })
+  await flush()
+  const stream = tab.streams[0]
+  stream.emit('message', '15-1', { taskId, d: '部分摘要' })
+  assert.equal(tab.state.messages.at(-1).processOpen, false)
+  await flush()
+
+  snapshot = { ...active(taskId, 'failed'), resultCommitted: false }
+  stream.disconnect(2)
+  tab.runTimers()
+  await flush()
+  assert.equal(tab.state.isGenerating, true)
+  assert.equal(tab.state.messages.at(-1).process.isLive, true)
+  assert.equal(tab.state.messages.at(-1).processOpen, false)
+
+  snapshot = active(otherId, 'cancelled')
+  records = [
+    { ...row(6, 'ai', '另一个任务停止'), taskId: otherId, processRecord: stoppedProcess },
+    row(5, 'user', '另一轮请求'),
+    { ...row(4, 'ai', '本轮失败'), taskId, processRecord: { ...stoppedProcess, outcome: 'failed' } },
+    ...records,
+  ]
+  tab.runTimers()
+  await flush()
+  assert.equal(tab.state.isGenerating, false)
+  const saved = tab.state.messages.filter((entry) => entry.process)
+  assert.deepEqual(saved.map(({ key, process, processOpen }) => [key, process.outcome, processOpen]), [
+    ['history:4', 'failed', true],
+    ['history:6', 'cancelled', false],
+  ])
+})
+
+test('SSE 过期提示导致完整回放时，不会再次关闭用户展开的过程', async (t) => {
+  const taskId = 'replay-manual'
+  const records = [row(3, 'user', '本轮请求'), ...oldHistory]
+  const tab = mountChat(t, { active: () => active(taskId), history: () => records })
+  await flush()
+  const stream = tab.streams[0]
+  const reply = () => tab.state.messages.at(-1)
+  stream.emit('message', '16-1', { taskId, d: '摘要' })
+  assert.equal(reply().processOpen, false)
+  tab.state.setProcessOpen(reply(), true)
+  await flush()
+  stream.emit('status', '0-0', { taskId, phase: 'resync_required' })
+  await flush()
+  const replay = tab.streams[1]
+  assert.equal(replay.url.searchParams.get('lastEventId'), null)
+  assert.equal(reply().content, '')
+  assert.equal(reply().processOpen, true)
+  replay.emit('message', '16-1', { taskId, d: '摘要' })
+  assert.equal(reply().content, '摘要')
+  assert.equal(reply().processOpen, true)
+})
+
+
+test('历史已写入而 SSE 仍在交付阶段时，同一轮只显示一个助手气泡', async (t) => {
+  const taskId = '162c834f-2523-4cf5-92ef-19d37e4defa9'
+  const processRecord = { ...stoppedProcess, outcome: 'success' }
+  const records = [
+    { ...row(4, 'ai', '已完成'), taskId, processRecord },
+    row(3, 'user', '本轮请求'),
+    ...oldHistory,
+  ]
+  const tab = mountChat(t, { active: () => active(taskId, 'committing'), history: () => records })
+  await flush()
+  const keys = () => tab.state.messages.map(({ key }) => key)
+  assert.deepEqual(keys(), ['history:1', 'history:2', 'history:3', 'task:' + taskId + ':ai'])
+  tab.streams[0].emit('done', '17-1', { taskId, status: 'success', processRecord })
+  await flush()
+  assert.deepEqual(keys(), ['history:1', 'history:2', 'history:3', 'history:4'])
 })
