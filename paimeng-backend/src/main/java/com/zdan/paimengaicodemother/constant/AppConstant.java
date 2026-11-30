@@ -17,10 +17,8 @@ public interface AppConstant {
      */
     Integer DEFAULT_APP_PRIORITY = 0;
 
-    // region --- 应用部署配置
     /**
-     * 应用部署域名
+     * 本机发布站点的默认来源
      */
-    String CODE_DEPLOY_HOST = "http://localhost";
-    // endregion 应用部署配置
+    String DEFAULT_DEPLOY_BASE_URL = "http://127.0.0.1";
 }

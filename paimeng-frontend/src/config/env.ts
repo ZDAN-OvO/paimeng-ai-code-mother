@@ -1,11 +1,34 @@
 import { CodeGenTypeEnum } from '@/utils/codeGenTypes.ts'
 
-export const DEPLOY_DOMAIN = import.meta.env.VITE_DEPLOY_DOMAIN || 'http://localhost'
+const DEPLOY_DOMAIN = import.meta.env.VITE_DEPLOY_DOMAIN ?? 'http://127.0.0.1'
 export const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || 'http://localhost:8123/api'
 export const STATIC_BASE_URL =
   import.meta.env.VITE_STATIC_BASE_URL || 'http://127.0.0.1:8123/api/static'
 
-export const getDeployUrl = (deployKey: string) => DEPLOY_DOMAIN + '/' + deployKey
+export function getDeployBaseUrl(pageOrigin = window.location.origin) {
+  const configured = DEPLOY_DOMAIN.trim()
+  const origin = /^https?:\/\/([a-z0-9.-]+|\[[a-f0-9:.]+\])(?::\d+)?\/?$/i.exec(configured)
+  if (!origin) return ''
+
+  try {
+    const deploy = new URL(configured)
+    const host = (url: URL) => url.hostname.replace(/\.$/, '')
+    // 禁止浏览器将非标准写法解释为另一个 IPv4 地址。
+    if (/^[\d.]+$/.test(deploy.hostname) && host(deploy) !== origin[1]) return ''
+    const api = new URL(API_BASE_URL, pageOrigin)
+    // 登录 Cookie 按主机隔离，同一主机换端口仍会共享 Cookie。
+    if (host(deploy) === host(api) || host(deploy) === host(new URL(pageOrigin))) return ''
+    return configured.replace(/\/$/, '')
+  } catch {
+    return ''
+  }
+}
+
+export function getDeployUrl(deployKey: string) {
+  if (!/^[A-Za-z0-9_-]+$/.test(deployKey)) return ''
+  const base = getDeployBaseUrl()
+  return base ? base + '/' + deployKey + '/' : ''
+}
 
 export function resolveAttachmentUrl(
   path: string,

@@ -92,6 +92,7 @@ function mountChat(t, server) {
   request.defaults = { baseURL: 'http://test/api/' }
   const env = {
     API_BASE_URL: request.defaults.baseURL,
+    getDeployBaseUrl: () => server.deployBase?.() ?? 'https://publish.test',
     getDeployUrl: (key) => `https://publish.test/${key}`,
     getStaticPreviewUrl: (type, id) => `http://preview.test/api/static/${type}_${id}/`,
   }
@@ -392,6 +393,24 @@ test('切换应用忽略迟到部署结果，新请求用配置域名且失败�
   assert.equal(tab.state.deploying, false)
   assert.equal(tab.state.showDeployNotice, false)
   assert.equal(tab.state.deployUrl, 'https://publish.test/new')
+})
+
+test('发布地址配置无效时提示并且不提交部署请求', async (t) => {
+  let requests = 0
+  const tab = mountChat(t, {
+    active: () => null,
+    history: () => oldHistory,
+    deployBase: () => '',
+    deploy: () => {
+      requests += 1
+      return response('http://localhost/new')
+    },
+  })
+  await flush()
+  await tab.state.deployApp()
+  assert.equal(requests, 0)
+  assert.equal(tab.state.deploying, false)
+  assert.deepEqual(tab.notices, [{ type: 'error', text: '发布地址配置无效，请联系管理员' }])
 })
 
 test('并发撞车原样保留输入，重连事件去重，失败时保留旧预览和失败原因', async (t) => {

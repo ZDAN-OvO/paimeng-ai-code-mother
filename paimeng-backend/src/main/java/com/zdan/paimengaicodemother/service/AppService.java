@@ -33,7 +33,7 @@ public interface AppService extends IService<App> {
      * @param loginUser 当前登录用户
      * @return 应用访问 url
      */
-    String deployApp(Long appId, User loginUser);
+    String deployApp(Long appId, User loginUser, String apiHost);
 
     /**
      * 异步执行应用截图和更新封面

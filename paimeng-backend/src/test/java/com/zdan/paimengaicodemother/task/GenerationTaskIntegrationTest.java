@@ -9,6 +9,7 @@ import com.zaxxer.hikari.HikariDataSource;
 import com.zdan.paimengaicodemother.agent.AgentServiceProperties;
 import com.zdan.paimengaicodemother.agent.PythonAgentClient;
 import com.zdan.paimengaicodemother.config.JsonConfig;
+import com.zdan.paimengaicodemother.config.DeployProperties;
 import com.zdan.paimengaicodemother.config.WorkspaceProperties;
 import com.zdan.paimengaicodemother.controller.AppController;
 import com.zdan.paimengaicodemother.controller.ChatHistoryController;
@@ -1631,7 +1632,8 @@ class GenerationTaskIntegrationTest {
             }
         };
         var appService = new AppServiceImpl(null, screenshots, agent, null, delivery,
-                workspace, writeBarrier, new DataSourceTransactionManager(db)) {
+                workspace, new DeployProperties("http://127.0.0.1", "http://localhost:5173"),
+                writeBarrier, new DataSourceTransactionManager(db)) {
             @Override
             public App getById(Serializable id) {
                 var row = new App();
@@ -1657,7 +1659,7 @@ class GenerationTaskIntegrationTest {
         var otherInstance = new WriteBarrier(redis, prefix + "barrier");
 
         try (var caller = Executors.newVirtualThreadPerTaskExecutor()) {
-            var response = caller.submit(() -> appService.deployApp(app, owner));
+            var response = caller.submit(() -> appService.deployApp(app, owner, "localhost"));
             try {
                 assertThat(publishing.await(10, TimeUnit.SECONDS)).isTrue();
                 String epoch = pauseWrites();

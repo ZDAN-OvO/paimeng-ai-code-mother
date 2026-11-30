@@ -29,6 +29,7 @@ spring:
 
 # 共享工作区。相对子目录以工作区根为基准，也可以单独配置绝对路径。
 paimeng:
+  deploy-base-url: "${PAIMENG_DEPLOY_BASE_URL:http://127.0.0.1}"
   chat-images:
     private-bucket: "${COS_PRIVATE_CLIENT_BUCKET:}"
     sign-expire-seconds: "${COS_IMAGE_SIGN_EXPIRE_SECONDS:900}"

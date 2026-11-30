@@ -5,6 +5,7 @@ import com.mybatisflex.spring.FlexTransactionManager;
 import com.mybatisflex.spring.boot.MybatisFlexAutoConfiguration;
 import com.zaxxer.hikari.HikariDataSource;
 import com.zdan.paimengaicodemother.agent.PythonAgentClient;
+import com.zdan.paimengaicodemother.config.DeployProperties;
 import com.zdan.paimengaicodemother.config.MyBatisFlexConfig;
 import com.zdan.paimengaicodemother.config.WorkspaceProperties;
 import com.zdan.paimengaicodemother.cutover.WriteBarrier;
@@ -388,7 +389,8 @@ class PostgresRepositoryTest {
 
     @TestConfiguration(proxyBeanMethods = false)
     @MapperScan(basePackageClasses = UserMapper.class)
-    @Import({MyBatisFlexConfig.class, UserServiceImpl.class, AppServiceImpl.class, ChatHistoryServiceImpl.class})
+    @Import({MyBatisFlexConfig.class, DeployProperties.class, UserServiceImpl.class, AppServiceImpl.class,
+            ChatHistoryServiceImpl.class})
     @ImportAutoConfiguration(MybatisFlexAutoConfiguration.class)
     static class RepositoryConfiguration {
 
