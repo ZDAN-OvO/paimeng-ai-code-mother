@@ -91,6 +91,7 @@ class MessageRecord(BaseModel):
     createTime: str
     updateTime: str
     isDelete: int
+    taskId: str | None = Field(default=None, exclude_if=lambda value: value is None)
     processRecord: ProcessRecord | None = None
     attachments: Attachments | None = None
 
@@ -105,6 +106,7 @@ class MessageRecord(BaseModel):
             createTime=message.created_at.isoformat(timespec="seconds"),
             updateTime=message.updated_at.isoformat(timespec="seconds"),
             isDelete=int(message.is_deleted),
+            taskId=str(message.generation_task_id) if message.generation_task_id else None,
             processRecord=message.process_record,
             attachments=message.attachments,
         )

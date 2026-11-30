@@ -63,7 +63,44 @@ async def test_disconnected_generation_can_commit_failure_without_candidate(serv
     result = await service.commit_generation_result(123, task, "failed", "生成流已断开", None)
     assert result.message == "生成流已断开"
     assert await service.commit_generation_result(123, task, "failed", "生成流已断开", None) == result
-    assert (await repository.app_page(123, 10, None, None)).records == [result, user]
+    records = (await repository.app_page(123, 10, None, None)).records
+    assert records == [result.model_copy(update={"generation_task_id": task}), user]
+
+
+async def test_app_history_links_only_the_result_to_its_generation_uuid(service, repository, settings):
+    old = await service.append(123, 456, "ai", "相同摘要", task_id=42)
+    task = uuid4()
+    user = await service.start_generation(123, 456, task, "请求生成")
+    result = await service.commit_generation_result(123, task, "failed", "相同摘要", None)
+    await service.start_generation(124, 456, task, "另一个应用")
+    await service.commit_generation_result(124, task, "success", "相同摘要", None)
+    async with repository.engine.begin() as connection:
+        await connection.execute(update(MESSAGES).values(
+            created_at=result.created_at, updated_at=result.updated_at,
+        ))
+
+    app = create_app(settings)
+    app.state.settings = settings
+    app.dependency_overrides[get_history] = lambda: service
+    url = "/internal/v1/apps/123/messages"
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test",
+        headers={"X-Internal-Token": settings.internal_api_token.get_secret_value()},
+    ) as client:
+        page = (await client.get(url, params={"pageSize": 1})).json()
+        latest, = page["records"]
+        assert page["totalRow"] == 3
+        assert latest["id"] == str(result.id)
+        assert latest["taskId"] == str(task)
+
+        older = (await client.get(url, params={
+            "lastCreateTime": latest["createTime"], "lastId": latest["id"],
+        })).json()
+        assert older["totalRow"] == page["totalRow"]
+        assert [row["id"] for row in older["records"]] == [str(user.id), str(old.id)]
+        assert all("taskId" not in row for row in older["records"])
+        admin = (await client.post("/internal/v1/admin/messages/page", json={"appId": "123"})).json()
+        assert all("taskId" not in row for row in admin["records"])
 
 
 async def test_registration_commit_and_delayed_run_share_the_same_task(service, repository, settings):
@@ -235,7 +272,8 @@ async def test_generation_sse_commit_and_history_preserve_one_record(service, re
 
         page = (await client.get(history)).json()["records"]
         admin = (await client.post("/internal/v1/admin/messages/page", json={"appId": "123"})).json()["records"]
-        assert page == admin
+        assert page[0]["taskId"] == str(task)
+        assert [{key: value for key, value in row.items() if key != "taskId"} for row in page] == admin
         assert [row["processRecord"] for row in page] == [process, None, None]
         assert [row["attachments"] for row in page] == [None, [attachment], None]
 
@@ -252,7 +290,7 @@ async def test_generation_sse_commit_and_history_preserve_one_record(service, re
     assert [row.message for row in snapshot.messages] == ["旧纯文本", "生成咖啡馆页面", f"已完成咖啡馆页面。 {REDACTED}"]
     cached = await service.memory.redis.lrange(service.memory.key(123), 1, -1)
     assert all("process_record" not in row and "private-value" not in row and "fixture-execution" not in row for row in cached)
-    assert all(row.process_record is None for row in snapshot.messages)
+    assert all(row.process_record is None and row.generation_task_id is None for row in snapshot.messages)
     assert [json.loads(row[40:]).get("attachments") for row in cached] == [None, [reference], None]
     assert (await service.memory.observe(123)).messages == snapshot.messages
 

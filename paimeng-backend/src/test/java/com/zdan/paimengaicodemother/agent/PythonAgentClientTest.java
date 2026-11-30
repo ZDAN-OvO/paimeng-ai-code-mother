@@ -4,10 +4,13 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import com.zdan.paimengaicodemother.config.JsonConfig;
+import com.zdan.paimengaicodemother.constant.UserConstant;
 import com.zdan.paimengaicodemother.controller.ChatHistoryController;
+import com.zdan.paimengaicodemother.exception.BusinessException;
 import com.zdan.paimengaicodemother.model.dto.chathistory.ChatHistoryQueryRequest;
 import com.zdan.paimengaicodemother.model.vo.ChatImageVO;
 import com.zdan.paimengaicodemother.model.entity.App;
+import com.zdan.paimengaicodemother.model.entity.ChatHistory;
 import com.zdan.paimengaicodemother.model.entity.User;
 import com.zdan.paimengaicodemother.service.AppService;
 import com.zdan.paimengaicodemother.service.UserService;
@@ -79,18 +82,21 @@ class PythonAgentClientTest {
         server.createContext("/internal/v1/apps/" + APP + "/messages", exchange -> {
             String query = exchange.getRequestURI().getRawQuery();
             received.add(query);
-            long id = query.contains("lastId") ? APP - 2 : APP - 1;
+            boolean nextPage = query.contains("lastId");
+            long id = nextPage ? APP - 2 : APP - 1;
+            String generation = nextPage ? "" : ",\"taskId\":\"" + TASK + "\",\"processRecord\":" + PROCESS;
             respond(exchange, 200, """
                     {"records":[{"id":"%d","appId":"%d","userId":"%d","messageType":"ai","message":"正文",
                     "createTime":"%s","updateTime":"%s","isDelete":0%s}],"totalRow":2}
-                    """.formatted(id, APP, USER, TIME, TIME, query.contains("lastId") ? "" : ",\"processRecord\":" + PROCESS));
+                    """.formatted(id, APP, USER, TIME, TIME, generation));
         });
 
         AppService apps = mock(AppService.class);
         when(apps.getById(APP)).thenReturn(App.builder().id(APP).userId(USER).build());
         UserService users = mock(UserService.class);
         when(users.getLoginUser(any())).thenReturn(User.builder().id(USER).build());
-        var mvc = MockMvcBuilders.standaloneSetup(new ChatHistoryController(new ChatHistoryServiceImpl(apps, client), users))
+        var service = new ChatHistoryServiceImpl(apps, client);
+        var mvc = MockMvcBuilders.standaloneSetup(new ChatHistoryController(service, users))
                 .setMessageConverters(new MappingJackson2HttpMessageConverter(mapper)).build();
 
         var page = mapper.readTree(mvc.perform(get("/chatHistory/app/{id}", APP).param("pageSize", "1"))
@@ -102,6 +108,7 @@ class PythonAgentClientTest {
         assertThat(first.path("createTime").textValue()).isEqualTo(TIME);
         assertThat(first.path("appId").textValue()).isEqualTo(Long.toString(APP));
         assertThat(first.path("userId").textValue()).isEqualTo(Long.toString(USER));
+        assertThat(first.path("taskId").textValue()).isEqualTo(TASK);
         assertThat(first.path("processRecord")).isEqualTo(mapper.readTree(PROCESS));
 
         var second = mapper.readTree(mvc.perform(get("/chatHistory/app/{id}", APP)
@@ -109,9 +116,18 @@ class PythonAgentClientTest {
                         .param("lastCreateTime", first.path("createTime").textValue()))
                 .andReturn().getResponse().getContentAsByteArray()).at("/data/records/0");
         assertThat(second.path("id").textValue()).isEqualTo(Long.toString(APP - 2));
+        assertThat(second.has("taskId")).isFalse();
         assertThat(second.path("processRecord").isNull()).isTrue();
+
+        var guest = User.builder().id(USER + 1).build();
+        assertThatThrownBy(() -> service.listAppChatHistoryByPage(APP, 1, null, null, guest))
+                .isInstanceOf(BusinessException.class);
         assertThat(received).containsExactly("pageSize=1",
                 "pageSize=1&lastCreateTime=" + TIME + "&lastId=" + (APP - 1));
+
+        var admin = User.builder().id(USER + 1).userRole(UserConstant.ADMIN_ROLE).build();
+        assertThat(service.listAppChatHistoryByPage(APP, 1, null, null, admin).getRecords())
+                .extracting(ChatHistory::getTaskId).containsExactly(TASK);
     }
 
     @Test

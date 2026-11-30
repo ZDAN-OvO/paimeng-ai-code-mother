@@ -1,25 +1,13 @@
 <script setup lang="ts">
-import { computed, ref, useId, watch } from 'vue'
+import { computed, ref, useId } from 'vue'
 import MarkdownRenderer from '@/components/MarkdownRenderer.vue'
-import { formatProcessDuration, type FoldViewModel } from '@/utils/processFold'
+import { getProcessFoldTitle, type FoldViewModel } from '@/utils/processFold'
 
-const props = defineProps<{ model: FoldViewModel }>()
+const props = defineProps<{ model: FoldViewModel; open: boolean; showDivider: boolean }>()
+const emit = defineEmits<{ 'update:open': [open: boolean] }>()
 const id = useId()
-const open = ref(false)
 const groups = ref(new Set<string>())
-const title = computed(() =>
-  props.model.isLive ? props.model.liveTitle : formatProcessDuration(props.model.durationMs ?? 0),
-)
-
-watch(
-  () => props.model.isLive,
-  (isLive) => {
-    if (!isLive) {
-      open.value = false
-      groups.value.clear()
-    }
-  },
-)
+const title = computed(() => getProcessFoldTitle(props.model))
 
 function toggleGroup(id: string) {
   if (groups.value.has(id)) groups.value.delete(id)
@@ -36,11 +24,11 @@ function stepDescription(step: { summary?: string; status: API.AgentProcessStepS
     <button
       type="button"
       class="fold-title process-toggle"
-      :class="{ 'is-live': model.isLive }"
+      :class="{ 'is-live': model.isLive, 'is-failed': model.outcome === 'failed' }"
       :aria-expanded="open"
       :aria-controls="id"
       :aria-label="title"
-      @click="open = !open"
+      @click="emit('update:open', !open)"
     >
       <span :role="model.isLive ? 'status' : undefined">
         {{ title }}
@@ -58,7 +46,11 @@ function stepDescription(step: { summary?: string; status: API.AgentProcessStepS
         <div class="fold-items">
           <template v-for="(entry, index) in model.entries" :key="entry.id">
             <MarkdownRenderer v-if="entry.kind === 'reply'" :content="entry.text" />
-            <div v-else-if="entry.kind === 'single'" class="process-step">
+            <div
+              v-else-if="entry.kind === 'single'"
+              class="process-step"
+              :class="{ 'is-failed': entry.step.status === 'failed' }"
+            >
               {{ entry.step.label }}
               <span v-if="stepDescription(entry.step)"> · {{ stepDescription(entry.step) }}</span>
             </div>
@@ -80,7 +72,12 @@ function stepDescription(step: { summary?: string; status: API.AgentProcessStepS
                 :aria-hidden="!groups.has(entry.id)"
               >
                 <div class="fold-clip">
-                  <div v-for="step in entry.steps" :key="step.id" class="process-step">
+                  <div
+                    v-for="step in entry.steps"
+                    :key="step.id"
+                    class="process-step"
+                    :class="{ 'is-failed': step.status === 'failed' }"
+                  >
                     {{ step.label }}
                     <span v-if="stepDescription(step)"> · {{ stepDescription(step) }}</span>
                   </div>
@@ -91,7 +88,7 @@ function stepDescription(step: { summary?: string; status: API.AgentProcessStepS
         </div>
       </div>
     </div>
-    <div class="process-divider" />
+    <div v-if="showDivider" class="process-divider" />
   </div>
 </template>
 
@@ -116,8 +113,12 @@ function stepDescription(step: { summary?: string; status: API.AgentProcessStepS
   transition: color 0.35s ease;
 }
 .fold-title.is-live,
-.fold-title:hover {
+.process-toggle:hover {
   color: var(--orange-ink);
+}
+.fold-title.is-failed,
+.process-step.is-failed {
+  color: #a33227;
 }
 .fold-title.is-live::before {
   width: 6px;

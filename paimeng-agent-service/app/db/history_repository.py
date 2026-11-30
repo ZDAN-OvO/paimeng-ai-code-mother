@@ -273,7 +273,9 @@ class HistoryRepository:
     ) -> HistoryPage:
         filters = [VISIBLE, ChatMessage.app_id == app_id]
         cursor_filters = [] if before is None else [_cursor(before, before_id)]
-        return await self._page(filters, cursor_filters, page_size, 0, "createTime", False)
+        return await self._page(
+            filters, cursor_filters, page_size, 0, "createTime", False, include_generation_task=True,
+        )
 
     async def admin_page(
         self,
@@ -312,7 +314,17 @@ class HistoryRepository:
         offset: int,
         sort_field: str,
         ascending: bool,
+        *,
+        include_generation_task: bool = False,
     ) -> HistoryPage:
+        rows_query = select(MESSAGES)
+        if include_generation_task:
+            rows_query = rows_query.outerjoin(
+                GENERATION_TASKS,
+                (GENERATION_TASKS.c.app_id == MESSAGES.c.app_id)
+                & (GENERATION_TASKS.c.result_message_id == MESSAGES.c.id)
+                & (MESSAGES.c.message_type == "ai"),
+            ).add_columns(GENERATION_TASKS.c.task_id.label("generation_task_id"))
         column = SORT_COLUMNS[sort_field]
         order = [column.asc() if ascending else column.desc()]
         if sort_field != "id":
@@ -322,7 +334,7 @@ class HistoryRepository:
             total = await connection.scalar(select(func.count()).select_from(MESSAGES).where(*filters))
             rows = (
                 await connection.execute(
-                    select(MESSAGES).where(*filters, *cursor_filters).order_by(*order).limit(limit).offset(offset)
+                    rows_query.where(*filters, *cursor_filters).order_by(*order).limit(limit).offset(offset)
                 )
             ).mappings().all()
         return HistoryPage([HistoryMessage.model_validate(row) for row in rows], total)

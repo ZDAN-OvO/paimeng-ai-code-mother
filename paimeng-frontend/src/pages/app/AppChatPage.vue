@@ -105,8 +105,14 @@
               <span class="ai-mark" aria-hidden="true">✱</span>
               <div class="ai-content">
                 <strong class="ai-name">派蒙</strong>
-                <AgentProcessFold v-if="entry.process" :model="entry.process" />
-                <MarkdownRenderer v-if="entry.content" :content="entry.content" />
+                <AgentProcessFold
+                  v-if="entry.process"
+                  :model="entry.process"
+                  :open="entry.processOpen ?? false"
+                  :show-divider="!!(entry.content.trim() || entry.error)"
+                  @update:open="setProcessOpen(entry, $event)"
+                />
+                <MarkdownRenderer v-if="entry.content.trim()" :content="entry.content" />
                 <div v-if="entry.error" class="task-error" role="status">{{ entry.error }}</div>
               </div>
             </div>
@@ -394,7 +400,12 @@ import {
   sameImageOrder,
   useImageAttachments,
 } from '@/composables/useImageAttachments'
-import { applyProcessStatus, buildProcessFold, type FoldViewModel } from '@/utils/processFold'
+import {
+  applyProcessStatus,
+  buildProcessFold,
+  sameProcessRecord,
+  type FoldViewModel,
+} from '@/utils/processFold'
 import { getDeployBaseUrl, getDeployUrl, getStaticPreviewUrl } from '@/config/env'
 import { VisualEditor, type ElementInfo } from '@/utils/visualEditor'
 
@@ -425,12 +436,19 @@ interface ChatPage {
   signal: AbortSignal
 }
 
+type HistoryCursor = { lastCreateTime: string; lastId: string }
+
 interface Message {
   key: string
   type: 'user' | 'ai'
   content: string
   attachments?: API.ChatImageAttachment[] | null
+  taskId?: string
+  historyPoint?: HistoryCursor
   process?: FoldViewModel
+  processRecord?: API.AgentProcessRecord | null
+  processOpen?: boolean
+  manualProcessOpen?: boolean
   buildResult?: API.ChatTaskTerminalEvent['buildResult']
   error?: string
 }
@@ -442,6 +460,10 @@ interface TaskSession {
   cancelling: boolean
   startedAt: number
   processItems: API.AgentProcessItem[]
+  historyAnchor?: HistoryCursor
+  summaryStarted: boolean
+  needsReplay: boolean
+  terminalError?: string
   lastEventId?: string
   optimisticUser?: Message
   assistant: Message
@@ -469,6 +491,7 @@ const appInfo = ref<API.AppVO>()
 const appId = ref('')
 const historyMessages = ref<Message[]>([])
 const liveTask = ref<TaskSession>()
+const tasksAwaitingHistory = ref<TaskSession[]>([])
 const userInput = ref('')
 const chatInput = ref<HTMLTextAreaElement>()
 const fileInput = ref<HTMLInputElement>()
@@ -499,12 +522,17 @@ const stopLabel = computed(() => {
 })
 const isChatBusy = computed(() => checkingTask.value || submitting.value || isGenerating.value)
 const messages = computed(() => {
-  const task = liveTask.value
-  if (!task) return historyMessages.value
+  const active = liveTask.value
+  const tasks = active ? [...tasksAwaitingHistory.value, active] : tasksAwaitingHistory.value
+  // 历史可能先于 SSE 终态写入，交接前保持同一任务只有一个助手气泡。
+  const history = active
+    ? historyMessages.value.filter((entry) => entry.taskId !== active.id)
+    : historyMessages.value
   return [
-    ...historyMessages.value,
-    ...(task.optimisticUser ? [task.optimisticUser] : []),
-    task.assistant,
+    ...history,
+    ...tasks.flatMap(({ optimisticUser, assistant }) =>
+      optimisticUser ? [optimisticUser, assistant] : [assistant],
+    ),
   ]
 })
 const messagesContainer = ref<HTMLElement>()
@@ -512,7 +540,7 @@ const latestMessage = computed(() => messages.value[messages.value.length - 1])
 
 const loadingHistory = ref(false)
 const hasMoreHistory = ref(false)
-let historyCursor: { lastCreateTime: string; lastId: string } | undefined
+let historyCursor: HistoryCursor | undefined
 let historyRequest = 0
 let pageController: AbortController | undefined
 let eventSource: EventSource | undefined
@@ -598,6 +626,61 @@ const showAppDetail = () => {
   appDetailVisible.value = true
 }
 
+function setProcessOpen(entry: Message, open: boolean) {
+  entry.manualProcessOpen = open
+  entry.processOpen = open
+}
+
+function visibleTaskError(content: string, error?: string) {
+  return error && !content.includes(error) ? error : undefined
+}
+
+function isNewHistoryRow(point?: HistoryCursor, anchor?: HistoryCursor) {
+  if (!point) return false
+  if (!anchor) return true
+  if (point.lastCreateTime !== anchor.lastCreateTime) {
+    return point.lastCreateTime > anchor.lastCreateTime
+  }
+  // 历史 ID 可能超过 JS 安全整数范围，沿用游标的十进制字符串。
+  return point.lastId.length === anchor.lastId.length
+    ? point.lastId > anchor.lastId
+    : point.lastId.length > anchor.lastId.length
+}
+
+function reconcileFinishedTasks(incoming: Message[], more: boolean) {
+  if (!tasksAwaitingHistory.value.length) return
+  const assistants = historyMessages.value.filter((row) => row.type === 'ai')
+  const tasks = tasksAwaitingHistory.value
+  tasksAwaitingHistory.value = tasks.filter((task) => {
+    let saved = assistants.find((row) => row.taskId === task.id)
+    if (!saved) {
+      if (more) return true
+      const candidates = incoming.filter(
+        (row) => row.type === 'ai' && isNewHistoryRow(row.historyPoint, task.historyAnchor),
+      )
+      if (!candidates.length || candidates.some((row) => row.taskId)) return true
+
+      // 旧接口只有在新记录与 SSE 权威过程唯一对应时，才继承当前页面的展示状态。
+      const record = task.assistant.processRecord
+      if (record) {
+        const matches = candidates.filter((row) => sameProcessRecord(record, row.processRecord))
+        const shared = tasks.some(
+          (other) => other !== task && sameProcessRecord(record, other.assistant.processRecord),
+        )
+        if (matches.length === 1 && !shared) {
+          saved = assistants.find((row) => row.key === matches[0]!.key)
+        }
+      }
+    }
+    if (saved) {
+      saved.manualProcessOpen = task.assistant.manualProcessOpen
+      saved.processOpen = saved.manualProcessOpen ?? (saved.process?.outcome === 'failed')
+      saved.error = visibleTaskError(saved.content, task.terminalError)
+    }
+    return false
+  })
+}
+
 // 分页游标原样回传，保留同一秒内的排序。
 async function loadChatHistory(
   page: ChatPage,
@@ -623,15 +706,30 @@ async function loadChatHistory(
     const records = res.data.data.records ?? []
     // 活跃任务只补已落库的用户消息，助手结果由终态统一对齐。
     if (onlyUserTail && records[0]?.messageType !== 'user') return true
+    const previous = new Map(historyMessages.value.map((row) => [row.key, row]))
     const incoming = records
-      .map<Message>((chat, index) => ({
-        key: `history:${chat.id ?? `${chat.createTime}:${index}`}`,
-        type: chat.messageType === 'user' ? 'user' : 'ai',
-        content:
-          chat.processRecord?.outcome === 'cancelled' ? STOPPED_MESSAGE : (chat.message ?? ''),
-        attachments: chat.attachments,
-        process: buildProcessFold(chat.processRecord),
-      }))
+      .map<Message>((chat, index) => {
+        const key = `history:${chat.id ?? `${chat.createTime}:${index}`}`
+        const saved = previous.get(key)
+        const content =
+          chat.processRecord?.outcome === 'cancelled' ? STOPPED_MESSAGE : (chat.message ?? '')
+        return {
+          key,
+          type: chat.messageType === 'user' ? 'user' : 'ai',
+          content,
+          attachments: chat.attachments,
+          taskId: chat.appId == null || chat.appId === page.appId ? chat.taskId : undefined,
+          historyPoint:
+            chat.createTime && chat.id
+              ? { lastCreateTime: chat.createTime, lastId: String(chat.id) }
+              : undefined,
+          processRecord: chat.processRecord,
+          process: buildProcessFold(chat.processRecord),
+          processOpen: saved?.processOpen ?? false,
+          manualProcessOpen: saved?.manualProcessOpen,
+          error: visibleTaskError(content, saved?.error),
+        }
+      })
       .reverse()
 
     if (more) {
@@ -641,15 +739,13 @@ async function loadChatHistory(
       if (overlap > 0) {
         // 保留已经展开的更早历史和相应游标。
         historyMessages.value = [...historyMessages.value.slice(0, overlap), ...incoming]
+        reconcileFinishedTasks(incoming, more)
         return true
       }
       historyMessages.value = incoming
     }
-    const oldest = records[records.length - 1]
-    historyCursor =
-      oldest?.createTime && oldest.id
-        ? { lastCreateTime: oldest.createTime, lastId: String(oldest.id) }
-        : undefined
+    reconcileFinishedTasks(incoming, more)
+    historyCursor = incoming[0]?.historyPoint
     hasMoreHistory.value = Boolean(historyCursor && records.length === HISTORY_PAGE_SIZE)
     return true
   } catch (error) {
@@ -923,6 +1019,9 @@ function subscribeTaskStream(
     cancelling: false,
     startedAt: (snapshot?.startedAt && Date.parse(snapshot.startedAt)) || Date.now(),
     processItems: [],
+    historyAnchor: historyMessages.value[historyMessages.value.length - 1]?.historyPoint,
+    summaryStarted: false,
+    needsReplay: false,
     needsUserHistory: !accepted || awaitingInitialImages || !!accepted.attachments.length,
     awaitingInitialImages,
     optimisticUser: accepted
@@ -933,7 +1032,7 @@ function subscribeTaskStream(
           attachments: accepted.attachments,
         }
       : undefined,
-    assistant: { key: 'task:' + taskId + ':ai', type: 'ai', content: '' },
+    assistant: { key: 'task:' + taskId + ':ai', type: 'ai', content: '', processOpen: true },
   }
   const task = liveTask.value
   setTaskPhase(task, snapshot?.status)
@@ -1000,9 +1099,7 @@ function connectTaskStream(page: ChatPage, task: TaskSession) {
         closeTaskStream()
         const hadCursor = Boolean(task.lastEventId)
         task.lastEventId = undefined
-        task.assistant.content = ''
-        task.processItems = []
-        showLiveProcess(task)
+        task.needsReplay = true
         if (hadCursor) void recoverTask(page, task)
         else scheduleTaskRecovery(page, task)
         return
@@ -1020,7 +1117,12 @@ function connectTaskStream(page: ChatPage, task: TaskSession) {
   }
 
   listen<API.ChatTaskMessageEvent>('message', (payload) => {
-    if (typeof payload.d === 'string') task.assistant.content += payload.d
+    if (typeof payload.d !== 'string') return
+    task.assistant.content += payload.d
+    if (!task.summaryStarted && task.assistant.content.trim()) {
+      task.summaryStarted = true
+      if (task.assistant.manualProcessOpen === undefined) task.assistant.processOpen = false
+    }
   })
   listen<API.ChatTaskStatusEvent>('status', (payload, id) => {
     if (payload.phase === 'committing') setTaskPhase(task, 'committing')
@@ -1040,7 +1142,7 @@ function connectTaskStream(page: ChatPage, task: TaskSession) {
         void finishTask(page, task, {
           terminal: payload,
           previewTaskId: status === 'success' ? task.id : undefined,
-          error: status === 'failed' ? payload.message || '生成过程中出现错误' : undefined,
+          error: status === 'failed' ? payload.message?.trim() || '生成过程中出现错误' : undefined,
         })
       }
     })
@@ -1076,8 +1178,17 @@ async function recoverTask(page: ChatPage, task: TaskSession) {
     if (!stillRunning || !taskIsCurrent(page, task)) return
     await syncTaskUser(page, task)
     if (!taskIsCurrent(page, task) || eventSource) return
-    if (latest?.streamAvailable) connectTaskStream(page, task)
-    else scheduleTaskRecovery(page, task)
+    if (latest?.streamAvailable) {
+      if (task.needsReplay) {
+        task.assistant.content = ''
+        task.processItems = []
+        task.needsReplay = false
+        showLiveProcess(task)
+      }
+      connectTaskStream(page, task)
+    } else {
+      scheduleTaskRecovery(page, task)
+    }
   } catch (error) {
     if (taskIsCurrent(page, task)) {
       console.error('恢复生成任务事件流失败：', error)
@@ -1092,17 +1203,25 @@ async function applyTaskSnapshot(
   latest: API.ActiveChatTask | null,
   timeout?: number,
 ) {
-  if (latest?.taskId === task.id && (isRunning(latest) || !latest.resultCommitted)) {
-    setTaskPhase(task, latest.status)
+  const current = latest?.appId === page.appId ? latest : null
+  const sameTask = current?.taskId === task.id ? current : null
+  if (sameTask && (isRunning(sameTask) || !sameTask.resultCommitted)) {
+    setTaskPhase(task, sameTask.status)
     return true
   }
+  let outcome: API.AgentProcessOutcome | undefined
+  if (sameTask?.status === 'failed' || sameTask?.status === 'cancelled') {
+    outcome = sameTask.status
+  } else if (sameTask && isSuccessful(sameTask)) {
+    outcome = 'success'
+  }
   await finishTask(page, task, {
-    previewTaskId: latest && isSuccessful(latest) ? latest.taskId : undefined,
-    cancelled: latest?.taskId === task.id && latest.status === 'cancelled',
+    previewTaskId: current && isSuccessful(current) ? current.taskId : undefined,
+    outcome,
     timeout,
   })
-  if (latest && isRunning(latest) && !page.signal.aborted) {
-    subscribeTaskStream(page, latest.taskId, latest)
+  if (current && isRunning(current) && !page.signal.aborted && !liveTask.value) {
+    subscribeTaskStream(page, current.taskId, current)
   }
   return false
 }
@@ -1171,42 +1290,47 @@ async function finishTask(
     previewTaskId?: string
     error?: string
     terminal?: API.ChatTaskTerminalEvent
-    cancelled?: boolean
+    outcome?: API.AgentProcessOutcome
     timeout?: number
   },
 ) {
   if (!taskIsCurrent(page, task)) return
   const { previewTaskId, error, terminal, timeout } = result
-  const cancelled = result.cancelled || terminal?.status === 'cancelled'
+  const outcome = terminal?.status ?? result.outcome
+  const cancelled = outcome === 'cancelled'
   closeTaskStream()
   clearCancellation(task)
   task.running = false
   if (cancelled) task.assistant.content = STOPPED_MESSAGE
-  task.assistant.error = error
+  task.terminalError = error
+  task.assistant.error = visibleTaskError(task.assistant.content, error)
   task.assistant.buildResult = terminal?.buildResult
-  task.assistant.process = buildProcessFold(terminal?.processRecord)
-  if (terminal && terminal.processRecord === undefined && task.processItems.length) {
-    // 兼容没有终态记录的旧流，历史随后有权替换这份临时记录。
+  task.assistant.processRecord = terminal?.processRecord
+  if (outcome) {
+    // 旧流和仅有快照的恢复先显示本地过程，应用历史回读后换成已保存的记录。
     const finishedAt = Date.now()
-    task.assistant.process = buildProcessFold({
-      version: 1,
-      startedAt: new Date(task.startedAt).toISOString(),
-      finishedAt: new Date(finishedAt).toISOString(),
-      durationMs: finishedAt - task.startedAt,
-      outcome: terminal.status,
-      items: task.processItems,
-    })
+    task.assistant.process = buildProcessFold(
+      task.assistant.processRecord ?? {
+        version: 1,
+        startedAt: new Date(task.startedAt).toISOString(),
+        finishedAt: new Date(finishedAt).toISOString(),
+        durationMs: Math.max(0, finishedAt - task.startedAt),
+        outcome,
+        items: task.processItems,
+      },
+    )
+    task.assistant.processOpen = task.assistant.manualProcessOpen ?? (outcome === 'failed')
+  } else if (task.assistant.process) {
+    task.assistant.process = { ...task.assistant.process, isLive: false, pendingHistory: true }
   }
+  tasksAwaitingHistory.value.push(task)
+  liveTask.value = undefined
   checkingTask.value = true
   if (previewTaskId && !cancelled) updatePreview(previewTaskId)
 
   const loaded = await loadChatHistory(page, { timeout })
-  if (page.signal.aborted || liveTask.value !== task) return
-  const latest = historyMessages.value[historyMessages.value.length - 1]
-  if (loaded && latest?.type === 'ai') {
-    if (error && !latest.content.includes(error)) latest.error = error
-    liveTask.value = undefined
-  } else if (cancelled && timeout && !loaded) {
+  if (page.signal.aborted) return
+  if (cancelled && timeout && !loaded) {
     message.warning('生成已停止，暂时无法同步对话历史')
   }
   checkingTask.value = false
@@ -1478,6 +1602,7 @@ watch(
     appInfo.value = undefined
     historyMessages.value = []
     liveTask.value = undefined
+    tasksAwaitingHistory.value = []
     userInput.value = ''
     pendingDraft = undefined
     historyCursor = undefined
