@@ -105,10 +105,17 @@
             {{ appInfo?.deployedTime ? formatTime(appInfo.deployedTime) : '未部署' }}
           </a-descriptions-item>
           <a-descriptions-item label="访问链接">
-            <a-button v-if="appInfo?.deployKey" type="link" @click="openPreview" size="small">
-              查看预览
+            <a-button
+              v-if="publishedUrl"
+              :href="publishedUrl"
+              target="_blank"
+              rel="noopener noreferrer"
+              type="link"
+              size="small"
+            >
+              打开发布网站
             </a-button>
-            <span v-else>未部署</span>
+            <span v-else>{{ appInfo?.deployKey ? '发布链接不可用' : '未部署' }}</span>
           </a-descriptions-item>
         </a-descriptions>
       </a-card>
@@ -125,7 +132,7 @@ import { getAppVoById, updateApp, updateAppByAdmin } from '@/api/appController'
 import { formatCodeGenType } from '@/utils/codeGenTypes'
 import { formatTime } from '@/utils/time'
 import UserInfo from '@/components/UserInfo.vue'
-import { getStaticPreviewUrl } from '@/config/env'
+import { getDeployUrl } from '@/config/env'
 import type { FormInstance } from 'ant-design-vue'
 
 const route = useRoute()
@@ -134,6 +141,7 @@ const loginUserStore = useLoginUserStore()
 
 // 应用信息
 const appInfo = ref<API.AppVO>()
+const publishedUrl = computed(() => getDeployUrl(appInfo.value?.deployKey ?? ''))
 const loading = ref(false)
 const submitting = ref(false)
 const formRef = ref<FormInstance>()
@@ -262,14 +270,6 @@ const goToChat = () => {
         view: 1
       }
     })
-  }
-}
-
-// 打开预览
-const openPreview = () => {
-  if (appInfo.value?.codeGenType && appInfo.value?.id) {
-    const url = getStaticPreviewUrl(appInfo.value.codeGenType, String(appInfo.value.id))
-    window.open(url, '_blank')
   }
 }
 

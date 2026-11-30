@@ -35,6 +35,8 @@ Java 与 Python 分别使用独立的 PostgreSQL 账号。Python 在同一事务
 
 Java 与 Python 共用 `PAIMENG_WORKSPACE_ROOT`。同一应用的正式目录为 `code_output/{codeGenType}_{appId}`，本轮临时目录为 `code_staging/{codeGenType}_{appId}/{taskId}`。部署目录为 `code_deploy/{deployKey}`。Java 在交付后为预览、下载和部署读正式产物。预览静态资源由同一 Java `StaticResourceController` 通过独立 `VITE_STATIC_BASE_URL` 主机来源提供，不新增静态服务；本地前端与 API 都使用 `localhost`，预览单独使用 `127.0.0.1:8123`，相对注入的 `_visual-editor.js` 也从预览源加载。API 仅允许 `PAIMENG_FRONTEND_ORIGINS` 中的受信前端跨源携带 Cookie；可视化编辑继续通过校验来源和连接 ID 的 `postMessage` 工作。
 
+本机 `windocker_middleware` 中的 Nginx 只读挂载 `code_deploy`，通过 `http://127.0.0.1/<deployKey>/` 提供已部署站点，未登录也能通过直链或「精选案例」打开。`PAIMENG_DEPLOY_BASE_URL` 与 `VITE_DEPLOY_DOMAIN` 指向同一个来源，并使用与受信前端、API 不同的主机名。Java 登记部署成功后异步截图并写入应用封面，作品列表在封面写入后可读取公读图片。
+
 Python 通过 `MODEL_BASE_URL`、`MODEL_NAME` 和 `MODEL_API_KEY` 配置 Responses 网关。通过 Windows 本机 Magpie 验收时，使用 `http://127.0.0.1:3425/v1` 和 `auto/deepseek-v4.1-flash`。密钥由本地环境提供。构建容器单独挂载临时目录，模型和数据库凭据留在服务进程。
 
 ## 数据迁移顺序

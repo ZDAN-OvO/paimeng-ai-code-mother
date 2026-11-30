@@ -395,7 +395,7 @@ import {
   useImageAttachments,
 } from '@/composables/useImageAttachments'
 import { applyProcessStatus, buildProcessFold, type FoldViewModel } from '@/utils/processFold'
-import { getDeployUrl, getStaticPreviewUrl } from '@/config/env'
+import { getDeployBaseUrl, getDeployUrl, getStaticPreviewUrl } from '@/config/env'
 import { VisualEditor, type ElementInfo } from '@/utils/visualEditor'
 
 import {
@@ -1360,7 +1360,12 @@ const downloadCode = async () => {
 // 部署应用
 const deployApp = async () => {
   const page = getCurrentPage()
-  if (!page || !isOwner.value || !previewUrl.value || deploying.value) return
+  if (!page || !isOwner.value || deploying.value) return
+  if (!previewUrl.value && !appInfo.value?.deployKey) return
+  if (!getDeployBaseUrl()) {
+    message.error('发布地址配置无效，请联系管理员')
+    return
+  }
 
   dismissDeployNotice()
   deploying.value = true

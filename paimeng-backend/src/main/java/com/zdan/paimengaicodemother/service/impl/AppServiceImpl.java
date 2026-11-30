@@ -10,8 +10,8 @@ import com.mybatisflex.core.query.QueryWrapper;
 import com.mybatisflex.spring.service.impl.ServiceImpl;
 import com.zdan.paimengaicodemother.agent.PythonAgentClient;
 import com.zdan.paimengaicodemother.agent.PythonAgentClient.AgentException;
+import com.zdan.paimengaicodemother.config.DeployProperties;
 import com.zdan.paimengaicodemother.config.WorkspaceProperties;
-import com.zdan.paimengaicodemother.constant.AppConstant;
 import com.zdan.paimengaicodemother.cutover.WriteBarrier;
 import com.zdan.paimengaicodemother.cutover.WriteBarrier.Ticket;
 import com.zdan.paimengaicodemother.exception.BusinessException;
@@ -67,6 +67,7 @@ public class AppServiceImpl extends ServiceImpl<AppMapper, App> implements AppSe
     private final GenerationTaskCoordinator tasks;
     private final GenerationTaskStore taskStore;
     private final WorkspaceProperties workspaceProperties;
+    private final DeployProperties deployProperties;
     private final WriteBarrier writeBarrier;
     private final TransactionTemplate transactions;
 
@@ -76,6 +77,7 @@ public class AppServiceImpl extends ServiceImpl<AppMapper, App> implements AppSe
                           GenerationTaskCoordinator tasks,
                           GenerationTaskStore taskStore,
                           WorkspaceProperties workspaceProperties,
+                          DeployProperties deployProperties,
                           WriteBarrier writeBarrier,
                           PlatformTransactionManager transactionManager) {
         this.userService = userService;
@@ -84,6 +86,7 @@ public class AppServiceImpl extends ServiceImpl<AppMapper, App> implements AppSe
         this.tasks = tasks;
         this.taskStore = taskStore;
         this.workspaceProperties = workspaceProperties;
+        this.deployProperties = deployProperties;
         this.writeBarrier = writeBarrier;
         this.transactions = new TransactionTemplate(transactionManager);
     }
@@ -142,7 +145,9 @@ public class AppServiceImpl extends ServiceImpl<AppMapper, App> implements AppSe
     }
 
     @Override
-    public String deployApp(Long appId, User loginUser) {
+    public String deployApp(Long appId, User loginUser, String apiHost) {
+        ThrowUtils.throwIf(deployProperties.isOnHost(apiHost), ErrorCode.OPERATION_ERROR,
+                "发布站点必须与平台 API 使用不同主机");
         try (var ticket = writeBarrier.begin("app.publish:" + appId)) {
             try {
                 return deployApp(appId, loginUser, ticket);
@@ -193,11 +198,13 @@ public class AppServiceImpl extends ServiceImpl<AppMapper, App> implements AppSe
             return null;
         });
         try {
-            app.setDeployKey(deployKey);
-            app.setDeployedTime(LocalDateTime.now());
-            boolean updateRes = this.updateById(app);
+            App deployment = new App();
+            deployment.setId(appId);
+            deployment.setDeployKey(deployKey);
+            deployment.setDeployedTime(LocalDateTime.now());
+            boolean updateRes = this.updateById(deployment);
             ThrowUtils.throwIf(!updateRes, ErrorCode.OPERATION_ERROR, "更新应用部署信息失败");
-            String appDeployUrl = StrUtil.format("{}/{}", AppConstant.CODE_DEPLOY_HOST, deployKey);
+            String appDeployUrl = deployProperties.getDeployUrl(deployKey);
             // 发布登记仍在，暂停准入也允许先登记已受理发布的截图回写。
             startScreenshot(appId, appDeployUrl, ticket.child("app.screenshot:" + appId));
             return appDeployUrl;

@@ -1,28 +1,33 @@
 package com.zdan.paimengaicodemother.manager;
 
 import com.zdan.paimengaicodemother.config.WorkspaceProperties;
+import com.zdan.paimengaicodemother.utils.WebScreenshotUtils;
+import io.github.bonigarcia.wdm.WebDriverManager;
+import jakarta.annotation.PreDestroy;
+import lombok.extern.slf4j.Slf4j;
+import org.openqa.selenium.JavascriptExecutor;
+import org.openqa.selenium.NoSuchSessionException;
+import org.openqa.selenium.NoSuchWindowException;
 import org.openqa.selenium.WebDriver;
+import org.openqa.selenium.chrome.ChromeDriver;
+import org.openqa.selenium.remote.UnreachableBrowserException;
 import org.springframework.stereotype.Component;
 
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
-
-import static com.zdan.paimengaicodemother.utils.WebScreenshotUtils.doScreenshot;
-import static com.zdan.paimengaicodemother.utils.WebScreenshotUtils.initChromeDriver;
-
 /**
- * 截图管理器，基于截图工具类做并发控制和优化（并行变串行）
- *
- * @author LXH
+ * 串行截图任务共用一个浏览器会话。
  */
 @Component
-public class ScreenshotManager {
+@Slf4j
+public class ScreenshotManager implements AutoCloseable {
 
-    private static final WebDriver WEB_DRIVER = initChromeDriver();
-    private final ExecutorService executor = Executors.newSingleThreadExecutor();
+    private final ExecutorService executor = Executors.newSingleThreadExecutor(
+            Thread.ofPlatform().name("app-screenshot").factory());
     private final WorkspaceProperties workspaceProperties;
+    private WebDriver driver;
 
     public ScreenshotManager(WorkspaceProperties workspaceProperties) {
         this.workspaceProperties = workspaceProperties;
@@ -30,8 +35,50 @@ public class ScreenshotManager {
 
     public CompletableFuture<String> takeScreenshot(String url) {
         return CompletableFuture.supplyAsync(() -> {
-            WEB_DRIVER.get(url);
-            return doScreenshot(WEB_DRIVER, workspaceProperties.getScreenshotRootDir());
+            if (driver == null) {
+                WebDriverManager.chromedriver().setup();
+                driver = new ChromeDriver(WebScreenshotUtils.chromeOptions());
+            }
+            try {
+                driver.get(url);
+                validatePage((JavascriptExecutor) driver);
+                return WebScreenshotUtils.doScreenshot(driver, workspaceProperties.getScreenshotRootDir());
+            } catch (NoSuchSessionException | NoSuchWindowException | UnreachableBrowserException error) {
+                closeDriver();
+                throw error;
+            }
         }, executor);
+    }
+
+    private static void validatePage(JavascriptExecutor browser) {
+        Object status = browser.executeScript("return performance.getEntriesByType('navigation')[0]?.responseStatus");
+        if (!(status instanceof Number code) || code.intValue() < 200 || code.intValue() >= 300) {
+            throw new IllegalStateException("截图页面未返回成功响应，HTTP 状态：" + status);
+        }
+        Object type = browser.executeScript("return document.contentType");
+        if (!"text/html".equals(type) && !"application/xhtml+xml".equals(type)) {
+            throw new IllegalStateException("截图页面未返回 HTML，内容类型：" + type);
+        }
+    }
+
+    @PreDestroy
+    @Override
+    public void close() {
+        // 先停止接收任务并等待已受理的任务结束，再退出浏览器。
+        executor.close();
+        closeDriver();
+    }
+
+    private void closeDriver() {
+        if (driver == null) {
+            return;
+        }
+        try {
+            driver.quit();
+        } catch (RuntimeException error) {
+            log.warn("关闭截图浏览器失败", error);
+        } finally {
+            driver = null;
+        }
     }
 }
