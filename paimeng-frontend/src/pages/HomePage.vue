@@ -137,7 +137,7 @@ async function createApp() {
     await router.push({
       name: '应用对话',
       params: { id: appId },
-      ...(attachments.length ? { state: { initialChatImages: { appId, attachments } } } : {}),
+      state: { initialChat: { appId, attachments } },
     })
   } catch (error) {
     message.error(error instanceof Error ? error.message : '创建失败，请重试')

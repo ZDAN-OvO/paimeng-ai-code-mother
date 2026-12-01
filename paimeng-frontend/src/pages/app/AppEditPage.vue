@@ -1,328 +1,277 @@
 <template>
-  <div id="appEditPage">
-    <div class="page-header">
-      <h1>编辑应用信息</h1>
+  <section class="paimeng-edit" aria-labelledby="app-edit-title">
+    <div class="paimeng-edit-header">
+      <h1 id="app-edit-title" class="paimeng-heading">编辑应用</h1>
+      <RouterLink :to="returnTo" class="paimeng-back-link">
+        <ArrowLeftOutlined aria-hidden="true" />
+        {{ adminEdit ? '返回应用管理' : '返回对话' }}
+      </RouterLink>
     </div>
 
-    <div class="edit-container">
-      <a-card title="基本信息" :loading="loading">
+    <div v-if="loading" class="paimeng-panel paimeng-status" role="status">
+      <a-spin size="small" /> 正在加载应用
+    </div>
+    <div v-else-if="loadError" class="paimeng-panel paimeng-status">
+      <span role="alert">{{ loadError }}</span>
+      <a-button class="paimeng-button-secondary" @click="retryCount++">重试</a-button>
+    </div>
+
+    <div v-else-if="canEdit" class="paimeng-edit-panels" :class="{ 'with-info': adminEdit }">
+      <div class="paimeng-panel paimeng-edit-panel">
+        <h2 v-if="adminEdit" class="paimeng-panel-title">基本信息</h2>
         <a-form
+          class="paimeng-form"
           :model="formData"
-          :rules="rules"
-          layout="vertical"
-          @finish="handleSubmit"
+          name="editApp"
           ref="formRef"
+          layout="vertical"
+          :disabled="submitting"
+          @finish="handleSubmit"
+          @finish-failed="focusFirstError"
         >
-          <a-form-item label="应用名称" name="appName">
-            <a-input
-              v-model:value="formData.appName"
-              placeholder="请输入应用名称"
-              :maxlength="50"
-              show-count
-            />
-          </a-form-item>
-
           <a-form-item
-            v-if="isAdmin"
-            label="应用封面"
-            name="cover"
-            extra="支持图片链接，建议尺寸：400x300"
+            label="应用名称"
+            name="appName"
+            :rules="[
+              { required: true, whitespace: true, message: '请输入应用名称' },
+              { max: 50, message: '应用名称最多 50 个字符' },
+            ]"
           >
-            <a-input v-model:value="formData.cover" placeholder="请输入封面图片链接" />
-            <div v-if="formData.cover" class="cover-preview">
-              <a-image
-                :src="formData.cover"
-                :width="200"
-                :height="150"
-                fallback="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
-              />
-            </div>
+            <a-input v-model:value="formData.appName" :maxlength="50" show-count />
           </a-form-item>
 
-          <a-form-item v-if="isAdmin" label="优先级" name="priority" extra="设置为99表示精选应用">
-            <a-input-number
-              v-model:value="formData.priority"
-              :min="0"
-              :max="99"
-              style="width: 200px"
-            />
-          </a-form-item>
-
-          <a-form-item label="初始提示词" name="initPrompt">
-            <a-textarea
-              v-model:value="formData.initPrompt"
-              placeholder="请输入初始提示词"
-              :rows="4"
-              :maxlength="1000"
-              show-count
-              disabled
-            />
-            <div class="form-tip">初始提示词不可修改</div>
-          </a-form-item>
-
-          <a-form-item label="生成类型" name="codeGenType">
-            <a-input
-              :value="formatCodeGenType(formData.codeGenType)"
-              placeholder="生成类型"
-              disabled
-            />
-            <div class="form-tip">生成类型不可修改</div>
-          </a-form-item>
-
-          <a-form-item v-if="formData.deployKey" label="部署密钥" name="deployKey">
-            <a-input v-model:value="formData.deployKey" placeholder="部署密钥" disabled />
-            <div class="form-tip">部署密钥不可修改</div>
-          </a-form-item>
-
-          <a-form-item>
-            <a-space>
-              <a-button type="primary" html-type="submit" :loading="submitting">
-                保存修改
-              </a-button>
-              <a-button @click="resetForm">重置</a-button>
-              <a-button type="link" @click="goToChat">进入对话</a-button>
-            </a-space>
-          </a-form-item>
-        </a-form>
-      </a-card>
-
-      <!-- 应用信息展示 -->
-      <a-card title="应用信息" style="margin-top: 24px">
-        <a-descriptions :column="2" bordered>
-          <a-descriptions-item label="应用ID">
-            {{ appInfo?.id }}
-          </a-descriptions-item>
-          <a-descriptions-item label="创建者">
-            <UserInfo :user="appInfo?.user" size="small" />
-          </a-descriptions-item>
-          <a-descriptions-item label="创建时间">
-            {{ formatTime(appInfo?.createTime) }}
-          </a-descriptions-item>
-          <a-descriptions-item label="更新时间">
-            {{ formatTime(appInfo?.updateTime) }}
-          </a-descriptions-item>
-          <a-descriptions-item label="部署时间">
-            {{ appInfo?.deployedTime ? formatTime(appInfo.deployedTime) : '未部署' }}
-          </a-descriptions-item>
-          <a-descriptions-item label="访问链接">
-            <a-button
-              v-if="publishedUrl"
-              :href="publishedUrl"
-              target="_blank"
-              rel="noopener noreferrer"
-              type="link"
-              size="small"
+          <template v-if="adminEdit">
+            <a-form-item
+              label="应用封面"
+              name="cover"
+              extra="填写图片链接，建议尺寸为 400 × 300"
+              :rules="[{ type: 'url', message: '请输入有效的图片链接' }]"
             >
-              打开发布网站
+              <a-input v-model:value="formData.cover" inputmode="url" />
+            </a-form-item>
+
+            <a-image
+              v-if="previewCover"
+              :src="previewCover"
+              :width="160"
+              class="paimeng-cover-preview"
+              alt="应用封面预览"
+            />
+
+            <a-form-item
+              label="优先级"
+              name="priority"
+              extra="设置为 99 可加入精选案例"
+              :rules="[
+                { required: true, message: '请输入优先级' },
+                { type: 'integer', min: 0, max: 99, message: '请输入 0 到 99 的整数' },
+              ]"
+            >
+              <a-input-number v-model:value="formData.priority" :min="0" :max="99" :precision="0" />
+            </a-form-item>
+          </template>
+
+          <p v-if="saveError" class="paimeng-form-error" role="alert">{{ saveError }}</p>
+          <div class="paimeng-form-actions">
+            <a-button
+              type="primary"
+              html-type="submit"
+              class="paimeng-button-primary"
+              :loading="submitting"
+            >
+              保存修改
             </a-button>
-            <span v-else>{{ appInfo?.deployKey ? '发布链接不可用' : '未部署' }}</span>
-          </a-descriptions-item>
-        </a-descriptions>
-      </a-card>
+            <a-button
+              v-if="adminEdit"
+              class="paimeng-button-secondary"
+              :disabled="submitting"
+              @click="resetForm"
+            >
+              重置
+            </a-button>
+          </div>
+        </a-form>
+      </div>
+
+      <section v-if="adminEdit && appInfo" class="paimeng-panel paimeng-edit-panel">
+        <h2 class="paimeng-panel-title">应用信息</h2>
+        <dl class="paimeng-app-facts">
+          <dt>应用 ID</dt>
+          <dd>{{ appInfo.id }}</dd>
+          <dt>创建者</dt>
+          <dd><UserInfo :user="appInfo.user" size="small" /></dd>
+          <dt>生成类型</dt>
+          <dd>{{ formatCodeGenType(appInfo.codeGenType) }}</dd>
+          <dt>创建时间</dt>
+          <dd>{{ formatTime(appInfo.createTime) }}</dd>
+          <dt>更新时间</dt>
+          <dd>{{ formatTime(appInfo.updateTime) }}</dd>
+          <dt>部署时间</dt>
+          <dd>{{ appInfo.deployedTime ? formatTime(appInfo.deployedTime) : '未部署' }}</dd>
+          <dt>访问链接</dt>
+          <dd>
+            <a v-if="publishedUrl" :href="publishedUrl" target="_blank" rel="noopener noreferrer">
+              打开发布网站
+            </a>
+            <span v-else>{{ appInfo.deployKey ? '发布链接不可用' : '未部署' }}</span>
+          </dd>
+        </dl>
+      </section>
     </div>
-  </div>
+  </section>
 </template>
 
 <script setup lang="ts">
-import { ref, reactive, onMounted, computed } from 'vue'
+import { computed, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { message } from 'ant-design-vue'
-import { useLoginUserStore } from '@/stores/loginUser'
-import { getAppVoById, updateApp, updateAppByAdmin } from '@/api/appController'
-import { formatCodeGenType } from '@/utils/codeGenTypes'
-import { formatTime } from '@/utils/time'
+import type { RouteLocationRaw } from 'vue-router'
+import { ArrowLeftOutlined } from '@ant-design/icons-vue'
+import { message, type FormInstance, type FormProps } from 'ant-design-vue'
+import { getAppVoById, getAppVoByIdByAdmin, updateApp, updateAppByAdmin } from '@/api/appController'
 import UserInfo from '@/components/UserInfo.vue'
 import { getDeployUrl } from '@/config/env'
-import type { FormInstance } from 'ant-design-vue'
+import { useLoginUserStore } from '@/stores/loginUser'
+import { formatCodeGenType } from '@/utils/codeGenTypes'
+import { formatTime } from '@/utils/time'
 
 const route = useRoute()
 const router = useRouter()
-const loginUserStore = useLoginUserStore()
+const store = useLoginUserStore()
 
-// 应用信息
+const appId = computed(() => {
+  const id = route.params.id
+  return typeof id === 'string' ? id.replace(/^0+(?=\d)/, '') : ''
+})
+const adminEdit = computed(() => route.name === '后台编辑应用')
+const userId = computed(() => store.loginUser.id)
+const userRole = computed(() => store.loginUser.userRole)
+const returnTo = computed<RouteLocationRaw>(() => {
+  if (adminEdit.value) return '/admin/appManage'
+  return { name: '应用对话', params: { id: appId.value } }
+})
+
 const appInfo = ref<API.AppVO>()
 const publishedUrl = computed(() => getDeployUrl(appInfo.value?.deployKey ?? ''))
-const loading = ref(false)
-const submitting = ref(false)
-const formRef = ref<FormInstance>()
+const canEdit = computed(() => {
+  const app = appInfo.value
+  if (!userId.value || !app || String(app.id) !== appId.value) return false
+  return adminEdit.value ? userRole.value === 'admin' : String(app.userId) === String(userId.value)
+})
 
-// 表单数据
+const loading = ref(true)
+const retryCount = ref(0)
+const loadError = ref('')
+const submitting = ref(false)
+const saveError = ref('')
+const formRef = ref<FormInstance>()
 const formData = reactive({
   appName: '',
   cover: '',
-  priority: 0,
-  initPrompt: '',
-  codeGenType: '',
-  deployKey: ''
+  priority: 0 as number | null,
 })
 
-// 是否为管理员
-const isAdmin = computed(() => {
-  return loginUserStore.loginUser.userRole === 'admin'
-})
+const previewCover = computed(() => (/^https?:\/\//i.test(formData.cover) ? formData.cover : ''))
 
-// 表单验证规则
-const rules = {
-  appName: [
-    { required: true, message: '请输入应用名称', trigger: 'blur' },
-    { min: 1, max: 50, message: '应用名称长度在1-50个字符', trigger: 'blur' }
-  ],
-  cover: [{ type: 'url', message: '请输入有效的URL', trigger: 'blur' }],
-  priority: [{ type: 'number', min: 0, max: 99, message: '优先级范围0-99', trigger: 'blur' }]
-}
-
-// 获取应用信息
-const fetchAppInfo = async () => {
-  const id = route.params.id as string
-  if (!id) {
-    message.error('应用ID不存在')
-    router.push('/')
-    return
-  }
-
-  loading.value = true
-  try {
-    const res = await getAppVoById({ id: id as unknown as number })
-    if (res.data.code === 0 && res.data.data) {
-      appInfo.value = res.data.data
-
-      // 检查权限
-      if (!isAdmin.value && appInfo.value.userId !== loginUserStore.loginUser.id) {
-        message.error('您没有权限编辑此应用')
-        router.push('/')
-        return
-      }
-
-      // 填充表单数据
-      formData.appName = appInfo.value.appName || ''
-      formData.cover = appInfo.value.cover || ''
-      formData.priority = appInfo.value.priority || 0
-      formData.initPrompt = appInfo.value.initPrompt || ''
-      formData.codeGenType = appInfo.value.codeGenType || ''
-      formData.deployKey = appInfo.value.deployKey || ''
-    } else {
-      message.error('获取应用信息失败')
-      router.push('/')
-    }
-  } catch (error) {
-    console.error('获取应用信息失败：', error)
-    message.error('获取应用信息失败')
-    router.push('/')
-  } finally {
-    loading.value = false
-  }
-}
-
-// 提交表单
-const handleSubmit = async () => {
-  if (!appInfo.value?.id) return
-
-  submitting.value = true
-  try {
-    let res
-    if (isAdmin.value) {
-      // 管理员可以修改更多字段
-      res = await updateAppByAdmin({
-        id: appInfo.value.id,
-        appName: formData.appName,
-        cover: formData.cover,
-        priority: formData.priority
-      })
-    } else {
-      // 普通用户只能修改应用名称
-      res = await updateApp({
-        id: appInfo.value.id,
-        appName: formData.appName
-      })
-    }
-
-    if (res.data.code === 0) {
-      message.success('修改成功')
-      // 重新获取应用信息
-      await fetchAppInfo()
-    } else {
-      message.error('修改失败：' + res.data.message)
-    }
-  } catch (error) {
-    console.error('修改失败：', error)
-    message.error('修改失败')
-  } finally {
-    submitting.value = false
-  }
-}
-
-// 重置表单
-const resetForm = () => {
-  if (appInfo.value) {
-    formData.appName = appInfo.value.appName || ''
-    formData.cover = appInfo.value.cover || ''
-    formData.priority = appInfo.value.priority || 0
-  }
+function resetForm() {
+  formData.appName = appInfo.value?.appName ?? ''
+  formData.cover = appInfo.value?.cover ?? ''
+  formData.priority = appInfo.value?.priority ?? 0
+  saveError.value = ''
   formRef.value?.clearValidate()
 }
 
-// 进入对话页面
-const goToChat = () => {
-  if (appInfo.value?.id) {
-    router.push({
-      path: `/app/chat/${appInfo.value.id}`,
-      query: {
-        view: 1
+const focusFirstError: NonNullable<FormProps['onFinishFailed']> = ({ errorFields }) => {
+  saveError.value = ''
+  const firstField = errorFields[0]?.name.join('_')
+  if (firstField) document.getElementById('editApp_' + firstField)?.focus()
+}
+
+watch(
+  [appId, adminEdit, userId, userRole, retryCount],
+  async ([id, admin, actor, role], _, onCleanup) => {
+    const controller = new AbortController()
+    onCleanup(() => controller.abort())
+    appInfo.value = undefined
+    loadError.value = ''
+    submitting.value = false
+    loading.value = true
+
+    try {
+      if (!actor || (admin && role !== 'admin')) {
+        message.warning(admin ? '需要管理员权限' : '请登录后编辑应用')
+        await router.replace(admin ? '/user/login' : returnTo.value)
+        return
       }
-    })
+
+      if (!/^[1-9]\d*$/.test(id)) {
+        loadError.value = '应用 ID 无效'
+        return
+      }
+
+      const getApp = admin ? getAppVoByIdByAdmin : getAppVoById
+      // 路由中的长整数 ID 必须以字符串传给后端。
+      const { data } = await getApp({ id: id as unknown as number }, { signal: controller.signal })
+      if (controller.signal.aborted) return
+      if (data.code !== 0 || !data.data) {
+        loadError.value = data.message || '无法加载应用，请重试'
+        return
+      }
+
+      const app = data.data
+      if (String(app.id) !== id) {
+        loadError.value = '返回的应用与当前页面不一致，请重试'
+        return
+      }
+      if (!admin && String(app.userId) !== String(actor)) {
+        message.warning('只有作品所有者可以编辑应用')
+        await router.replace(returnTo.value)
+        return
+      }
+      appInfo.value = app
+      resetForm()
+    } catch {
+      if (!controller.signal.aborted) loadError.value = '无法加载应用，请重试'
+    } finally {
+      if (!controller.signal.aborted) loading.value = false
+    }
+  },
+  { immediate: true },
+)
+
+async function handleSubmit() {
+  const app = appInfo.value
+  if (!canEdit.value || !app?.id || submitting.value) return
+  const returnTarget = returnTo.value
+  const appName = formData.appName
+  const priority = formData.priority
+  if (adminEdit.value && priority === null) return
+  const editPath = route.path
+  const editor = userId.value
+  const isCurrent = () =>
+    route.path === editPath && userId.value === editor && appInfo.value === app && canEdit.value
+
+  submitting.value = true
+  saveError.value = ''
+  try {
+    const { data } = adminEdit.value
+      ? await updateAppByAdmin({
+          id: app.id,
+          appName,
+          cover: formData.cover,
+          priority: priority ?? undefined,
+        })
+      : await updateApp({ id: app.id, appName })
+    if (!isCurrent()) return
+    if (data.code === 0 && data.data === true) {
+      message.success('已保存修改')
+      await router.replace(returnTarget)
+    } else {
+      saveError.value = data.message || '保存失败，请重试'
+    }
+  } catch {
+    if (isCurrent()) saveError.value = '无法保存，请检查网络后重试'
+  } finally {
+    if (isCurrent()) submitting.value = false
   }
 }
-
-// 页面加载时获取应用信息
-onMounted(() => {
-  fetchAppInfo()
-})
 </script>
-
-<style scoped>
-#appEditPage {
-  padding: 24px;
-  max-width: 1000px;
-  margin: 0 auto;
-}
-
-.page-header {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  margin-bottom: 24px;
-}
-
-.page-header h1 {
-  margin: 0;
-  font-size: 24px;
-  font-weight: 600;
-}
-
-.edit-container {
-  border-radius: 8px;
-}
-
-.cover-preview {
-  margin-top: 12px;
-  padding: 12px;
-  border: 1px solid #e8e8e8;
-  border-radius: 6px;
-  background: #fafafa;
-}
-
-.form-tip {
-  font-size: 12px;
-  color: #999;
-  margin-top: 4px;
-}
-
-:deep(.ant-card-head) {
-  background: #fafafa;
-}
-
-:deep(.ant-descriptions-item-label) {
-  background: #fafafa;
-  font-weight: 500;
-}
-</style>

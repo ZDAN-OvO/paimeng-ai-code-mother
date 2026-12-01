@@ -3,7 +3,12 @@ import { computed, ref, useId } from 'vue'
 import MarkdownRenderer from '@/components/MarkdownRenderer.vue'
 import { getProcessFoldTitle, type FoldViewModel } from '@/utils/processFold'
 
-const props = defineProps<{ model: FoldViewModel; open: boolean; showDivider: boolean }>()
+const props = defineProps<{
+  model: FoldViewModel
+  open: boolean
+  showDivider: boolean
+  restricted?: boolean
+}>()
 const emit = defineEmits<{ 'update:open': [open: boolean] }>()
 const id = useId()
 const groups = ref(new Set<string>())
@@ -45,7 +50,11 @@ function stepDescription(step: { summary?: string; status: API.AgentProcessStepS
       <div class="fold-clip">
         <div class="fold-items">
           <template v-for="(entry, index) in model.entries" :key="entry.id">
-            <MarkdownRenderer v-if="entry.kind === 'reply'" :content="entry.text" />
+            <MarkdownRenderer
+              v-if="entry.kind === 'reply'"
+              :content="entry.text"
+              :restricted="restricted"
+            />
             <div
               v-else-if="entry.kind === 'single'"
               class="process-step"

@@ -2,9 +2,11 @@
 import { computed, ref, watch } from 'vue'
 import { ExportOutlined, GlobalOutlined, MessageOutlined } from '@ant-design/icons-vue'
 import { getDeployUrl } from '@/config/env'
+import { useLoginUserStore } from '@/stores/loginUser'
 import { formatCodeGenType } from '@/utils/codeGenTypes'
 
 const props = defineProps<{ app: API.AppVO; featured?: boolean }>()
+const loginStore = useLoginUserStore()
 const coverFailed = ref(false)
 watch(
   () => props.app.cover,
@@ -15,8 +17,14 @@ watch(
 
 const title = computed(() => props.app.appName || '未命名应用')
 const category = computed(() => formatCodeGenType(props.app.codeGenType))
+const canReadChat = computed(() => {
+  const user = loginStore.loginUser
+  return (
+    user.id != null && (user.userRole === 'admin' || String(user.id) === String(props.app.userId))
+  )
+})
 const chat = computed(() =>
-  props.app.id == null
+  props.app.id == null || !canReadChat.value
     ? undefined
     : {
         name: '应用对话',

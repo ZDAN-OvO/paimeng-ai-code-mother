@@ -2,28 +2,61 @@
   <div id="appChatPage">
     <header class="workspace-header">
       <div class="work-identity">
-        <RouterLink to="/" class="quiet-control back-link" aria-label="返回首页">
-          <ArrowLeftOutlined /><span class="action-label">返回首页</span>
+        <button
+          type="button"
+          class="quiet-control panel-toggle"
+          aria-controls="workspace-projects"
+          :aria-expanded="projectsOpen"
+          :aria-label="projectsToggleLabel"
+          :title="projectsToggleLabel"
+          @click="toggleProjects"
+        >
+          <svg
+            viewBox="0 0 24 24"
+            aria-hidden="true"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.7"
+          >
+            <rect x="3" y="4" width="18" height="16" rx="2" />
+            <path d="M9 4v16" />
+          </svg>
+        </button>
+        <RouterLink to="/" class="workspace-brand" aria-label="Paimeng 首页">
+          <span aria-hidden="true">✱</span><span class="workspace-wordmark">Paimeng</span>
         </RouterLink>
-        <h1 class="app-name">{{ appInfo?.appName || '网站生成器' }}</h1>
+        <h1 v-if="appInfo" class="app-name" :title="appInfo.appName">
+          {{ appInfo.appName || '未命名应用' }}
+        </h1>
         <span v-if="appInfo?.codeGenType" class="type-tag">{{
           formatCodeGenType(appInfo.codeGenType)
         }}</span>
       </div>
       <div class="workspace-actions">
-        <button type="button" class="quiet-control" aria-label="应用详情" @click="showAppDetail">
+        <button
+          v-if="appInfo"
+          type="button"
+          class="quiet-control"
+          aria-label="应用详情"
+          @click="showAppDetail"
+        >
           <InfoCircleOutlined /><span class="action-label">应用详情</span>
         </button>
         <button
           type="button"
           class="quiet-control"
+          v-if="isOwner"
           aria-label="下载代码"
-          :disabled="!isOwner || downloading"
+          :disabled="downloading"
           @click="downloadCode"
         >
           <DownloadOutlined /><span class="action-label">下载代码</span>
         </button>
-        <a-dropdown v-if="deployUrl && !deploying" :trigger="['click']" placement="bottomRight">
+        <a-dropdown
+          v-if="isOwner && deployUrl && !deploying"
+          :trigger="['click']"
+          placement="bottomRight"
+        >
           <button type="button" class="deploy-control deploy-status">
             <CheckOutlined aria-hidden="true" /> 已部署
           </button>
@@ -48,7 +81,7 @@
           </template>
         </a-dropdown>
         <button
-          v-else
+          v-else-if="isOwner"
           type="button"
           class="deploy-control"
           :class="{ 'deploy-status': deploying }"
@@ -58,32 +91,102 @@
         >
           <CloudUploadOutlined aria-hidden="true" /> {{ deploying ? '部署中…' : '部署' }}
         </button>
+        <button
+          v-if="previewUrl"
+          type="button"
+          class="quiet-control panel-toggle"
+          aria-controls="workspace-preview"
+          :aria-expanded="previewVisible"
+          :aria-label="previewToggleLabel"
+          :title="previewToggleLabel"
+          @click="togglePreview"
+        >
+          <svg
+            viewBox="0 0 24 24"
+            aria-hidden="true"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.7"
+          >
+            <rect x="3" y="4" width="18" height="16" rx="2" />
+            <path d="M15 4v16" />
+          </svg>
+        </button>
       </div>
     </header>
-
-    <div class="mobile-tabs" aria-label="工作区视图">
-      <button type="button" :aria-pressed="activePanel === 'chat'" @click="activePanel = 'chat'">
-        查看对话
-      </button>
-      <button
-        type="button"
-        :aria-pressed="activePanel === 'preview'"
-        @click="activePanel = 'preview'"
-      >
-        查看预览
-      </button>
-    </div>
 
     <div
       ref="workspaceGrid"
       class="workspace-grid"
-      :class="['show-' + activePanel, { 'is-dragging': dragging }]"
-      :style="chatWidth == null ? undefined : { '--chat-width': chatWidth + 'px' }"
+      :class="{ 'is-dragging': activePanelResize, 'has-preview': previewVisible }"
+      :style="workspaceColumns"
     >
-      <section id="workspace-chat" class="chat-section" aria-labelledby="chat-title">
+      <aside
+        v-show="projectsOpen"
+        id="workspace-projects"
+        class="project-sidebar"
+        aria-label="我的作品"
+      >
+        <div class="panel-heading"><h2>我的作品</h2></div>
+        <div class="project-list">
+          <p v-if="!accountId" class="workspace-status">登录后即可查看自己的作品。</p>
+          <p
+            v-else-if="projectsLoading && !sidebarProjects.length"
+            class="workspace-status"
+            role="status"
+          >
+            正在加载作品…
+          </p>
+          <p v-else-if="!projectsError && !sidebarProjects.length" class="workspace-status">
+            还没有作品。<RouterLink to="/">新建作品</RouterLink>
+          </p>
+          <RouterLink
+            v-for="project in sidebarProjects"
+            :key="project.id"
+            class="project-link"
+            :to="{ name: '应用对话', params: { id: String(project.id) } }"
+            :aria-current="String(project.id) === appId ? 'page' : undefined"
+          >
+            <strong>{{ project.appName || '未命名应用' }}</strong>
+            <span>{{ formatCodeGenType(project.codeGenType) }}</span>
+          </RouterLink>
+          <p v-if="projectsError" class="workspace-status" role="status">作品列表加载失败。</p>
+          <button
+            v-if="projectsError || moreProjects"
+            class="creation-chip project-more"
+            type="button"
+            :disabled="projectsLoading"
+            @click="loadMoreProjects"
+          >
+            {{ projectsLoading ? '正在加载…' : projectsError ? '重试' : '加载更多' }}
+          </button>
+        </div>
+      </aside>
+      <div
+        v-if="projectsOpen"
+        class="splitter"
+        role="separator"
+        tabindex="0"
+        aria-label="调整作品侧栏宽度"
+        aria-orientation="vertical"
+        aria-controls="workspace-projects"
+        :aria-valuemin="MIN_PROJECTS_WIDTH"
+        :aria-valuemax="maxProjectsWidth"
+        :aria-valuenow="currentProjectsWidth"
+        @keydown="resizeWithKeyboard($event, 'projects')"
+        @pointerdown="startResize($event, 'projects')"
+        @pointermove="moveResize"
+        @pointerup="stopResize"
+        @pointercancel="stopResize"
+        @lostpointercapture="stopResize"
+      />
+
+      <section v-if="appInfo" id="workspace-chat" class="chat-section" aria-labelledby="chat-title">
         <div class="panel-heading chat-heading">
           <h2 id="chat-title">对话</h2>
-          <span class="preview-status">{{ previewUrl ? '预览已就绪' : '等待预览' }}</span>
+          <span class="preview-status">{{
+            !isOwner ? '只读' : previewUrl ? '预览已就绪' : '等待预览'
+          }}</span>
         </div>
         <div ref="messagesContainer" class="messages-container">
           <div v-if="hasMoreHistory" class="history-control">
@@ -96,27 +199,11 @@
               {{ loadingHistory ? '正在加载…' : '加载更多历史消息' }}
             </button>
           </div>
-          <div v-for="entry in messages" :key="entry.key" class="message-item">
-            <div v-if="entry.type === 'user'" class="user-message">
-              <div v-if="entry.content" class="user-message-text">{{ entry.content }}</div>
-              <MessageImageGrid v-if="entry.attachments?.length" :attachments="entry.attachments" />
-            </div>
-            <div v-else class="ai-message">
-              <span class="ai-mark" aria-hidden="true">✱</span>
-              <div class="ai-content">
-                <strong class="ai-name">派蒙</strong>
-                <AgentProcessFold
-                  v-if="entry.process"
-                  :model="entry.process"
-                  :open="entry.processOpen ?? false"
-                  :show-divider="!!(entry.content.trim() || entry.error)"
-                  @update:open="setProcessOpen(entry, $event)"
-                />
-                <MarkdownRenderer v-if="entry.content.trim()" :content="entry.content" />
-                <div v-if="entry.error" class="task-error" role="status">{{ entry.error }}</div>
-              </div>
-            </div>
-          </div>
+          <ChatHistoryMessages
+            :messages="messages"
+            :restricted="!isOwner"
+            @update:process-open="setProcessOpen"
+          />
           <div
             v-if="previewUrl && isOwner && !isChatBusy && messages.length && !latestMessage?.error"
             class="followups"
@@ -133,13 +220,25 @@
               <PlusOutlined aria-hidden="true" /> {{ suggestion }}
             </button>
           </div>
-          <p v-if="!isOwner && appInfo && !messages.length" class="read-only-note">
-            对话仅作品所有者可编辑。
+          <p v-if="historyError" class="workspace-status" role="status">
+            对话加载失败。
+            <button class="creation-chip" type="button" @click="retryHistory">重试</button>
           </p>
+          <p v-else-if="!isOwner && !messages.length && !loadingHistory" class="workspace-status">
+            暂无对话。
+          </p>
+          <button
+            v-if="canStartInitial && !isChatBusy && !confirmationRequired"
+            type="button"
+            class="creation-chip conversation-action"
+            @click="startInitial"
+          >
+            开始生成
+          </button>
         </div>
 
         <a-alert
-          v-if="selectedElementInfo"
+          v-if="isOwner && selectedElementInfo"
           class="selected-element-alert"
           type="info"
           closable
@@ -175,26 +274,31 @@
           </template>
         </a-alert>
 
-        <form class="composer-area" @submit.prevent="sendMessage">
+        <form v-if="isOwner" class="composer-area" @submit.prevent="sendMessage">
+          <div v-if="confirmationRequired" class="submission-status" role="status">
+            <span>上一条消息待确认。可以继续编辑草稿。</span>
+            <button
+              type="button"
+              class="creation-chip"
+              :disabled="isChatBusy"
+              @click="retryPending"
+            >
+              确认上一条消息
+            </button>
+          </div>
           <div class="creation-composer chat-composer">
-            <ImageAttachmentStrip
-              :images="images"
-              :disabled="!isOwner"
-              @remove="removeImage"
-              @retry="retryImage"
-            />
+            <ImageAttachmentStrip :images="images" @remove="removeImage" @retry="retryImage" />
             <textarea
               ref="chatInput"
               v-model="userInput"
               aria-label="对话输入"
               :placeholder="getInputPlaceholder()"
               :maxlength="1000"
-              :disabled="!isOwner"
               @keydown="handleChatKey"
               @paste="pasteImages($event, isOwner)"
             />
             <div class="composer-controls">
-              <div v-if="isOwner" class="composer-tools">
+              <div class="composer-tools">
                 <input
                   ref="fileInput"
                   type="file"
@@ -215,7 +319,6 @@
                   isGenerating ? '可编辑下一条消息' : '回车发送 · ⇧↵ 换行'
                 }}</span>
               </div>
-              <span v-else class="shortcut">只读</span>
               <button
                 v-if="isGenerating"
                 class="creation-send stop-generation"
@@ -233,7 +336,7 @@
                 class="creation-send"
                 type="submit"
                 aria-label="发送消息"
-                :disabled="!isOwner || isChatBusy || imagesUploading || imagesFailed"
+                :disabled="isChatBusy || confirmationRequired || imagesUploading || imagesFailed"
               >
                 <ArrowUpOutlined aria-hidden="true" />
               </button>
@@ -242,7 +345,28 @@
         </form>
       </section>
 
+      <section v-else class="workspace-empty">
+        <template v-if="!accountId">
+          <h1>登录后进入工作区</h1>
+          <RouterLink class="creation-chip" to="/user/login">去登录</RouterLink>
+        </template>
+        <template v-else-if="workspaceError">
+          <h1>{{ workspaceError }}</h1>
+          <button
+            v-if="workspaceRetryable"
+            class="creation-chip"
+            type="button"
+            @click="retryWorkspace"
+          >
+            重试
+          </button>
+        </template>
+        <p v-else-if="appId" role="status">正在加载作品…</p>
+        <h1 v-else>从左侧选择作品</h1>
+      </section>
+
       <div
+        v-if="previewVisible"
         class="splitter"
         role="separator"
         tabindex="0"
@@ -252,99 +376,97 @@
         :aria-valuemin="MIN_CHAT_WIDTH"
         :aria-valuemax="maxChatWidth"
         :aria-valuenow="currentChatWidth"
-        @keydown="resizeWithKeyboard"
-        @pointerdown="startResize"
+        @keydown="resizeWithKeyboard($event, 'chat')"
+        @pointerdown="startResize($event, 'chat')"
         @pointermove="moveResize"
         @pointerup="stopResize"
         @pointercancel="stopResize"
         @lostpointercapture="stopResize"
       />
 
-      <section class="preview-section" aria-labelledby="preview-title">
-        <div class="panel-heading preview-toolbar">
-          <h2 id="preview-title">预览</h2>
-          <div class="preview-address" :title="previewAddress">
-            <LinkOutlined /><span>{{ previewAddress || '等待预览' }}</span>
-          </div>
-          <div class="preview-actions">
-            <button
-              v-if="isOwner && previewUrl"
-              type="button"
-              class="quiet-control edit-control"
-              :aria-label="editLabel"
-              :aria-pressed="isEditMode"
-              :title="editLabel"
-              @click="toggleEditMode"
-            >
-              <EditOutlined /><span>{{ editLabel }}</span>
-            </button>
-            <div class="viewport-switch" aria-label="预览尺寸">
-              <button
-                type="button"
-                class="icon-control"
-                title="桌面预览"
-                aria-label="桌面预览"
-                :aria-pressed="!phonePreview"
-                @click="phonePreview = false"
-              >
-                <DesktopOutlined />
-              </button>
-              <button
-                type="button"
-                class="icon-control"
-                title="手机预览"
-                aria-label="手机预览"
-                :aria-pressed="phonePreview"
-                @click="phonePreview = true"
-              >
-                <MobileOutlined />
-              </button>
+      <section
+        v-if="previewVisible"
+        id="workspace-preview"
+        class="preview-section"
+        aria-labelledby="preview-title"
+      >
+        <WorkspacePreview :viewport="phonePreview ? 'phone' : 'desktop'">
+          <template #toolbar>
+            <div class="panel-heading preview-toolbar">
+              <h2 id="preview-title">预览</h2>
+              <div class="preview-address" :title="previewAddress">
+                <LinkOutlined /><span>{{ previewAddress || '等待预览' }}</span>
+              </div>
+              <div class="preview-actions">
+                <button
+                  v-if="isOwner && previewUrl"
+                  type="button"
+                  class="quiet-control edit-control"
+                  :aria-label="editLabel"
+                  :aria-pressed="isEditMode"
+                  :title="editLabel"
+                  @click="toggleEditMode"
+                >
+                  <EditOutlined /><span>{{ editLabel }}</span>
+                </button>
+                <div class="viewport-switch" aria-label="预览尺寸">
+                  <button
+                    type="button"
+                    class="icon-control"
+                    title="桌面预览"
+                    aria-label="桌面预览"
+                    :aria-pressed="!phonePreview"
+                    @click="phonePreview = false"
+                  >
+                    <DesktopOutlined />
+                  </button>
+                  <button
+                    type="button"
+                    class="icon-control"
+                    title="手机预览"
+                    aria-label="手机预览"
+                    :aria-pressed="phonePreview"
+                    @click="phonePreview = true"
+                  >
+                    <MobileOutlined />
+                  </button>
+                </div>
+                <button
+                  type="button"
+                  class="icon-control"
+                  title="刷新预览"
+                  aria-label="刷新预览"
+                  @click="refreshPreview"
+                >
+                  <ReloadOutlined />
+                </button>
+                <button
+                  type="button"
+                  class="icon-control"
+                  title="新窗口打开"
+                  aria-label="新窗口打开"
+                  @click="openInNewTab"
+                >
+                  <ExportOutlined />
+                </button>
+              </div>
             </div>
-            <button
-              type="button"
-              class="icon-control"
-              title="刷新预览"
-              aria-label="刷新预览"
-              :disabled="!previewUrl"
-              @click="refreshPreview"
-            >
-              <ReloadOutlined />
-            </button>
-            <button
-              type="button"
-              class="icon-control"
-              title="新窗口打开"
-              aria-label="新窗口打开"
-              :disabled="!previewUrl"
-              @click="openInNewTab"
-            >
-              <ExportOutlined />
-            </button>
-          </div>
-        </div>
-        <div class="preview-stage" :class="{ 'phone-preview': phonePreview }">
-          <div class="preview-canvas">
-            <iframe
-              v-if="previewUrl"
-              :key="previewKey"
-              ref="previewFrame"
-              :src="previewUrl"
-              title="网站预览"
-              @load="onIframeLoad"
-            />
-            <div v-else class="preview-empty" role="status">
-              <span class="preview-empty-icon"><GlobalOutlined /></span>
-              <span>{{ isGenerating ? '正在生成网站…' : '网站生成后将在这里预览' }}</span>
-            </div>
-          </div>
-        </div>
+          </template>
+          <iframe
+            :key="previewKey"
+            ref="previewFrame"
+            :src="previewUrl"
+            title="网站预览"
+            @load="onIframeLoad"
+          />
+        </WorkspacePreview>
       </section>
     </div>
 
     <AppDetailModal
       v-model:open="appDetailVisible"
       :app="appInfo"
-      :show-actions="isOwner || isAdmin"
+      :show-actions="isOwner"
       @edit="editApp"
       @delete="deleteApp"
     />
@@ -375,6 +497,7 @@ import { isAxiosError } from 'axios'
 import { useLoginUserStore } from '@/stores/loginUser'
 import {
   getAppVoById,
+  listMyAppVoByPage,
   deployApp as deployAppApi,
   deleteApp as deleteAppApi,
 } from '@/api/appController'
@@ -388,11 +511,10 @@ import {
 import { CodeGenTypeEnum, formatCodeGenType } from '@/utils/codeGenTypes'
 import request from '@/request'
 
-import MarkdownRenderer from '@/components/MarkdownRenderer.vue'
 import AppDetailModal from '@/components/AppDetailModal.vue'
-import AgentProcessFold from '@/components/AgentProcessFold.vue'
+import ChatHistoryMessages, { type ChatHistoryMessage } from '@/components/ChatHistoryMessages.vue'
 import ImageAttachmentStrip from '@/components/ImageAttachmentStrip.vue'
-import MessageImageGrid from '@/components/MessageImageGrid.vue'
+import WorkspacePreview from '@/components/WorkspacePreview.vue'
 import {
   IMAGE_ACCEPT,
   MAX_IMAGES,
@@ -400,19 +522,13 @@ import {
   sameImageOrder,
   useImageAttachments,
 } from '@/composables/useImageAttachments'
-import {
-  applyProcessStatus,
-  buildProcessFold,
-  sameProcessRecord,
-  type FoldViewModel,
-} from '@/utils/processFold'
+import { applyProcessStatus, buildProcessFold, sameProcessRecord } from '@/utils/processFold'
 import { getDeployBaseUrl, getDeployUrl, getStaticPreviewUrl } from '@/config/env'
 import { VisualEditor, type ElementInfo } from '@/utils/visualEditor'
 
 import {
   CloudUploadOutlined,
   ArrowUpOutlined,
-  ArrowLeftOutlined,
   ExportOutlined,
   InfoCircleOutlined,
   DownloadOutlined,
@@ -420,7 +536,6 @@ import {
   CheckOutlined,
   CloseOutlined,
   DesktopOutlined,
-  GlobalOutlined,
   LinkOutlined,
   MobileOutlined,
   PlusOutlined,
@@ -438,19 +553,12 @@ interface ChatPage {
 
 type HistoryCursor = { lastCreateTime: string; lastId: string }
 
-interface Message {
-  key: string
-  type: 'user' | 'ai'
-  content: string
-  attachments?: API.ChatImageAttachment[] | null
+interface Message extends ChatHistoryMessage {
   taskId?: string
   historyPoint?: HistoryCursor
-  process?: FoldViewModel
   processRecord?: API.AgentProcessRecord | null
-  processOpen?: boolean
   manualProcessOpen?: boolean
   buildResult?: API.ChatTaskTerminalEvent['buildResult']
-  error?: string
 }
 
 interface TaskSession {
@@ -484,8 +592,11 @@ const CANCEL_CONFIRM_DELAY = 5000
 const CANCEL_READ_TIMEOUT = 5000
 const DEFAULT_PROCESS_TITLE = '正在生成网站'
 const STOPPED_MESSAGE = '已停止生成'
-const MIN_CHAT_WIDTH = 300
-const DESKTOP_WIDTH = 800
+const MIN_CHAT_WIDTH = 280
+const MIN_PROJECTS_WIDTH = 144
+const MIN_PREVIEW_WIDTH = 290
+const NARROW_WIDTH = 760
+const PROJECTS_PAGE_SIZE = 16
 const suggestions = ['补充联系信息', '调整为深色主题']
 const appInfo = ref<API.AppVO>()
 const appId = ref('')
@@ -506,6 +617,8 @@ const {
   remove: removeImage,
   retry: retryImage,
   clear: clearImages,
+  snapshotReady,
+  restoreReady,
 } = useImageAttachments((text) => message.warning(text))
 
 function onImagesSelected(event: Event) {
@@ -546,9 +659,84 @@ let pageController: AbortController | undefined
 let eventSource: EventSource | undefined
 let recoveryTimer: ReturnType<typeof setTimeout> | undefined
 let cancelTimer: ReturnType<typeof setTimeout> | undefined
-let pendingDraft: Draft | undefined
+let pendingDraft: SubmittedDraft | undefined
+interface SubmittedDraft extends Draft {
+  revision: number
+}
+interface ProjectDraft {
+  text: string
+  images: ReturnType<typeof snapshotReady>
+  revision: number
+  pending?: SubmittedDraft
+  confirmationRequired: boolean
+  previewOpen: boolean
+}
+const drafts = new Map<string, ProjectDraft>()
+let draftAccount = ''
+let draftRevision = 0
+const confirmationRequired = ref(false)
+const canStartInitial = ref(false)
+const historyError = ref(false)
+let historyRetryMore = false
+const workspaceError = ref('')
+const workspaceRetryable = ref(false)
+const accountId = computed(() => String(loginUserStore.loginUser.id ?? ''))
+const projectRecords = ref<API.AppVO[]>([])
+const projectsLoading = ref(false)
+const projectsError = ref(false)
+const moreProjects = ref(false)
+let projectsPage = 1
+let projectsController: AbortController | undefined
+
+const sidebarProjects = computed(() => {
+  const current = appInfo.value
+  if (
+    isOwner.value &&
+    current &&
+    !projectRecords.value.some(({ id }) => String(id) === appId.value)
+  ) {
+    return [current, ...projectRecords.value]
+  }
+  return projectRecords.value
+})
+
+async function loadMoreProjects() {
+  const controller = projectsController
+  if (!controller || projectsLoading.value) return
+  projectsLoading.value = true
+  projectsError.value = false
+  try {
+    const { data } = await listMyAppVoByPage(
+      {
+        pageNum: projectsPage,
+        pageSize: PROJECTS_PAGE_SIZE,
+        sortField: 'createTime',
+        sortOrder: 'desc',
+      },
+      { signal: controller.signal },
+    )
+    if (controller.signal.aborted) return
+    if (data.code !== 0 || !data.data) throw new Error(data.message)
+    const records = (data.data.records ?? []).filter(({ id }) => id != null)
+    const projectsById = new Map(
+      projectRecords.value.map((project) => [String(project.id), project]),
+    )
+    for (const project of records) projectsById.set(String(project.id), project)
+    projectRecords.value = [...projectsById.values()]
+    moreProjects.value =
+      data.data.totalRow == null
+        ? records.length === PROJECTS_PAGE_SIZE
+        : records.length > 0 && projectsPage * PROJECTS_PAGE_SIZE < data.data.totalRow
+    projectsPage++
+  } catch {
+    if (!controller.signal.aborted) projectsError.value = true
+  } finally {
+    if (!controller.signal.aborted) projectsLoading.value = false
+  }
+}
 
 // 预览相关
+let previewRequest = 0
 const previewUrl = ref('')
 const previewFrame = shallowRef<HTMLIFrameElement | null>(null)
 const previewKey = ref(0)
@@ -558,24 +746,58 @@ const previewAddress = computed(() => {
   return url.host + url.pathname
 })
 const phonePreview = ref(false)
-const activePanel = ref<'chat' | 'preview'>('chat')
+const projectsOpen = ref(true)
+const previewOpen = ref(true)
+const previewVisible = computed(() => Boolean(previewUrl.value) && previewOpen.value)
+const projectsToggleLabel = computed(() => (projectsOpen.value ? '收起作品列表' : '展开作品列表'))
+const previewToggleLabel = computed(() => (previewVisible.value ? '收起预览' : '展开预览'))
 const workspaceGrid = ref<HTMLElement>()
 const workspaceWidth = ref(0)
+const projectsWidth = ref<number>()
 const chatWidth = ref<number>()
-const dragging = ref(false)
-let activePointer: { id: number; offset: number } | undefined
+type ResizablePanel = 'projects' | 'chat'
+const activePanelResize = ref<ResizablePanel>()
+let activePointer: { id: number; x: number; width: number } | undefined
 let workspaceObserver: ResizeObserver | undefined
 
+const maxProjectsWidth = computed(() =>
+  Math.max(
+    MIN_PROJECTS_WIDTH,
+    Math.min(
+      400,
+      workspaceWidth.value -
+        MIN_CHAT_WIDTH -
+        1 -
+        (previewVisible.value ? MIN_PREVIEW_WIDTH + 1 : 0),
+    ),
+  ),
+)
+const currentProjectsWidth = computed(() =>
+  Math.min(
+    maxProjectsWidth.value,
+    projectsWidth.value ?? Math.round(Math.max(164, Math.min(workspaceWidth.value * 0.15, 224))),
+  ),
+)
 const maxChatWidth = computed(() =>
   Math.max(
     MIN_CHAT_WIDTH,
-    Math.floor(Math.min(workspaceWidth.value * 0.62, workspaceWidth.value - 381)),
+    workspaceWidth.value -
+      MIN_PREVIEW_WIDTH -
+      1 -
+      (projectsOpen.value ? currentProjectsWidth.value + 1 : 0),
   ),
 )
 const currentChatWidth = computed(() => {
-  const defaultWidth = Math.max(320, Math.min(workspaceWidth.value * 0.29, 445))
+  const defaultWidth =
+    workspaceWidth.value <= 1000 ? 320 : Math.max(300, Math.min(workspaceWidth.value * 0.28, 420))
   return Math.min(maxChatWidth.value, chatWidth.value ?? Math.round(defaultWidth))
 })
+const workspaceColumns = computed(() => ({
+  '--projects-columns': projectsOpen.value ? currentProjectsWidth.value + 'px 1px' : '',
+  '--conversation-columns': previewVisible.value
+    ? currentChatWidth.value + 'px 1px minmax(0, 1fr)'
+    : 'minmax(0, 1fr)',
+}))
 
 // 部署相关
 const deploying = ref(false)
@@ -593,6 +815,11 @@ const editLabel = computed(() =>
   isEditMode.value ? '退出编辑' : editState.value === 'starting' ? '取消开启' : '编辑模式',
 )
 const selectedElementInfo = ref<ElementInfo | null>(null)
+watch(
+  [userInput, () => images.value.map(({ key }) => key), selectedElementInfo],
+  () => draftRevision++,
+  { flush: 'sync' },
+)
 const visualEditor = new VisualEditor({
   onElementSelected: (elementInfo: ElementInfo) => {
     selectedElementInfo.value = elementInfo
@@ -674,7 +901,7 @@ function reconcileFinishedTasks(incoming: Message[], more: boolean) {
     }
     if (saved) {
       saved.manualProcessOpen = task.assistant.manualProcessOpen
-      saved.processOpen = saved.manualProcessOpen ?? (saved.process?.outcome === 'failed')
+      saved.processOpen = saved.manualProcessOpen ?? saved.process?.outcome === 'failed'
       saved.error = visibleTaskError(saved.content, task.terminalError)
     }
     return false
@@ -691,6 +918,7 @@ async function loadChatHistory(
   }: { more?: boolean; onlyUserTail?: boolean; timeout?: number } = {},
 ) {
   if (page.signal.aborted || (more && (loadingHistory.value || !historyCursor))) return false
+  historyError.value = false
   const requestNumber = ++historyRequest
   loadingHistory.value = true
   try {
@@ -718,6 +946,7 @@ async function loadChatHistory(
           type: chat.messageType === 'user' ? 'user' : 'ai',
           content,
           attachments: chat.attachments,
+          allowImageRequests: chat.userId != null && String(chat.userId) === accountId.value,
           taskId: chat.appId == null || chat.appId === page.appId ? chat.taskId : undefined,
           historyPoint:
             chat.createTime && chat.id
@@ -751,7 +980,8 @@ async function loadChatHistory(
   } catch (error) {
     if (!page.signal.aborted && requestNumber === historyRequest && !onlyUserTail) {
       console.error('加载对话历史失败：', error)
-      message.error('加载对话历史失败')
+      historyError.value = true
+      historyRetryMore = more
     }
     return false
   } finally {
@@ -762,6 +992,11 @@ async function loadChatHistory(
 function loadMoreHistory() {
   const page = getCurrentPage()
   if (page) void loadChatHistory(page, { more: true })
+}
+
+function retryHistory() {
+  const page = getCurrentPage()
+  if (page) void loadChatHistory(page, { more: historyRetryMore })
 }
 
 function getCurrentPage(): ChatPage | undefined {
@@ -776,8 +1011,8 @@ async function readActiveTask(page: ChatPage, timeout?: number) {
   return res.data.data ?? null
 }
 
-function isRunning(task: API.ActiveChatTask) {
-  const status = task.status.toLowerCase()
+function isRunning(task: { status?: API.ChatTaskStatus }) {
+  const status = task.status?.toLowerCase()
   return status === 'running' || status === 'committing'
 }
 
@@ -786,28 +1021,31 @@ function isSuccessful(task: API.ActiveChatTask) {
   return task.resultCommitted && (status === 'succeeded' || status === 'success')
 }
 
-async function fetchAppInfo(page: ChatPage) {
+async function fetchAppInfo(page: ChatPage, initial?: Draft) {
   try {
     const res = await getAppVoById({ id: page.appId as unknown as number }, { signal: page.signal })
     if (page.signal.aborted) return
     if (res.data.code !== 0 || !res.data.data) throw new Error(res.data.message)
+    if (String(res.data.data.userId) !== accountId.value && !isAdmin.value) {
+      workspaceError.value = '你没有权限查看此作品的对话。'
+      return
+    }
     appInfo.value = res.data.data
     deployUrl.value = res.data.data.deployKey ? getDeployUrl(res.data.data.deployKey) : ''
   } catch (error) {
     if (!page.signal.aborted) {
+      workspaceError.value = '应用信息加载失败。'
+      workspaceRetryable.value = true
       console.error('获取应用信息失败：', error)
-      message.error('获取应用信息失败')
-      void router.push('/')
     }
     return
   }
 
   try {
     if (!isOwner.value) {
-      if (isAdmin.value) {
-        await loadChatHistory(page)
-        void restorePreview(page)
-      }
+      await loadChatHistory(page)
+      void restorePreview(page)
+      scrollToBottom(page)
       return
     }
     const firstTask = await readActiveTask(page)
@@ -821,35 +1059,48 @@ async function fetchAppInfo(page: ChatPage) {
       await loadChatHistory(page)
       if (page.signal.aborted) return
     }
-    if (latestTask && isSuccessful(latestTask)) {
-      updatePreview(latestTask.taskId)
-    } else if (historyMessages.value.length || latestTask) {
-      void restorePreview(page)
-    }
+    void restorePreview(
+      page,
+      latestTask && isSuccessful(latestTask) ? latestTask.taskId : undefined,
+    )
 
     if (latestTask && isRunning(latestTask)) {
       subscribeTaskStream(page, latestTask.taskId, latestTask)
-    } else if (!latestTask && !firstTask && loaded && historyMessages.value.length === 0) {
-      const prompt = appInfo.value.initPrompt
-      if (prompt) await submitTask(page, initialDraft(page, prompt), true)
+    } else {
+      canStartInitial.value =
+        !latestTask &&
+        !firstTask &&
+        loaded &&
+        historyMessages.value.length === 0 &&
+        Boolean(appInfo.value.initPrompt || initial?.attachments.length)
+      if (canStartInitial.value && initial) {
+        await submitTask(page, { ...initial, content: appInfo.value.initPrompt ?? '' }, true)
+      }
     }
-    scrollToBottom()
+    scrollToBottom(page)
   } catch (error) {
     if (!page.signal.aborted) {
       console.error('查询生成任务失败：', error)
       if (historyMessages.value.length === 0) await loadChatHistory(page)
       if (page.signal.aborted) return
       void restorePreview(page)
-      message.error('查询生成任务失败，请刷新后重试')
+      message.error('查询生成任务失败，请重试')
     }
   }
 }
 
-function initialDraft(page: ChatPage, prompt: string): Draft {
-  const state = window.history?.state?.initialChatImages
+function consumeInitialChat(page: ChatPage): Draft | undefined {
+  const { initialChat, ...routeState } = window.history.state ?? {}
+  if (!initialChat) return
+  window.history.replaceState(routeState, '')
+  if (initialChat.appId !== page.appId) return
+  return initialDraft(page, '', initialChat.attachments)
+}
+
+function initialDraft(page: ChatPage, prompt: string, images?: unknown): Draft {
   const attachments: API.ChatImageAttachment[] = []
-  if (state?.appId === page.appId && Array.isArray(state.attachments)) {
-    for (const value of state.attachments.slice(0, MAX_IMAGES)) {
+  if (Array.isArray(images)) {
+    for (const value of images.slice(0, MAX_IMAGES)) {
       const image = readAttachment(value)
       if (image && !attachments.some(({ id }) => id === image.id)) attachments.push(image)
     }
@@ -859,6 +1110,19 @@ function initialDraft(page: ChatPage, prompt: string): Draft {
     requestId: 'init:' + page.appId,
     orderedImageIds: attachments.map(({ id }) => id),
     attachments,
+  }
+}
+
+async function startInitial() {
+  const page = getCurrentPage()
+  if (
+    page &&
+    isOwner.value &&
+    canStartInitial.value &&
+    !isChatBusy.value &&
+    !confirmationRequired.value
+  ) {
+    await submitTask(page, initialDraft(page, appInfo.value?.initPrompt ?? ''), true)
   }
 }
 
@@ -881,7 +1145,7 @@ function newRequestId() {
 async function sendMessage() {
   const page = getCurrentPage()
   const draft = userInput.value.trim()
-  if (!page || !isOwner.value || isChatBusy.value) return
+  if (!page || !isOwner.value || isChatBusy.value || confirmationRequired.value) return
   if (imagesUploading.value || imagesFailed.value) {
     message.warning(imagesUploading.value ? '请等待图片上传完成' : '请重试或移除上传失败的图片')
     return
@@ -908,17 +1172,28 @@ async function sendMessage() {
       requestId: newRequestId(),
       orderedImageIds,
       attachments: readyAttachments.value,
+      revision: draftRevision,
     }
+  } else {
+    pendingDraft.revision = draftRevision
   }
   await submitTask(page, pendingDraft)
+}
+
+async function retryPending() {
+  const page = getCurrentPage()
+  if (page && isOwner.value && !isChatBusy.value && pendingDraft && confirmationRequired.value) {
+    await submitTask(page, pendingDraft)
+  }
 }
 
 async function submitTask(page: ChatPage, draft: Draft, initial = false) {
   submitting.value = true
   const { content, requestId, orderedImageIds } = draft
-  const inputAtSubmit = userInput.value
-  const imagesAtSubmit = images.value.map(({ key }) => key)
+  const submittingDraft =
+    !initial && pendingDraft?.requestId === requestId ? pendingDraft : undefined
   const elementAtSubmit = selectedElementInfo.value
+  if (submittingDraft) confirmationRequired.value = true
   try {
     const res = await createChatTask(
       {
@@ -932,30 +1207,47 @@ async function submitTask(page: ChatPage, draft: Draft, initial = false) {
     if (page.signal.aborted) return
 
     const result = res.data.data
-    if (res.data.code !== 0 || !result) {
+    if (res.data.code !== 0) {
+      if (submittingDraft) confirmationRequired.value = false
       throw new Error(res.data.message || '提交生成任务失败，请重试')
     }
-    if (result.code === 'HISTORY_EXISTS') {
+    if (!result) throw new Error('服务器未返回任务结果')
+    if (result.code === 'HISTORY_EXISTS' || result.code === 'TASK_EXISTS') {
+      if (submittingDraft) confirmationRequired.value = false
+      canStartInitial.value = false
       await loadChatHistory(page)
       void restorePreview(page)
-      scrollToBottom()
+      scrollToBottom(page)
       return
     }
-    if (!result.taskId) throw new Error('服务器未返回生成任务编号')
+    if (!result.taskId) {
+      throw new Error('服务器未返回生成任务编号')
+    }
 
-    if (result.conflict) message.info('该应用正在生成')
-    if (!result.conflict && !initial && pendingDraft?.requestId === requestId) {
+    if (submittingDraft) confirmationRequired.value = false
+    canStartInitial.value = false
+    if (result.conflict) {
+      message.info('该应用正在生成')
+    } else if (submittingDraft) {
       pendingDraft = undefined
       if (
-        userInput.value === inputAtSubmit &&
-        images.value.length === imagesAtSubmit.length &&
-        images.value.every(({ key }, index) => key === imagesAtSubmit[index]) &&
+        draftRevision === submittingDraft.revision &&
         selectedElementInfo.value === elementAtSubmit
       ) {
         userInput.value = ''
         clearImages()
         if (elementAtSubmit) visualEditor.disableEditMode()
       }
+    }
+
+    if (result.status && !isRunning(result)) {
+      await loadChatHistory(page)
+      void restorePreview(
+        page,
+        ['succeeded', 'success'].includes(result.status) ? result.taskId : undefined,
+      )
+      scrollToBottom(page)
+      return
     }
     subscribeTaskStream(
       page,
@@ -1038,7 +1330,7 @@ function subscribeTaskStream(
   setTaskPhase(task, snapshot?.status)
   showLiveProcess(task)
   connectTaskStream(page, task)
-  scrollToBottom()
+  scrollToBottom(page)
 }
 
 function isNewEventId(id: string, previous?: string) {
@@ -1109,10 +1401,10 @@ function connectTaskStream(page: ChatPage, task: TaskSession) {
       task.lastEventId = event.lastEventId
       if (task.needsUserHistory && (name === 'message' || name === 'status')) {
         task.needsUserHistory = false
-        void syncTaskUser(page, task).then(scrollToBottom)
+        void syncTaskUser(page, task).then(() => scrollToBottom(page))
       }
       apply(payload, event.lastEventId)
-      scrollToBottom()
+      scrollToBottom(page)
     })
   }
 
@@ -1319,14 +1611,14 @@ async function finishTask(
         items: task.processItems,
       },
     )
-    task.assistant.processOpen = task.assistant.manualProcessOpen ?? (outcome === 'failed')
+    task.assistant.processOpen = task.assistant.manualProcessOpen ?? outcome === 'failed'
   } else if (task.assistant.process) {
     task.assistant.process = { ...task.assistant.process, isLive: false, pendingHistory: true }
   }
   tasksAwaitingHistory.value.push(task)
   liveTask.value = undefined
   checkingTask.value = true
-  if (previewTaskId && !cancelled) updatePreview(previewTaskId)
+  if (previewTaskId && !cancelled) void restorePreview(page, previewTaskId)
 
   const loaded = await loadChatHistory(page, { timeout })
   if (page.signal.aborted) return
@@ -1334,7 +1626,7 @@ async function finishTask(
     message.warning('生成已停止，暂时无法同步对话历史')
   }
   checkingTask.value = false
-  scrollToBottom()
+  scrollToBottom(page)
 }
 
 function makePreviewUrl(taskId?: string) {
@@ -1343,10 +1635,11 @@ function makePreviewUrl(taskId?: string) {
   return url && taskId ? `${url}?${new URLSearchParams({ task: taskId })}` : url
 }
 
-async function restorePreview(page: ChatPage) {
-  if (page.signal.aborted || previewUrl.value) return
-  const url = makePreviewUrl()
-  if (!url) return
+async function restorePreview(page: ChatPage, taskId?: string) {
+  if (page.signal.aborted || (previewUrl.value && !taskId)) return
+  const url = makePreviewUrl(taskId)
+  if (!url || url === previewUrl.value) return
+  const requestId = ++previewRequest
   try {
     const response = await fetch(url, {
       credentials: 'omit',
@@ -1355,21 +1648,14 @@ async function restorePreview(page: ChatPage) {
     })
     void response.body?.cancel().catch(() => {})
     const isHtml = response.headers.get('content-type')?.startsWith('text/html')
-    if (response.ok && isHtml && !page.signal.aborted && !previewUrl.value) {
-      updatePreview()
-      scrollToBottom()
+    if (response.ok && isHtml && !page.signal.aborted && requestId === previewRequest) {
+      visualEditor.disconnect()
+      previewUrl.value = url
+      previewKey.value++
+      scrollToBottom(page)
     }
   } catch {
-    // 初次生成与旧产物不可用时，继续展示预览空态。
-  }
-}
-
-function updatePreview(taskId?: string) {
-  const nextUrl = makePreviewUrl(taskId)
-  if (previewUrl.value !== nextUrl) {
-    visualEditor.disconnect()
-    previewUrl.value = nextUrl
-    previewKey.value++
+    // 探测失败时，已有预览保持可见。
   }
 }
 
@@ -1390,52 +1676,66 @@ function useSuggestion(suggestion: string) {
   chatInput.value?.focus()
 }
 
-function setChatWidth(width: number) {
-  chatWidth.value = Math.round(Math.max(MIN_CHAT_WIDTH, Math.min(maxChatWidth.value, width)))
+function toggleProjects() {
+  stopResize()
+  projectsOpen.value = !projectsOpen.value
 }
 
-function startResize(event: PointerEvent) {
-  if (event.button !== 0 || activePointer || !workspaceGrid.value) return
+function togglePreview() {
+  stopResize()
+  if (previewVisible.value) visualEditor.disconnect()
+  previewOpen.value = !previewOpen.value
+}
+
+function applyPanelWidth(panel: ResizablePanel, width: number) {
+  const min = panel === 'projects' ? MIN_PROJECTS_WIDTH : MIN_CHAT_WIDTH
+  const max = panel === 'projects' ? maxProjectsWidth.value : maxChatWidth.value
+  const setting = panel === 'projects' ? projectsWidth : chatWidth
+  setting.value = Math.round(Math.max(min, Math.min(max, width)))
+}
+
+function startResize(event: PointerEvent, panel: ResizablePanel) {
+  if (event.button !== 0 || activePointer || workspaceWidth.value <= NARROW_WIDTH) return
   const handle = event.currentTarget as HTMLElement
   handle.setPointerCapture(event.pointerId)
   activePointer = {
     id: event.pointerId,
-    offset:
-      event.clientX - workspaceGrid.value.getBoundingClientRect().left - currentChatWidth.value,
+    x: event.clientX,
+    width: panel === 'projects' ? currentProjectsWidth.value : currentChatWidth.value,
   }
-  dragging.value = true
+  activePanelResize.value = panel
   event.preventDefault()
 }
 
 function moveResize(event: PointerEvent) {
-  if (!activePointer || activePointer.id !== event.pointerId || !workspaceGrid.value) return
-  setChatWidth(
-    event.clientX - workspaceGrid.value.getBoundingClientRect().left - activePointer.offset,
-  )
+  const panel = activePanelResize.value
+  if (!panel || activePointer?.id !== event.pointerId) return
+  applyPanelWidth(panel, activePointer.width + event.clientX - activePointer.x)
 }
 
 function stopResize(event?: PointerEvent) {
   if (event && activePointer?.id !== event.pointerId) return
   activePointer = undefined
-  dragging.value = false
+  activePanelResize.value = undefined
 }
 
-function resizeWithKeyboard(event: KeyboardEvent) {
-  const width = currentChatWidth.value
+function resizeWithKeyboard(event: KeyboardEvent, panel: ResizablePanel) {
+  if (workspaceWidth.value <= NARROW_WIDTH) return
+  const width = panel === 'projects' ? currentProjectsWidth.value : currentChatWidth.value
   const target = {
     ArrowLeft: width - 16,
     ArrowRight: width + 16,
-    Home: MIN_CHAT_WIDTH,
-    End: maxChatWidth.value,
+    Home: panel === 'projects' ? MIN_PROJECTS_WIDTH : MIN_CHAT_WIDTH,
+    End: panel === 'projects' ? maxProjectsWidth.value : maxChatWidth.value,
   }[event.key]
   if (target == null) return
   event.preventDefault()
-  setChatWidth(target)
+  applyPanelWidth(panel, target)
 }
 
-function scrollToBottom() {
+function scrollToBottom(page: ChatPage) {
   void nextTick(() => {
-    if (messagesContainer.value) {
+    if (!page.signal.aborted && messagesContainer.value) {
       messagesContainer.value.scrollTop = messagesContainer.value.scrollHeight
     }
   })
@@ -1539,36 +1839,47 @@ const openInNewTab = () => {
 
 const onIframeLoad = (event: Event) => {
   const iframe = previewFrame.value
-  if (iframe && event.currentTarget === iframe) visualEditor.onIframeLoad(iframe)
+  if (isOwner.value && iframe && event.currentTarget === iframe) visualEditor.onIframeLoad(iframe)
 }
 
 // 编辑应用
 const editApp = () => {
-  if (appInfo.value?.id) {
+  if (isOwner.value && appInfo.value?.id) {
     router.push(`/app/edit/${appInfo.value.id}`)
   }
 }
 
 // 删除应用
 const deleteApp = async () => {
-  if (!appInfo.value?.id) return
+  const page = getCurrentPage()
+  const id = appInfo.value?.id
+  if (!page || !id || !isOwner.value) return
 
   try {
-    const res = await deleteAppApi({ id: appInfo.value.id })
+    const res = await deleteAppApi({ id }, { signal: page.signal })
+    if (page.signal.aborted) return
     if (res.data.code === 0) {
       message.success('删除成功')
+      drafts.delete(page.appId)
+      projectRecords.value = projectRecords.value.filter(
+        (project) => String(project.id) !== page.appId,
+      )
+      appInfo.value = undefined
       appDetailVisible.value = false
-      router.push('/')
+      void router.push({ name: '应用对话', params: { id: '' } })
     } else {
       message.error('删除失败：' + res.data.message)
     }
   } catch (error) {
-    console.error('删除失败：', error)
-    message.error('删除失败')
+    if (!page.signal.aborted) {
+      console.error('删除失败：', error)
+      message.error('删除失败')
+    }
   }
 }
 
 const toggleEditMode = () => {
+  if (!isOwner.value || !previewVisible.value) return
   if (!visualEditor.toggleEditMode()) {
     message.warning('预览尚未连接，暂时无法编辑')
   }
@@ -1583,7 +1894,7 @@ const getInputPlaceholder = () => {
   if (selectedElementInfo.value) {
     return `正在编辑 ${selectedElementInfo.value.tagName.toLowerCase()} 元素，描述您想要的修改...`
   }
-  return isOwner.value ? '告诉派蒙你想改些什么…' : '仅作品所有者可以发送消息'
+  return '告诉派蒙你想改些什么…'
 }
 
 function onPreviewMessage(event: MessageEvent) {
@@ -1591,42 +1902,95 @@ function onPreviewMessage(event: MessageEvent) {
 }
 
 watch(
-  () => route.params.id,
-  async (id) => {
+  accountId,
+  (account) => {
+    projectsController?.abort()
+    projectsController = undefined
+    projectRecords.value = []
+    projectsPage = 1
+    projectsLoading.value = false
+    projectsError.value = false
+    moreProjects.value = false
+    if (account) {
+      projectsController = new AbortController()
+      void loadMoreProjects()
+    }
+  },
+  { immediate: true },
+)
+
+async function loadWorkspace(page: ChatPage, initial?: Draft) {
+  checkingTask.value = true
+  workspaceError.value = ''
+  workspaceRetryable.value = false
+  try {
+    await fetchAppInfo(page, initial)
+  } finally {
+    if (!page.signal.aborted) checkingTask.value = false
+  }
+}
+
+function retryWorkspace() {
+  const page = getCurrentPage()
+  if (page && !checkingTask.value) void loadWorkspace(page)
+}
+
+watch(
+  [() => route.params.id, accountId, isAdmin],
+  ([nextId, account], previous) => {
+    if (draftAccount !== account) {
+      drafts.clear()
+      draftAccount = account
+    } else if (appId.value && appInfo.value) {
+      drafts.set(appId.value, {
+        text: userInput.value,
+        images: snapshotReady(),
+        revision: draftRevision,
+        pending: pendingDraft,
+        confirmationRequired: confirmationRequired.value,
+        previewOpen: previewOpen.value,
+      })
+    }
     pageController?.abort()
     closeTaskStream()
     clearCancellation()
+    stopResize()
     clearImages()
     pageController = new AbortController()
-    appId.value = typeof id === 'string' ? id : ''
+    appId.value = typeof nextId === 'string' ? nextId : ''
+    const saved = drafts.get(appId.value)
     appInfo.value = undefined
     historyMessages.value = []
     liveTask.value = undefined
     tasksAwaitingHistory.value = []
-    userInput.value = ''
-    pendingDraft = undefined
+    userInput.value = saved?.text ?? ''
+    if (saved) restoreReady(saved.images)
+    pendingDraft = saved?.pending
+    confirmationRequired.value = saved?.confirmationRequired ?? false
+    canStartInitial.value = false
     historyCursor = undefined
     hasMoreHistory.value = false
     loadingHistory.value = false
+    historyError.value = false
     checkingTask.value = false
     submitting.value = false
+    workspaceError.value = ''
+    workspaceRetryable.value = false
     visualEditor.disconnect()
+    draftRevision = saved?.revision ?? 0
     previewUrl.value = ''
+    previewOpen.value = saved?.previewOpen ?? true
     deployUrl.value = ''
     deploying.value = false
     downloading.value = false
     appDetailVisible.value = false
     dismissDeployNotice()
-    activePanel.value = 'chat'
+    if (!appId.value) projectsOpen.value = true
+    else if (nextId !== previous?.[0] && window.innerWidth <= NARROW_WIDTH)
+      projectsOpen.value = false
 
     const page = getCurrentPage()
-    if (!page) return
-    checkingTask.value = true
-    try {
-      await fetchAppInfo(page)
-    } finally {
-      if (!page.signal.aborted) checkingTask.value = false
-    }
+    if (page && account) void loadWorkspace(page, consumeInitialChat(page))
   },
   { immediate: true },
 )
@@ -1638,13 +2002,14 @@ onMounted(() => {
     workspaceWidth.value = grid.clientWidth
     workspaceObserver = new ResizeObserver(() => {
       workspaceWidth.value = grid.clientWidth
-      if (workspaceWidth.value < DESKTOP_WIDTH) stopResize()
+      if (workspaceWidth.value <= NARROW_WIDTH) stopResize()
     })
     workspaceObserver.observe(grid)
   }
 })
 
 onUnmounted(() => {
+  projectsController?.abort()
   pageController?.abort()
   closeTaskStream()
   clearCancellation()

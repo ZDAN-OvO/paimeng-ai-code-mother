@@ -1,5 +1,10 @@
 <template>
-  <a-modal v-model:open="visible" title="应用详情" :footer="null" width="500px">
+  <a-modal
+    v-model:open="visible"
+    title="应用详情"
+    :footer="null"
+    width="min(500px, calc(100vw - 32px))"
+  >
     <div class="app-detail-content">
       <!-- 应用基础信息 -->
       <div class="app-basic-info">
@@ -13,21 +18,21 @@
         </div>
         <div class="info-item">
           <span class="info-label">生成类型：</span>
-          <a-tag v-if="app?.codeGenType" color="blue">
+          <a-tag v-if="app?.codeGenType" class="detail-tag">
             {{ formatCodeGenType(app.codeGenType) }}
           </a-tag>
           <span v-else>未知类型</span>
         </div>
       </div>
 
-      <!-- 操作栏（仅本人或管理员可见） -->
+      <!-- 作品所有者的操作 -->
       <div v-if="showActions" class="app-actions">
         <a-space>
-          <a-button type="primary" @click="handleEdit">
+          <a-button type="primary" class="paimeng-button-primary" @click="handleEdit">
             <template #icon>
               <EditOutlined />
             </template>
-            修改
+            编辑应用
           </a-button>
           <a-popconfirm
             title="确定要删除这个应用吗？"
@@ -70,22 +75,22 @@ interface Emits {
 }
 
 const props = withDefaults(defineProps<Props>(), {
-  showActions: false
+  showActions: false,
 })
 
 const emit = defineEmits<Emits>()
 
 const visible = computed({
   get: () => props.open,
-  set: (value) => emit('update:open', value)
+  set: (value) => emit('update:open', value),
 })
 
 const handleEdit = () => {
-  emit('edit')
+  if (props.showActions) emit('edit')
 }
 
 const handleDelete = () => {
-  emit('delete')
+  if (props.showActions) emit('delete')
 }
 </script>
 
@@ -106,13 +111,19 @@ const handleDelete = () => {
 
 .info-label {
   width: 80px;
-  color: #666;
+  color: var(--muted, #6b7280);
   font-size: 14px;
   flex-shrink: 0;
 }
 
+.detail-tag {
+  border-color: var(--line, #e7e5e0);
+  background: var(--slot, #f3f2ef);
+  color: var(--muted, #6b7280);
+}
+
 .app-actions {
   padding-top: 16px;
-  border-top: 1px solid #f0f0f0;
+  border-top: 1px solid var(--line, #e7e5e0);
 }
 </style>

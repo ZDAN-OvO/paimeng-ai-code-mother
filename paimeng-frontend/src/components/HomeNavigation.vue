@@ -1,28 +1,73 @@
 <script setup lang="ts">
+import { ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { LogoutOutlined, UserOutlined } from '@ant-design/icons-vue'
 import { useLoginUserStore } from '@/stores/loginUser'
 
+defineProps<{ mode: 'creation' | 'admin' | 'auth' }>()
 defineEmits<{ logout: [] }>()
+
 const route = useRoute()
 const store = useLoginUserStore()
+const profileOpen = ref(false)
+
+watch(
+  () => route.path,
+  () => {
+    profileOpen.value = false
+  },
+)
+
+const adminSections = [
+  { label: '用户管理', path: '/admin/userManage', routes: ['用户管理'] },
+  { label: '应用管理', path: '/admin/appManage', routes: ['应用管理', '后台编辑应用'] },
+  { label: '对话管理', path: '/admin/chatManage', routes: ['对话管理', '后台对话详情'] },
+]
 </script>
 
 <template>
-  <header class="home-header">
+  <header class="home-header" :class="mode + '-header'">
     <div class="home-navigation">
-      <RouterLink class="wordmark" to="/"> <span aria-hidden="true">✱</span> Paimeng </RouterLink>
-      <nav class="view-switch" aria-label="主导航">
-        <RouterLink to="/" :class="{ selected: !route.hash }">首页</RouterLink>
-        <RouterLink to="/#my-works" :class="{ selected: route.hash === '#my-works' }">
+      <RouterLink class="paimeng-wordmark" to="/" aria-label="Paimeng 首页">
+        <span class="paimeng-brand-mark" aria-hidden="true">✱</span>
+        <span>Paimeng</span>
+      </RouterLink>
+
+      <nav
+        v-if="mode === 'admin' && store.loginUser.userRole === 'admin'"
+        class="view-switch"
+        aria-label="管理导航"
+      >
+        <RouterLink
+          v-for="section in adminSections"
+          :key="section.path"
+          :to="section.path"
+          :class="{ selected: section.routes.includes(String(route.name)) }"
+        >
+          {{ section.label }}
+        </RouterLink>
+      </nav>
+      <nav v-else-if="mode === 'creation'" class="view-switch" aria-label="主导航">
+        <RouterLink to="/" :class="{ selected: route.name === '主页' }">首页</RouterLink>
+        <RouterLink to="/app/chat" :class="{ selected: route.name === '编辑应用' }">
           工作区
         </RouterLink>
       </nav>
-      <a-dropdown v-if="store.loginUser.id" :trigger="['click']" placement="bottomRight">
+
+      <RouterLink v-if="mode === 'auth'" class="profile" to="/">返回首页</RouterLink>
+      <a-dropdown
+        v-else-if="store.loginUser.id"
+        v-model:open="profileOpen"
+        :trigger="['click']"
+        placement="bottomRight"
+        destroy-popup-on-hide
+      >
         <button
           type="button"
           class="profile"
           :aria-label="'账户 ' + (store.loginUser.userName ?? '无名')"
+          aria-haspopup="menu"
+          :aria-expanded="profileOpen"
         >
           <a-avatar :size="30" class="profile-avatar" :src="store.loginUser.userAvatar">
             {{ store.loginUser.userName?.charAt(0) || 'U' }}
@@ -30,23 +75,22 @@ const store = useLoginUserStore()
           <span class="profile-name">{{ store.loginUser.userName ?? '无名' }}</span>
         </button>
         <template #overlay>
-          <a-menu>
-            <template v-if="store.loginUser.userRole === 'admin'">
-              <a-menu-item key="users"
-                ><RouterLink to="/admin/userManage">用户管理</RouterLink></a-menu-item
-              >
-              <a-menu-item key="apps"
-                ><RouterLink to="/admin/appManage">应用管理</RouterLink></a-menu-item
-              >
+          <a-menu @click="profileOpen = false">
+            <template v-if="store.loginUser.userRole === 'admin' && mode !== 'admin'">
+              <a-menu-item key="admin">
+                <RouterLink to="/admin/userManage">进入后台</RouterLink>
+              </a-menu-item>
               <a-menu-divider />
             </template>
-            <a-menu-item key="logout" @click="$emit('logout')"
-              ><LogoutOutlined /> 退出登录</a-menu-item
-            >
+            <a-menu-item key="logout" @click="$emit('logout')">
+              <LogoutOutlined aria-hidden="true" /> 退出登录
+            </a-menu-item>
           </a-menu>
         </template>
       </a-dropdown>
-      <RouterLink v-else class="profile" to="/user/login"><UserOutlined aria-hidden="true" /> 登录</RouterLink>
+      <RouterLink v-else class="profile" to="/user/login">
+        <UserOutlined aria-hidden="true" /> 登录
+      </RouterLink>
     </div>
   </header>
 </template>
@@ -55,33 +99,21 @@ const store = useLoginUserStore()
 .home-header {
   border-bottom: 1px solid var(--line);
 }
+.admin-header {
+  background: var(--white);
+}
 .home-navigation {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
   align-items: center;
+  gap: 8px;
   max-width: 1360px;
   min-height: 66px;
   margin-inline: auto;
   padding-inline: 32px;
 }
-.wordmark,
-.profile {
-  display: flex;
-  align-items: center;
-  color: var(--ink);
-}
-.wordmark {
-  gap: 10px;
-  justify-self: start;
-  font-size: 23px;
-  font-weight: 700;
-  letter-spacing: -0.95px;
-}
-.wordmark span {
-  font-size: 27px;
-  line-height: 1;
-}
 .view-switch {
+  grid-column: 2;
   display: flex;
   gap: 3px;
   padding: 3px;
@@ -108,15 +140,24 @@ const store = useLoginUserStore()
   font-weight: 600;
 }
 .profile {
+  grid-column: 3;
+  display: flex;
+  align-items: center;
   gap: 9px;
   justify-self: end;
-  padding: 0;
+  min-width: 0;
+  padding: 5px 0;
   border: 0;
   background: transparent;
+  color: var(--ink);
   cursor: pointer;
+  font: inherit;
   font-size: 13px;
   font-weight: 600;
-  min-width: 0;
+  white-space: nowrap;
+}
+a.profile:hover {
+  color: var(--orange-ink);
 }
 .profile-avatar {
   flex: none;
@@ -130,19 +171,26 @@ const store = useLoginUserStore()
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+@media (max-width: 620px) {
+  .admin-header .home-navigation {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    padding-block: 10px;
+  }
+  .admin-header .view-switch {
+    grid-column: 1 / -1;
+    grid-row: 2;
+    justify-self: center;
+  }
+  .admin-header .profile {
+    grid-column: 2;
+  }
+}
 @media (max-width: 540px) {
   .home-navigation {
     min-height: 58px;
     padding-inline: 15px;
   }
-  .wordmark {
-    gap: 5px;
-    font-size: 17px;
-  }
-  .wordmark span {
-    font-size: 20px;
-  }
-  .profile-name {
+  .creation-header .profile-name {
     display: none;
   }
   .view-switch a {
