@@ -55,7 +55,7 @@
           <template v-else-if="column.dataIndex === 'messageType'">
             <a-tag
               class="admin-tag"
-              :class="{ 'admin-tag-highlight': record.messageType === 'assistant' }"
+              :class="{ 'admin-tag-highlight': record.messageType !== 'user' }"
             >
               {{ record.messageType === 'user' ? '用户消息' : 'AI 消息' }}
             </a-tag>

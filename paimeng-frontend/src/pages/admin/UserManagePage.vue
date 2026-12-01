@@ -129,7 +129,14 @@ async function fetchRows() {
   loading.value = true
   loadFailed.value = false
   try {
-    const res = await listUserVoByPage({ ...query }, { signal: request.signal })
+    const res = await listUserVoByPage(
+      {
+        ...query,
+        userAccount: query.userAccount || undefined,
+        userName: query.userName || undefined,
+      },
+      { signal: request.signal },
+    )
     if (request.signal.aborted) return
     const page = res.data.data
     if (res.data.code !== 0 || !page) throw new Error('加载用户列表失败')

@@ -190,6 +190,8 @@ async function fetchRows() {
     const res = await listAppVoByPageByAdmin(
       {
         ...query,
+        appName: query.appName || undefined,
+        codeGenType: query.codeGenType || undefined,
         userId: query.userId ? (query.userId as unknown as number) : undefined,
       },
       { signal: request.signal },
