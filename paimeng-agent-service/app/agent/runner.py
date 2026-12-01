@@ -33,7 +33,6 @@ SYSTEM_PROMPTS = {
     mode: (PROMPTS / f"codegen-{mode.replace('_', '-')}-system-prompt.txt").read_text(encoding="utf-8")
     for mode in ("html", "multi_file", "vue_project")
 }
-MAX_TOOL_CALLS = 50
 MAX_BUILDS = 3
 MAX_STATIC_CHECKS = 3
 MAX_PROCESS_ITEMS = 200
@@ -184,6 +183,7 @@ class GenerationRunner:
         context_tokens: int,
         external_tools: AsyncTools,
         *,
+        max_tool_calls: int,
         private_image_bucket: str | None = None,
         image_client: ImageAttachmentClient | None = None,
     ):
@@ -191,6 +191,7 @@ class GenerationRunner:
         self.workspace_root = workspace_root
         self.context_tokens = context_tokens
         self.external_tools = external_tools
+        self.max_tool_calls = max_tool_calls
         self.private_image_bucket = private_image_bucket
         self.image_client = image_client
 
@@ -427,7 +428,7 @@ class GenerationRunner:
                 except UnicodeError as exc:
                     raise ResponsesError("模型返回了无效的工具调用标识") from exc
             call_ids = {call.call_id for call in calls}
-            if len(progress.call_ids) + len(calls) > MAX_TOOL_CALLS:
+            if len(progress.call_ids) + len(calls) > self.max_tool_calls:
                 raise _GenerationFailure("TOOL_LIMIT", "已达到本轮工具调用次数上限")
             if progress.call_ids.intersection(call_ids):
                 raise ResponsesError("模型重复使用了工具调用标识")

@@ -77,7 +77,9 @@ def _events(response):
 
 
 @pytest.fixture
-def generation(settings, tmp_path, monkeypatch, make_message):
+def generation(settings, tmp_path, monkeypatch, make_message, request):
+    if hasattr(request, "param"):
+        settings.max_tool_calls = request.param
     current = make_message(34)
     history = AsyncMock()
     requests = []
@@ -239,6 +241,26 @@ def test_gateway_image_error_returns_safe_chinese_diagnostics(generation, caplog
     assert kind == "failed" and error["code"] == "MODEL_ERROR"
     assert "模型网关无法读取图片地址" in error["message"]
     assert signed not in response.text and signed not in caplog.text
+
+
+@pytest.mark.parametrize("generation", [2], indirect=True)
+def test_tool_call_limit_is_configurable(generation):
+    client, _, turns, requests, start = generation
+    _, request = start()
+    turns.append([
+        *_call(0, "w1", "writeFile", {"relativeFilePath": "index.html", "content": "a"}),
+        *_call(1, "w2", "writeFile", {"relativeFilePath": "about.html", "content": "b"}),
+        _finish(),
+    ])
+    turns.append([
+        *_call(0, "w3", "writeFile", {"relativeFilePath": "c.html", "content": "c"}),
+        _finish(),
+    ])
+    response = client.post(RUN_URL, json=request, headers=HEADERS)
+    events = _events(response)
+    assert len(requests) == 2
+    assert events[-1][0] == "failed"
+    assert events[-1][1]["code"] == "TOOL_LIMIT"
 
 
 def test_text_follow_up_can_reserve_history_image_without_signing(generation, make_message):

@@ -281,7 +281,9 @@ async def test_cancel_running_vue_waits_for_real_build_container_exit(tmp_path, 
     app.state.execution_authorizer = ExecutionAuthorizer(
         settings, transport=httpx.MockTransport(lambda _: httpx.Response(204)),
     )
-    app.state.generation = GenerationRunner(Model(), tmp_path, 10_000, ExternalTools(settings))
+    app.state.generation = GenerationRunner(
+        Model(), tmp_path, 10_000, ExternalTools(settings), max_tool_calls=settings.max_tool_calls,
+    )
     history = AsyncMock()
     user = make_message(20)
     history.start_generation.return_value = user

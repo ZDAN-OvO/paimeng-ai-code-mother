@@ -214,6 +214,7 @@ async def test_generation_sse_commit_and_history_preserve_one_record(service, re
     )
     app.state.generation = GenerationRunner(
         Model(), tmp_path, 10_000, external,
+        max_tool_calls=settings.max_tool_calls,
         image_client=ImageAttachmentClient(settings, transport=httpx.MockTransport(sign)),
     )
     app.dependency_overrides[get_history] = lambda: service
@@ -365,6 +366,7 @@ async def test_cancelled_images_are_kept_in_history_but_excluded_from_next_model
     ))
     app.state.generation = GenerationRunner(
         Model(), tmp_path, 10_000, ExternalTools(settings),
+        max_tool_calls=settings.max_tool_calls,
         image_client=ImageAttachmentClient(settings, transport=httpx.MockTransport(sign)),
     )
     app.dependency_overrides[get_history] = lambda: service
