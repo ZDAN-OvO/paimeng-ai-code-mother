@@ -38,6 +38,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             config.paimeng_workspace_root,
             config.generation_context_tokens,
             ExternalTools(config),
+            max_tool_calls=config.max_tool_calls,
             private_image_bucket=config.cos_private_client_bucket,
             image_client=ImageAttachmentClient(config),
         )

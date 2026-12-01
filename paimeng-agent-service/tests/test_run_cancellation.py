@@ -74,7 +74,9 @@ def cancellation(settings, tmp_path, make_message, monkeypatch):
     app.state.settings = settings
     app.state.runs = run_registry.RunRegistry()
     app.state.execution_authorizer = ExecutionAuthorizer(settings, transport=httpx.MockTransport(authorize))
-    app.state.generation = GenerationRunner(model, tmp_path, 10_000, ExternalTools(settings))
+    app.state.generation = GenerationRunner(
+        model, tmp_path, 10_000, ExternalTools(settings), max_tool_calls=settings.max_tool_calls,
+    )
     app.dependency_overrides[get_history] = lambda: history
     cleanup = AsyncMock(return_value=True)
     monkeypatch.setattr(run_registry, "stop_task_containers", cleanup)

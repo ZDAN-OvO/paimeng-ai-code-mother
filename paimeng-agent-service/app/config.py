@@ -6,7 +6,11 @@ from sqlalchemy import URL
 
 
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_file=".env", extra="ignore", hide_input_in_errors=True)
+    model_config = SettingsConfigDict(
+        env_file=(Path(__file__).resolve().parents[1] / ".env", Path(".env")),
+        extra="ignore",
+        hide_input_in_errors=True,
+    )
 
     python_pg_host: str = "127.0.0.1"
     python_pg_port: int = 5432
@@ -20,6 +24,7 @@ class Settings(BaseSettings):
     model_api_key: SecretStr
     paimeng_workspace_root: Path | None = None
     generation_context_tokens: int = Field(default=16_000, ge=1_000)
+    max_tool_calls: int = Field(default=150, ge=1, le=1_000_000)
     internal_api_token: SecretStr
     java_backend_base_url: str = Field(default="http://localhost:8123/api", min_length=1)
     cos_private_client_bucket: str | None = None
