@@ -1,13 +1,9 @@
 <template>
-  <a-layout id="basicLayout" :class="{ 'creation-shell': creationLayout }">
-    <!-- 顶部导航栏 -->
-    <GlobalHeader v-if="!workspace" :home="home" :class="{ header: !home }" />
-    <!-- 主要内容区域 -->
+  <a-layout id="basicLayout" class="creation-shell">
+    <GlobalHeader v-if="!workspace" :mode="headerMode" />
     <a-layout-content class="content">
       <router-view />
     </a-layout-content>
-    <!-- 底部版权信息 -->
-    <GlobalFooter v-if="!creationLayout" class="footer" />
   </a-layout>
 </template>
 
@@ -15,43 +11,26 @@
 import { computed } from 'vue'
 import { useRoute } from 'vue-router'
 import GlobalHeader from '@/components/GlobalHeader.vue'
-import GlobalFooter from '@/components/GlobalFooter.vue'
 import '@/assets/creation.css'
 
 const route = useRoute()
-const home = computed(() => route.name === '主页')
 const workspace = computed(() => route.name === '应用对话')
-const creationLayout = computed(() => home.value || workspace.value)
+const headerMode = computed(() => {
+  if (route.path.startsWith('/admin/')) return 'admin'
+  if (route.name === '用户登录' || route.name === '用户注册') return 'auth'
+  return 'creation'
+})
 </script>
 
 <style scoped>
 #basicLayout {
-  background: none;
-}
-
-#basicLayout.creation-shell {
   background: var(--paper);
 }
+.content {
+  min-width: 0;
+}
 
-#basicLayout .header {
-  background: white;
-  color: unset;
-  padding-inline: 20px;
-  margin-bottom: 1px;
-}
-/* 页面主体 */
-#basicLayout .content {
-  width: 100%;
-  padding: 0;
-  background: none;
-  margin: 0;
-}
-/* 页脚 */
-#basicLayout .footer {
-  padding: 16px;
-  bottom: 0;
-  left: 0;
-  right: 0;
-  text-align: center;
+.content:has(> .paimeng-auth) {
+  display: flex;
 }
 </style>

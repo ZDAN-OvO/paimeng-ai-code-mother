@@ -12,6 +12,7 @@ import 'highlight.js/styles/github.css'
 
 interface Props {
   content: string
+  restricted?: boolean
 }
 
 const props = defineProps<Props>()
@@ -38,10 +39,14 @@ const md: MarkdownIt = new MarkdownIt({
   },
 })
 
-// 计算渲染后的 Markdown
-const renderedMarkdown = computed(() => {
-  return md.render(props.content)
-})
+// 只读对话中的历史来自其他作品，保留 Markdown 排版并禁止原始 HTML 和远程图片。
+const restrictedMd = new MarkdownIt({ ...md.options, html: false })
+restrictedMd.renderer.rules.image = (tokens, index) =>
+  restrictedMd.utils.escapeHtml(tokens[index]?.content || '图片')
+
+const renderedMarkdown = computed(() =>
+  (props.restricted ? restrictedMd : md).render(props.content),
+)
 </script>
 
 <style scoped>

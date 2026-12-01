@@ -6,6 +6,8 @@ body:has(.home-header) {
   --stage: #f0eeea;
   --bubble: #efede8;
   --slot: #f0efeb;
+  --soft: #f4f3ef;
+  --danger: #b42318;
   --paper: #faf9f6;
   --white: #fff;
   --ink: #18181b;
@@ -153,4 +155,248 @@ body:has(.home-header) {
 .image-picker:disabled {
   cursor: default;
   opacity: 0.5;
+}
+
+.paimeng-wordmark {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  justify-self: start;
+  color: var(--ink);
+  font-size: 23px;
+  font-weight: 700;
+  letter-spacing: -0.95px;
+  white-space: nowrap;
+}
+.paimeng-wordmark:hover {
+  color: var(--ink);
+}
+.paimeng-brand-mark {
+  font-size: 27px;
+  line-height: 1;
+}
+
+.paimeng-panel {
+  min-width: 0;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--white);
+}
+.paimeng-heading,
+.paimeng-panel-title {
+  margin: 0;
+  color: var(--ink);
+  font-weight: 700;
+}
+.paimeng-heading {
+  font-size: 27px;
+  line-height: 1.25;
+}
+.paimeng-panel-title {
+  margin-bottom: 18px;
+  font-size: 16px;
+}
+
+.paimeng-form .ant-form-item {
+  margin-bottom: 18px;
+}
+.paimeng-form .ant-form-item-label > label {
+  color: var(--ink);
+  font-weight: 600;
+}
+.paimeng-form .ant-input,
+.paimeng-form .ant-input-affix-wrapper,
+.paimeng-form .ant-input-number {
+  min-height: 38px;
+  border-color: var(--line);
+  border-radius: 8px;
+  color: var(--ink);
+}
+.paimeng-form .ant-input-number-input {
+  min-height: 36px;
+  outline: none;
+}
+.paimeng-form :is(.ant-input, .ant-input-affix-wrapper, .ant-input-number):focus-within {
+  border-color: var(--orange);
+  outline: none;
+  box-shadow: 0 0 0 2px #f9731620;
+}
+.paimeng-form
+  .ant-form-item-has-error
+  :is(.ant-input, .ant-input-affix-wrapper, .ant-input-number) {
+  border-color: var(--danger);
+}
+.paimeng-form .ant-form-item-extra {
+  color: var(--muted);
+}
+.paimeng-form .ant-input-affix-wrapper > .ant-input {
+  min-height: 0;
+  outline: none;
+  box-shadow: none;
+}
+.paimeng-field-action {
+  display: grid;
+  min-width: 28px;
+  min-height: 28px;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+}
+.paimeng-field-action:hover {
+  color: var(--ink);
+}
+.paimeng-form-error {
+  margin: 0 0 14px;
+  color: var(--danger);
+  font-size: 13px;
+}
+.paimeng-form-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.ant-btn:is(.paimeng-button-primary, .paimeng-button-secondary) {
+  min-height: 38px;
+  border-radius: 8px;
+  font-weight: 600;
+  box-shadow: none;
+}
+.ant-btn.paimeng-button-primary:not(:disabled) {
+  border-color: var(--orange);
+  background: var(--orange);
+  color: var(--ink);
+}
+.ant-btn.paimeng-button-primary:not(:disabled):hover {
+  border-color: var(--orange-hover);
+  background: var(--orange-hover);
+  color: var(--ink);
+}
+.ant-btn.paimeng-button-secondary:not(:disabled) {
+  border-color: var(--line);
+  background: var(--white);
+  color: var(--ink);
+}
+.ant-btn.paimeng-button-secondary:not(:disabled):hover {
+  border-color: var(--muted);
+  color: var(--ink);
+}
+
+.paimeng-auth {
+  width: 100%;
+  margin: auto;
+  padding: 32px 16px;
+}
+.paimeng-auth-card {
+  max-width: 420px;
+  margin-inline: auto;
+  padding: clamp(20px, 5vw, 32px);
+}
+.paimeng-auth-card .paimeng-heading {
+  margin-bottom: 24px;
+  text-align: center;
+}
+.paimeng-auth-switch {
+  margin: 16px 0 0;
+  color: var(--muted);
+  text-align: center;
+}
+.paimeng-auth-switch a,
+.paimeng-app-facts a {
+  color: var(--orange-ink);
+  font-weight: 600;
+}
+.paimeng-auth-switch a:hover,
+.paimeng-app-facts a:hover {
+  text-decoration: underline;
+}
+
+.paimeng-edit {
+  width: min(100%, 1000px);
+  margin: 0 auto;
+  padding: clamp(20px, 4vw, 42px) clamp(16px, 4vw, 32px);
+}
+.paimeng-edit-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 20px;
+}
+.paimeng-back-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 11px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--white);
+  color: var(--ink);
+}
+.paimeng-back-link:hover {
+  border-color: var(--muted);
+  color: var(--ink);
+}
+.paimeng-edit-panels {
+  display: grid;
+  grid-template-columns: minmax(0, 540px);
+}
+.paimeng-edit-panels.with-info {
+  grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr);
+  align-items: start;
+  gap: 16px;
+}
+.paimeng-edit-panel,
+.paimeng-status {
+  padding: clamp(16px, 3vw, 24px);
+}
+.paimeng-status {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+}
+.paimeng-edit-panel .ant-image {
+  display: block;
+  max-width: 100%;
+  margin-bottom: 18px;
+}
+.paimeng-cover-preview {
+  max-height: 120px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  object-fit: cover;
+}
+.paimeng-app-facts {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 12px 16px;
+  margin: 0;
+}
+.paimeng-app-facts dt {
+  color: var(--muted);
+}
+.paimeng-app-facts dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 680px) {
+  .paimeng-edit-panels.with-info {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+@media (max-width: 540px) {
+  .paimeng-wordmark {
+    gap: 5px;
+    font-size: 17px;
+  }
+
+  .paimeng-brand-mark {
+    font-size: 20px;
+  }
 }

@@ -16,6 +16,8 @@ export interface DraftImage {
   error?: string
 }
 
+type ReadyDraftImage = Pick<DraftImage, 'key' | 'file'> & { attachment: API.ChatImageAttachment }
+
 export function readAttachment(value: unknown): API.ChatImageAttachment | undefined {
   if (!value || typeof value !== 'object') return
   const { id, url, mimeType, sizeBytes, width, height } = value as API.ChatImageAttachment
@@ -134,6 +136,20 @@ export function useImageAttachments(notify: (text: string) => void) {
     images.value = []
   }
 
+  function snapshotReady(): ReadyDraftImage[] {
+    return images.value.flatMap(({ key, file, status, attachment }) =>
+      status === 'ready' && attachment ? [{ key, file, attachment }] : [],
+    )
+  }
+
+  function restoreReady(saved: ReadyDraftImage[]) {
+    images.value = saved.map((image) => ({
+      ...image,
+      status: 'ready',
+      previewUrl: URL.createObjectURL(image.file),
+    }))
+  }
+
   onScopeDispose(clear)
   return {
     images,
@@ -146,5 +162,7 @@ export function useImageAttachments(notify: (text: string) => void) {
     retry,
     remove,
     clear,
+    snapshotReady,
+    restoreReady,
   }
 }

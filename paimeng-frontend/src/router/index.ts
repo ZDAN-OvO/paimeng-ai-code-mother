@@ -7,6 +7,7 @@ import AppManagePage from '@/pages/admin/AppManagePage.vue'
 import AppChatPage from '@/pages/app/AppChatPage.vue'
 import AppEditPage from '@/pages/app/AppEditPage.vue'
 import ChatManagePage from '@/pages/admin/ChatManagePage.vue'
+import AdminChatDetailPage from '@/pages/admin/AdminChatDetailPage.vue'
 
 const router = createRouter({
   history: createWebHistory(import.meta.env.BASE_URL),
@@ -47,7 +48,17 @@ const router = createRouter({
       component: ChatManagePage,
     },
     {
-      path: '/app/chat/:id',
+      path: '/admin/chat/:id',
+      name: '后台对话详情',
+      component: AdminChatDetailPage,
+    },
+    {
+      path: '/admin/app/edit/:id',
+      name: '后台编辑应用',
+      component: AppEditPage,
+    },
+    {
+      path: '/app/chat/:id?',
       name: '应用对话',
       component: AppChatPage,
     },

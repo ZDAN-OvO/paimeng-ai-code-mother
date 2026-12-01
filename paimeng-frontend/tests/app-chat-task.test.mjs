@@ -65,7 +65,12 @@ function mountChat(t, server) {
   const streams = []
   const notices = []
   const timers = new Map()
-  const route = reactive({ params: { id: appId } })
+  const route = reactive({ params: { id: server.routeId ?? appId } })
+  const user = reactive({ loginUser: server.user ?? { id: 456 } })
+  const browserHistory = {
+    state: server.routerState,
+    replaceState(state) { browserHistory.state = state },
+  }
   const requests = []
   const request = async (url, config = {}) => {
     requests.push({ url, ...config })
@@ -137,7 +142,7 @@ function mountChat(t, server) {
           success: (text) => notices.push({ type: 'success', text }),
         },
       },
-      '@/stores/loginUser': { useLoginUserStore: () => ({ loginUser: { id: 456 } }) },
+      '@/stores/loginUser': { useLoginUserStore: () => user },
       '@/api/appController': {
         getAppVoById: async ({ id }) =>
           response({
@@ -146,16 +151,16 @@ function mountChat(t, server) {
             initPrompt: initialPrompt,
             ...server.app?.(id),
           }),
+        listMyAppVoByPage: (data, options) => server.projects?.(data, options) ?? response({ records: [] }),
         deployApp: (data, options) => server.deploy(data, options),
       },
       '@/api/chatHistoryController': historyApi,
       '@/api/appTaskController': taskApi,
       '@/request': { default: request },
-      '@/components/MarkdownRenderer.vue': {},
       '@/components/AppDetailModal.vue': {},
-      '@/components/AgentProcessFold.vue': {},
+      '@/components/ChatHistoryMessages.vue': {},
       '@/components/ImageAttachmentStrip.vue': {},
-      '@/components/MessageImageGrid.vue': {},
+      '@/components/WorkspacePreview.vue': {},
       '@/composables/useImageAttachments': evaluate(attachmentsCode, {
         '@/api/appTaskController': taskApi,
       }),
@@ -184,7 +189,7 @@ function mountChat(t, server) {
       window: {
         addEventListener() {},
         removeEventListener() {},
-        history: { state: server.routerState },
+        history: browserHistory,
       },
       setTimeout: (callback, delay) => {
         const id = Symbol()
@@ -206,6 +211,8 @@ function mountChat(t, server) {
   t.after(unmount)
   return {
     route,
+    user,
+    browserHistory,
     state,
     streams,
     requests,
@@ -223,11 +230,12 @@ function mountChat(t, server) {
   }
 }
 
-test('两个标签页同时首次打开，使用稳定请求 ID 并回放同一任务', async (t) => {
+test('两个首发交接并发进入，使用稳定请求 ID 并回放同一任务', async (t) => {
   const taskId = 'first'
   let submissions = 0
   let records = []
   const server = {
+    routerState: { initialChat: { appId, attachments: [] } },
     active: () => null,
     history: () => records,
     submit: (data) => {
@@ -296,6 +304,7 @@ test('复查发现任务已提交时重新读历史，首发准入撞车时只�
 
   historyReads = 0
   const rejected = mountChat(t, {
+    routerState: { initialChat: { appId, attachments: [] } },
     active: () => null,
     history: () => (historyReads++ === 0 ? [] : oldHistory),
     submit: () => ({ taskId: null, conflict: true, reused: false, code: 'HISTORY_EXISTS' }),
@@ -525,6 +534,128 @@ test('切换应用和卸载页面会关闭旧流并忽略迟到的事件', async
   assert.deepEqual(tab.text(), [otherId, ''])
   tab.unmount()
   assert.equal(tab.streams[1].readyState, 2)
+})
+
+test('回切确认沿用已受理的请求并保留新草稿，旁路作品继续独立', async (t) => {
+  const otherId = '1900000000000000061'
+  const taskId = 'accepted-once'
+  const requests = []
+  let resolveFirst
+  let task
+  let records = oldHistory
+  let created = 0
+  const tab = mountChat(t, {
+    active: (id) => id === appId ? task : null,
+    history: (_, id) => id === appId ? records : [row(8, 'user', 'B 的历史')],
+    submit: (data) => {
+      requests.push(data)
+      if (requests.length === 1) {
+        created++
+        task = active(taskId)
+        return new Promise((resolve) => { resolveFirst = resolve })
+      }
+      if (data.clientRequestId !== requests[0].clientRequestId) {
+        created++
+        assert.fail('应复用已受理的原始请求')
+      }
+      return { taskId, status: 'succeeded', reused: true, conflict: false }
+    },
+  })
+  await flush()
+  tab.state.userInput = 'A 的待发送内容'
+  const first = tab.state.sendMessage()
+  tab.state.userInput = 'A 稍后写的新草稿'
+  tab.route.params.id = otherId
+  await flush()
+  tab.state.userInput = 'B 的草稿'
+  task = active(taskId, 'succeeded')
+  records = [{ ...row(4, 'ai', 'A 已生成'), taskId }, row(3, 'user', requests[0].message), ...records]
+  resolveFirst({ taskId, status: 'running', reused: false, conflict: false })
+  await first
+  assert.deepEqual(tab.text(), ['B 的历史'])
+  assert.equal(tab.state.userInput, 'B 的草稿')
+  assert.equal(tab.streams.length, 0)
+
+  tab.route.params.id = appId
+  await flush()
+  assert.equal(tab.state.confirmationRequired, true)
+  await tab.state.sendMessage()
+  assert.equal(requests.length, 1)
+  await tab.state.retryPending()
+  assert.deepEqual(requests[1], requests[0])
+  assert.equal(created, 1)
+  assert.equal(tab.state.confirmationRequired, false)
+  assert.equal(tab.state.userInput, 'A 稍后写的新草稿')
+  assert.equal(tab.text().at(-1), 'A 已生成')
+  assert.equal(tab.streams.length, 0)
+
+  tab.route.params.id = otherId
+  await flush()
+  assert.equal(tab.state.userInput, 'B 的草稿')
+})
+
+test('作品切换终止未完成上传，已上传项重新加载缩略图并保留原顺序', async (t) => {
+  const otherId = '1900000000000000061'
+  const image = attachment('1900000000000000081')
+  let delayedSignal
+  let finishUpload
+  const tab = mountChat(t, {
+    active: () => null,
+    history: () => [],
+    previewExists: () => false,
+    submit: () => assert.fail('浏览未首发作品时不提交生成'),
+    upload: (file, config) => {
+      if (file.name === 'ready.png') return response(image)
+      delayedSignal = config.signal
+      return new Promise((resolve) => { finishUpload = resolve })
+    },
+  })
+  await flush()
+  tab.state.addFiles([imageFile('ready.png'), imageFile('unfinished.png')])
+  await flush()
+  const oldUrl = tab.state.images[0].previewUrl
+  tab.route.params.id = otherId
+  await flush()
+  assert.equal(delayedSignal.aborted, true)
+  assert.deepEqual(tab.state.images, [])
+  finishUpload(response(attachment('1900000000000000082')))
+  await flush()
+  tab.route.params.id = appId
+  await flush()
+  assert.deepEqual(tab.state.readyImageIds, [image.id])
+  assert.notEqual(tab.state.images[0].previewUrl, oldUrl)
+  assert.equal(tab.state.imagesUploading, false)
+  assert.equal(tab.state.canStartInitial, true)
+})
+
+test('访客跳过私有请求，普通用户不能读取他人作品；管理员只加载获授权的历史', async (t) => {
+  const denied = mountChat(t, {
+    user: {},
+    app: () => assert.fail('访客无须请求应用详情'),
+    projects: () => assert.fail('访客无须请求作品列表'),
+    history: () => assert.fail('访客无须请求历史'),
+    active: () => assert.fail('访客无须请求任务'),
+  })
+  const other = mountChat(t, {
+    user: { id: '789', userRole: 'user' },
+    history: () => assert.fail('普通用户不能请求他人历史'),
+    active: () => assert.fail('不能请求他人的活动任务'),
+  })
+  const admin = mountChat(t, {
+    user: { id: '789', userRole: 'admin' },
+    history: () => [{ ...row(3, 'user', '别人的附件'), attachments: [attachment('1900000000000000081')] }],
+    active: () => assert.fail('只读对话不能请求活动任务'),
+  })
+  await flush()
+  assert.equal(denied.state.accountId, '')
+  assert.deepEqual(denied.requests, [])
+  assert.match(other.state.workspaceError, /没有权限/)
+  assert.equal(other.state.isOwner, false)
+  assert.deepEqual(other.requests, [])
+  assert.equal(admin.state.isOwner, false)
+  assert.equal(admin.state.messages[0].allowImageRequests, false)
+  assert.equal(admin.state.previewUrl, preview)
+  assert.deepEqual(admin.requests.map(({ url }) => url), ['/chatHistory/app/' + appId])
 })
 
 test('跨源预览须确认编辑已开启，退出或导航后忽略迟到的点选消息', () => {
@@ -1041,14 +1172,14 @@ test('首页纯图创建只用返回 ID 导航并携带当前附件，工作区�
     {
       name: '应用对话',
       params: { id: appId },
-      state: { initialChatImages: { appId, attachments: [image] } },
+      state: { initialChat: { appId, attachments: [image] } },
     },
   ])
 
   for (const routerState of [
     pushes[0].state,
     undefined,
-    { initialChatImages: { appId: 'other', attachments: [image] } },
+    { initialChat: { appId: 'other', attachments: [image] }, position: 2 },
   ]) {
     let records = []
     const tab = mountChat(t, {
@@ -1064,8 +1195,15 @@ test('首页纯图创建只用返回 ID 导航并携带当前附件，工作区�
       },
     })
     await flush()
-    if (routerState === pushes[0].state)
+    if (routerState === pushes[0].state) {
       assert.deepEqual(tab.state.messages[0].attachments, [image])
+    } else {
+      assert.equal(tab.streams.length, 0)
+      assert.equal(tab.state.canStartInitial, true)
+      if (routerState) assert.deepEqual(tab.browserHistory.state, { position: 2 })
+      await tab.state.startInitial()
+    }
+    assert.equal(tab.browserHistory.state?.initialChat, undefined)
     tab.streams[0].emit('status', '11-1', {
       taskId: 'init-image',
       phase: 'process_reply',
@@ -1191,6 +1329,8 @@ test('成功与失败终态也使用权威过程，正式预览只在成功时�
     assert.deepEqual(realtime.process.entries, processRecord.items)
     assert.deepEqual(realtime.buildResult, buildResult)
     const expectedPreview = status === 'success' ? preview + '?task=' + taskId : preview
+    assert.equal(tab.state.previewUrl, preview)
+    await flush()
     assert.equal(tab.state.previewUrl, expectedPreview)
 
     resolveHistory(history)
