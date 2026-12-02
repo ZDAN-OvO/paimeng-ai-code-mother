@@ -6,6 +6,7 @@ import cn.hutool.core.util.StrUtil;
 import com.mybatisflex.core.query.QueryColumn;
 import com.mybatisflex.core.query.QueryWrapper;
 import com.mybatisflex.spring.service.impl.ServiceImpl;
+import com.zdan.paimengaicodemother.cutover.WriteBarrier;
 import com.zdan.paimengaicodemother.exception.BusinessException;
 import com.zdan.paimengaicodemother.exception.ErrorCode;
 import com.zdan.paimengaicodemother.exception.ThrowUtils;
@@ -17,10 +18,10 @@ import com.zdan.paimengaicodemother.model.vo.LoginUserVO;
 import com.zdan.paimengaicodemother.model.vo.UserVO;
 import com.zdan.paimengaicodemother.service.UserService;
 import jakarta.servlet.http.HttpServletRequest;
-import lombok.extern.slf4j.Slf4j;
+import jakarta.servlet.http.HttpSession;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
-import org.springframework.util.DigestUtils;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -37,12 +38,20 @@ import static com.zdan.paimengaicodemother.service.impl.PostgresQueryConditions.
  * @author LXH
  */
 @Service
-@Slf4j
 public class UserServiceImpl extends ServiceImpl<UserMapper, User> implements UserService {
 
     private static final Set<String> SORTABLE_FIELDS = Set.of(
             "id", "userAccount", "userName", "userAvatar", "userProfile", "userRole",
             "createTime", "editTime", "updateTime");
+
+    private final WriteBarrier writeBarrier;
+    private final boolean argon2WritesEnabled;
+
+    public UserServiceImpl(WriteBarrier writeBarrier,
+                           @Value("${paimeng.auth.argon2-writes-enabled:false}") boolean argon2WritesEnabled) {
+        this.writeBarrier = writeBarrier;
+        this.argon2WritesEnabled = argon2WritesEnabled;
+    }
 
     @Override
     public QueryWrapper getQueryWrapper(UserQueryRequest userQueryRequest) {
@@ -101,22 +110,23 @@ public class UserServiceImpl extends ServiceImpl<UserMapper, User> implements Us
 
     @Override
     public User getLoginUser(HttpServletRequest request) {
-        // 先判断是否已登录
-        Object userObj = request.getSession().getAttribute(USER_LOGIN_STATE);
-        User currentUser = (User) userObj;
-        if (currentUser == null) {
+        HttpSession session = request.getSession(false);
+        if (session == null || !(session.getAttribute(USER_LOGIN_STATE) instanceof User sessionUser)
+                || sessionUser.getId() == null) {
             throw new BusinessException(ErrorCode.NOT_LOGIN_ERROR);
-        } else if (currentUser.getId() == null) {
-            log.error("error login, user: {}", currentUser);
-            throw new BusinessException(ErrorCode.OPERATION_ERROR);
         }
-        // 从数据库查询（追求性能的话可以注释，直接返回上述结果）
-        long userId = currentUser.getId();
-        currentUser = this.getById(userId);
-        if (currentUser == null) {
+        // 旧版本写入的 User 缺少凭据版本，按 0 校验。
+        long sessionVersion = sessionUser.getCredentialVersion() == null ? 0 : sessionUser.getCredentialVersion();
+        User currentUser = getById(sessionUser.getId());
+        if (currentUser == null || currentUser.getCredentialVersion() != sessionVersion) {
             throw new BusinessException(ErrorCode.NOT_LOGIN_ERROR);
         }
         return currentUser;
+    }
+
+    @Override
+    public boolean isCredentialVersionCurrent(long userId, long version) {
+        return mapper.isCredentialVersionCurrent(userId, version);
     }
 
     @Override
@@ -131,21 +141,67 @@ public class UserServiceImpl extends ServiceImpl<UserMapper, User> implements Us
         if (userPassword.length() < 8) {
             throw new BusinessException(ErrorCode.PARAMS_ERROR, "密码错误");
         }
-        // 2. 加密
-        String encryptPassword = getEncryptPassword(userPassword);
-        // 查询用户是否存在
         QueryWrapper queryWrapper = QueryWrapper.create()
-                .where(equalIgnoringCaseAndTrailingSpaces("userAccount", userAccount))
-                .and(equalIgnoringCaseAndTrailingSpaces("userPassword", encryptPassword));
-        User user = this.mapper.selectOneByQuery(queryWrapper);
-        // 用户不存在
-        if (user == null) {
-            throw new BusinessException(ErrorCode.PARAMS_ERROR, "用户不存在或密码错误");
+                .where(equalIgnoringCaseAndTrailingSpaces("userAccount", userAccount));
+        User user = mapper.selectOneByQuery(queryWrapper);
+        requirePassword(user, userPassword, "用户不存在或密码错误");
+        if (argon2WritesEnabled && PasswordHashes.isLegacy(user.getUserPassword()) && !upgradeLegacyHash(user, userPassword)) {
+            // 格式升级也可能输给改密。重新读取和验证，避免签发未经验证的版本。
+            user = getById(user.getId());
+            requirePassword(user, userPassword, "用户不存在或密码错误");
         }
-        // 3. 记录用户的登录态
-        request.getSession().setAttribute(USER_LOGIN_STATE, user);
-        // 4. 获得脱敏后的用户信息
-        return this.getLoginUserVO(user);
+        ThrowUtils.throwIf(!isCredentialVersionCurrent(user.getId(), user.getCredentialVersion()),
+                ErrorCode.PARAMS_ERROR, "用户不存在或密码错误");
+        request.getSession().setAttribute(USER_LOGIN_STATE,
+                User.builder().id(user.getId()).credentialVersion(user.getCredentialVersion()).build());
+        return getLoginUserVO(user);
+    }
+
+    private boolean upgradeLegacyHash(User user, String rawPassword) {
+        try {
+            return writeBarrier.write("UserService.upgradeLegacyHash", () ->
+                    replaceCredentials(user, PasswordHashes.argon2Hash(rawPassword), user.getCredentialVersion()));
+        } catch (WriteBarrier.Paused paused) {
+            // 停写期间仍允许登录，只暂缓迁移哈希。
+            return true;
+        }
+    }
+
+    @Override
+    public boolean changePassword(String currentPassword, String newPassword, String confirmPassword,
+                                  HttpServletRequest request) {
+        User user = getLoginUser(request);
+        ThrowUtils.throwIf(!argon2WritesEnabled, ErrorCode.OPERATION_ERROR, "暂未开放修改密码");
+        ThrowUtils.throwIf(StrUtil.isBlank(currentPassword), ErrorCode.PARAMS_ERROR, "请输入当前密码");
+        validateNewPassword(newPassword, confirmPassword);
+        requirePassword(user, currentPassword, "当前密码错误");
+        ThrowUtils.throwIf(newPassword.equals(currentPassword), ErrorCode.PARAMS_ERROR, "新密码不能与当前密码相同");
+        long verifiedVersion = user.getCredentialVersion();
+        String newHash = PasswordHashes.argon2Hash(newPassword);
+        if (!replaceCredentials(user, newHash, verifiedVersion + 1)) {
+            User latest = getById(user.getId());
+            ThrowUtils.throwIf(latest == null || latest.getCredentialVersion() != verifiedVersion,
+                    ErrorCode.NOT_LOGIN_ERROR);
+            // 同版本的哈希可能刚刚被登录升级。用升级后的哈希验证并重试。
+            requirePassword(latest, currentPassword, "当前密码错误");
+            ThrowUtils.throwIf(!replaceCredentials(latest, newHash, verifiedVersion + 1),
+                    ErrorCode.OPERATION_ERROR, "密码状态已变化，请重试");
+        }
+        HttpSession session = request.getSession(false);
+        if (session != null) {
+            session.removeAttribute(USER_LOGIN_STATE);
+        }
+        return true;
+    }
+
+    private boolean replaceCredentials(User user, String newHash, long newVersion) {
+        return mapper.replaceCredentials(user.getId(), user.getUserPassword(), user.getCredentialVersion(),
+                newHash, newVersion) == 1;
+    }
+
+    private void requirePassword(User user, String rawPassword, String message) {
+        ThrowUtils.throwIf(user == null || !PasswordHashes.matches(rawPassword, user.getUserPassword()),
+                ErrorCode.PARAMS_ERROR, message);
     }
 
     @Override
@@ -159,13 +215,6 @@ public class UserServiceImpl extends ServiceImpl<UserMapper, User> implements Us
     }
 
     @Override
-    public String getEncryptPassword(String userPassword) {
-        // 盐值，混淆密码
-        final String salt = "ZDAN-GHN";
-        return DigestUtils.md5DigestAsHex((salt + userPassword).getBytes());
-    }
-
-    @Override
     public long userRegister(String userAccount, String userPassword, String checkPassword) {
         // 1. 校验
         if (StrUtil.hasBlank(userAccount, userPassword, checkPassword)) {
@@ -174,12 +223,7 @@ public class UserServiceImpl extends ServiceImpl<UserMapper, User> implements Us
         if (userAccount.length() < 4) {
             throw new BusinessException(ErrorCode.PARAMS_ERROR, "用户账号过短");
         }
-        if (userPassword.length() < 8 || checkPassword.length() < 8) {
-            throw new BusinessException(ErrorCode.PARAMS_ERROR, "用户密码过短");
-        }
-        if (!userPassword.equals(checkPassword)) {
-            throw new BusinessException(ErrorCode.PARAMS_ERROR, "两次输入的密码不一致");
-        }
+        validateNewPassword(userPassword, checkPassword);
         // 2. 检查是否重复
         QueryWrapper queryWrapper = QueryWrapper.create()
                 .where(equalIgnoringCaseAndTrailingSpaces("userAccount", userAccount));
@@ -188,7 +232,8 @@ public class UserServiceImpl extends ServiceImpl<UserMapper, User> implements Us
             throw new BusinessException(ErrorCode.PARAMS_ERROR, "账号重复");
         }
         // 3. 加密
-        String encryptPassword = getEncryptPassword(userPassword);
+        String encryptPassword = argon2WritesEnabled
+                ? PasswordHashes.argon2Hash(userPassword) : PasswordHashes.legacyHash(userPassword);
         // 4. 插入数据
         User user = new User();
         user.setUserAccount(userAccount);
@@ -206,5 +251,17 @@ public class UserServiceImpl extends ServiceImpl<UserMapper, User> implements Us
             throw new BusinessException(ErrorCode.SYSTEM_ERROR, "注册失败，数据库错误");
         }
         return user.getId();
+    }
+
+    private void validateNewPassword(String newPassword, String confirmPassword) {
+        if (StrUtil.hasBlank(newPassword, confirmPassword)) {
+            throw new BusinessException(ErrorCode.PARAMS_ERROR, "参数为空");
+        }
+        if (newPassword.length() < 8 || confirmPassword.length() < 8) {
+            throw new BusinessException(ErrorCode.PARAMS_ERROR, "用户密码过短");
+        }
+        if (!newPassword.equals(confirmPassword)) {
+            throw new BusinessException(ErrorCode.PARAMS_ERROR, "两次输入的密码不一致");
+        }
     }
 }

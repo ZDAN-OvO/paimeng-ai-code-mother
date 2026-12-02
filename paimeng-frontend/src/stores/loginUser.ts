@@ -20,9 +20,13 @@ export const useLoginUserStore = defineStore('loginUser', () => {
   }
 
   // 更新登录用户信息
-  function setLoginUser(newLoginUser: any) {
+  function setLoginUser(newLoginUser: API.LoginUserVO) {
     loginUser.value = newLoginUser
   }
 
-  return { loginUser, fetchLoginUser, setLoginUser }
+  function clearLoginUser() {
+    setLoginUser({ userName: '未登录' })
+  }
+
+  return { loginUser, fetchLoginUser, setLoginUser, clearLoginUser }
 })

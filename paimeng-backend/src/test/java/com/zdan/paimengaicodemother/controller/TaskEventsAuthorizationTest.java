@@ -38,12 +38,14 @@ class TaskEventsAuthorizationTest {
         var cursor = "1781000300000-0";
         var user = new User();
         user.setId(42L);
+        user.setCredentialVersion(3L);
 
         if (error == ErrorCode.NOT_LOGIN_ERROR) {
             when(users.getLoginUser(any(HttpServletRequest.class))).thenThrow(new BusinessException(error));
         } else {
             when(users.getLoginUser(any(HttpServletRequest.class))).thenReturn(user);
-            when(subscriptions.subscribe(taskId, user.getId(), cursor, false)).thenThrow(new BusinessException(error));
+            when(subscriptions.subscribe(taskId, user.getId(), user.getCredentialVersion(), cursor, false))
+                    .thenThrow(new BusinessException(error));
         }
 
         int expectedStatus = switch (error) {

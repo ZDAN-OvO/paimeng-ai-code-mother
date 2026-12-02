@@ -59,6 +59,7 @@ import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -77,6 +78,7 @@ import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.script.RedisScript;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.http.MediaType;
+import org.springframework.http.converter.StringHttpMessageConverter;
 import org.springframework.http.converter.json.Jackson2ObjectMapperBuilder;
 import org.springframework.http.converter.json.MappingJackson2HttpMessageConverter;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -91,6 +93,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.SoftAssertions.assertSoftly;
 import static org.awaitility.Awaitility.await;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
@@ -768,7 +771,7 @@ class GenerationTaskIntegrationTest {
         insertImage(first, null);
         insertImage(second, null);
         var task = seedTask(List.of(first, second));
-        var owner = User.builder().id(user).build();
+        var owner = User.builder().id(user).credentialVersion(0L).build();
         Files.createDirectories(task.paths().current());
         Files.writeString(task.paths().current().resolve("index.html"), OLD);
         var generation = coordinator(mock(GenerationRateLimitService.class));
@@ -789,7 +792,7 @@ class GenerationTaskIntegrationTest {
             Files.writeString(staging(request).resolve("index.html"), "<img src=\"" + url + "\">");
             send(exchange, "completed", Map.of("content", BODY, "buildResult", Map.of("success", true)));
         });
-        var subscriptions = new TaskEventSubscriptions(generation, store, events, mapper);
+        var subscriptions = subscriptions(generation);
         try (var callers = Executors.newVirtualThreadPerTaskExecutor()) {
             var worker = callers.submit(() -> generation.runOrRecover(task.id(), app));
             try {
@@ -875,7 +878,7 @@ class GenerationTaskIntegrationTest {
     @Test
     void previewRespondsImmediatelyAfterTheSubscriberReceivesDone() throws Exception {
         var task = seedTask();
-        var owner = new AtomicReference<>(User.builder().id(user).build());
+        var owner = new AtomicReference<>(User.builder().id(user).credentialVersion(0L).build());
         var worker = coordinator(mock(GenerationRateLimitService.class));
         var atPublication = new CountDownLatch(1);
         var finishPublication = new CountDownLatch(1);
@@ -883,7 +886,7 @@ class GenerationTaskIntegrationTest {
             atPublication.countDown();
             waitFor(finishPublication);
         });
-        var subscriptions = new TaskEventSubscriptions(worker, store, events, mapper);
+        var subscriptions = subscriptions(worker);
         try (var callers = Executors.newVirtualThreadPerTaskExecutor()) {
             var stream = cancellationMvc(worker, owner, subscriptions)
                     .perform(get("/app/chat/tasks/{taskId}/events", task.id())).andReturn();
@@ -930,8 +933,8 @@ class GenerationTaskIntegrationTest {
         var rate = mock(GenerationRateLimitService.class);
         var writer = coordinator(rate, workerStore);
         var reader = coordinator(rate);
-        var owner = new AtomicReference<>(User.builder().id(user).build());
-        var subscriptions = new TaskEventSubscriptions(reader, store, events, mapper);
+        var owner = new AtomicReference<>(User.builder().id(user).credentialVersion(0L).build());
+        var subscriptions = subscriptions(reader);
         var mvc = cancellationMvc(reader, owner, subscriptions);
         var preview = MockMvcBuilders.standaloneSetup(new StaticResourceController(workspace, store))
                 .setControllerAdvice(new GlobalExceptionHandler()).build();
@@ -1066,9 +1069,10 @@ class GenerationTaskIntegrationTest {
         assertThatThrownBy(() -> worker.runOrRecover(task.id(), app)).isSameAs(CRASH);
         assertThat(events.available(task.id())).isTrue();
         assertThat(events.terminalId(task.id())).isNull();
-        var subscriptions = new TaskEventSubscriptions(worker, store, events, mapper);
+        var subscriptions = subscriptions(worker);
         try {
-            var stream = cancellationMvc(worker, new AtomicReference<>(User.builder().id(user).build()), subscriptions)
+            var owner = User.builder().id(user).credentialVersion(0L).build();
+            var stream = cancellationMvc(worker, new AtomicReference<>(owner), subscriptions)
                     .perform(get("/app/chat/tasks/{taskId}/events", task.id())).andReturn();
             assertThat(responseStream(stream)).contains("第一步", "resync_required");
         } finally {
@@ -1100,6 +1104,81 @@ class GenerationTaskIntegrationTest {
     }
 
     @Test
+    void revokedCredentialClosesBothEventStreamsWhileTheTaskStillCompletes() throws Exception {
+        jdbc.update("""
+                INSERT INTO public."user" (id, "userAccount", "userPassword") VALUES (?, ?, 'fixture-digest')
+                """, user, "task-credentials-fixture-" + user);
+        var finishTask = new CountDownLatch(1);
+        runScript.set((exchange, request) -> {
+            startEvents(exchange);
+            send(exchange, "delta", Map.of("text", "改密前的内容"));
+            waitFor(finishTask);
+            send(exchange, "delta", Map.of("text", "after-credential-change"));
+            Files.writeString(staging(request).resolve("index.html"), NEW);
+            send(exchange, "completed", Map.of("content", BODY, "buildResult", Map.of("success", true)));
+        });
+        var task = seedTask();
+        var coordinator = coordinator(mock(GenerationRateLimitService.class));
+        var users = mock(UserService.class);
+        when(users.isCredentialVersionCurrent(anyLong(), anyLong())).thenAnswer(call -> jdbc.queryForObject("""
+                SELECT EXISTS (
+                    SELECT 1 FROM public."user" WHERE id = ? AND "isDelete" = 0 AND "credentialVersion" = ?
+                )
+                """, Boolean.class, call.<Long>getArgument(0), call.<Long>getArgument(1)));
+        var sessionVersion = new AtomicLong(0);
+        when(users.getLoginUser(any())).thenAnswer(call -> {
+            long version = sessionVersion.get();
+            if (!users.isCredentialVersionCurrent(user, version)) {
+                throw new BusinessException(ErrorCode.NOT_LOGIN_ERROR);
+            }
+            return User.builder().id(user).credentialVersion(version).build();
+        });
+        var subscriptions = new TaskEventSubscriptions(coordinator, store, events, mapper, users);
+        var mvc = MockMvcBuilders.standaloneSetup(new AppController(null, users, null, workspace, coordinator,
+                        subscriptions))
+                .setControllerAdvice(new GlobalExceptionHandler())
+                .setMessageConverters(new StringHttpMessageConverter(StandardCharsets.UTF_8)).build();
+        try (var callers = Executors.newVirtualThreadPerTaskExecutor()) {
+            var generation = callers.submit(() -> coordinator.runOrRecover(task.id(), app));
+            try {
+                var modern = mvc.perform(get("/app/chat/tasks/{taskId}/events", task.id()))
+                        .andExpect(status().isOk()).andReturn();
+                var legacy = mvc.perform(get("/app/chat/gen/code").param("appId", Long.toString(app))
+                        .param("message", "旧入口")).andExpect(status().isOk()).andReturn();
+                await().atMost(WAIT).untilAsserted(() -> {
+                    assertThat(modern.getResponse().getContentAsString(StandardCharsets.UTF_8))
+                            .contains("改密前的内容");
+                    assertThat(legacy.getResponse().getContentAsString(StandardCharsets.UTF_8))
+                            .contains("改密前的内容");
+                });
+                jdbc.update("""
+                        UPDATE public."user" SET "credentialVersion" = 1 WHERE id = ?
+                        """, user);
+                assertThat(responseStream(modern)).doesNotContain("after-credential-change", "event:done");
+                assertThat(responseStream(legacy)).doesNotContain("after-credential-change", "event:done");
+                assertThat(store.byId(task.id()).status()).isEqualTo(GenerationTask.Status.RUNNING);
+                mvc.perform(get("/app/chat/tasks/{taskId}/events", task.id())).andExpect(status().isUnauthorized());
+                var rejected = mvc.perform(get("/app/chat/gen/code").param("appId", Long.toString(app))
+                        .param("message", "旧会话继续请求")).andReturn();
+                assertThat(rejected.getResponse().getContentAsString(StandardCharsets.UTF_8))
+                        .contains("event: business-error", Integer.toString(ErrorCode.NOT_LOGIN_ERROR.getCode()));
+                finishTask.countDown();
+                generation.get(10, TimeUnit.SECONDS);
+                assertThat(store.byId(task.id()).status()).isEqualTo(GenerationTask.Status.SUCCEEDED);
+                sessionVersion.set(1);
+                var resumed = mvc.perform(get("/app/chat/tasks/{taskId}/events", task.id()))
+                        .andExpect(status().isOk()).andReturn();
+                assertThat(responseStream(resumed)).contains("after-credential-change", "event:done");
+            } finally {
+                finishTask.countDown();
+            }
+        } finally {
+            subscriptions.shutdown();
+            jdbc.update("DELETE FROM public.\"user\" WHERE id = ?", user);
+        }
+    }
+
+    @Test
     void parallelPostAndLegacyAttachToOneTaskAndOnlyANewTaskConsumesQuota() throws Exception {
         addApp(app + 1);
         var entered = new CountDownLatch(1);
@@ -1124,7 +1203,7 @@ class GenerationTaskIntegrationTest {
                     "processRecord", process("success")));
         });
         var users = mock(UserService.class);
-        when(users.getLoginUser(any())).thenReturn(User.builder().id(user).build());
+        when(users.getLoginUser(any())).thenReturn(User.builder().id(user).credentialVersion(0L).build());
         RedisURI uri = RedisURI.create(System.getenv("TASK_REDIS_URL"));
         Config redissonConfig = new Config();
         var connection = redissonConfig.useSingleServer().setAddress((uri.isSsl() ? "rediss://" : "redis://") + uri.getHost() + ":" + uri.getPort())
@@ -1138,7 +1217,7 @@ class GenerationTaskIntegrationTest {
             var proxy = new AspectJProxyFactory(new GenerationRateLimitService());
             proxy.addAspect(new RateLimitAspect(limiterRedis, users));
             GenerationTaskCoordinator coordinator = coordinator(proxy.getProxy());
-            var subscriptions = new TaskEventSubscriptions(coordinator, store, events, mapper);
+            var subscriptions = subscriptions(coordinator);
             try {
                 var apps = mock(AppService.class);
                 when(apps.getById(app)).thenReturn(App.builder().id(app).userId(user).build());
@@ -1831,6 +1910,12 @@ class GenerationTaskIntegrationTest {
                         new ChatHistoryServiceImpl(apps, agent), users))
                 .setControllerAdvice(new GlobalExceptionHandler())
                 .setMessageConverters(new MappingJackson2HttpMessageConverter(mapper)).build();
+    }
+
+    private TaskEventSubscriptions subscriptions(GenerationTaskCoordinator coordinator) {
+        var users = mock(UserService.class);
+        when(users.isCredentialVersionCurrent(anyLong(), anyLong())).thenReturn(true);
+        return new TaskEventSubscriptions(coordinator, store, events, mapper, users);
     }
 
     private JsonNode cancel(MockMvc mvc, UUID taskId) throws Exception {

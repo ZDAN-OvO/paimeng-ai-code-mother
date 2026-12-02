@@ -3,6 +3,7 @@ import { ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { LogoutOutlined, UserOutlined } from '@ant-design/icons-vue'
 import { useLoginUserStore } from '@/stores/loginUser'
+import UserAvatar from './UserAvatar.vue'
 
 defineProps<{ mode: 'creation' | 'admin' | 'auth' }>()
 defineEmits<{ logout: [] }>()
@@ -69,13 +70,20 @@ const adminSections = [
           aria-haspopup="menu"
           :aria-expanded="profileOpen"
         >
-          <a-avatar :size="30" class="profile-avatar" :src="store.loginUser.userAvatar">
-            {{ store.loginUser.userName?.charAt(0) || 'U' }}
-          </a-avatar>
+          <UserAvatar
+            :size="30"
+            :src="store.loginUser.userAvatar"
+            :name="store.loginUser.userName"
+          />
           <span class="profile-name">{{ store.loginUser.userName ?? '无名' }}</span>
         </button>
         <template #overlay>
           <a-menu @click="profileOpen = false">
+            <a-menu-item key="profile">
+              <RouterLink to="/user/profile"
+                ><UserOutlined aria-hidden="true" /> 个人资料</RouterLink
+              >
+            </a-menu-item>
             <template v-if="store.loginUser.userRole === 'admin' && mode !== 'admin'">
               <a-menu-item key="admin">
                 <RouterLink to="/admin/userManage">进入后台</RouterLink>
@@ -158,13 +166,6 @@ const adminSections = [
 }
 a.profile:hover {
   color: var(--orange-ink);
-}
-.profile-avatar {
-  flex: none;
-  color: #554b3c;
-  background: #edeae1;
-  border: 1px solid #e3e0d8;
-  font-size: 12px;
 }
 .profile-name {
   overflow: hidden;

@@ -11,6 +11,7 @@ import com.zdan.paimengaicodemother.exception.BusinessException;
 import com.zdan.paimengaicodemother.exception.ErrorCode;
 import com.zdan.paimengaicodemother.exception.ThrowUtils;
 import com.zdan.paimengaicodemother.constant.UserConstant;
+import com.zdan.paimengaicodemother.model.dto.user.UserChangePasswordRequest;
 import com.zdan.paimengaicodemother.model.dto.user.UserLoginRequest;
 import com.zdan.paimengaicodemother.model.dto.user.UserQueryRequest;
 import com.zdan.paimengaicodemother.model.dto.user.UserRegisterRequest;
@@ -157,6 +158,15 @@ public class UserController {
         String userPassword = userLoginRequest.getUserPassword();
         LoginUserVO loginUserVO = userService.userLogin(userAccount, userPassword, request);
         return ResultUtils.success(loginUserVO);
+    }
+
+    @PostMapping("/change-password")
+    @CutoverWrite
+    public BaseResponse<Boolean> changePassword(@RequestBody UserChangePasswordRequest body,
+                                                HttpServletRequest request) {
+        ThrowUtils.throwIf(body == null, ErrorCode.PARAMS_ERROR);
+        return ResultUtils.success(userService.changePassword(body.getCurrentPassword(), body.getNewPassword(),
+                body.getConfirmPassword(), request));
     }
 
     /**

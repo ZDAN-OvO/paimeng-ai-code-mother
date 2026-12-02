@@ -57,15 +57,20 @@ public interface UserService extends IService<User> {
      */
     User getLoginUser(HttpServletRequest request);
 
+    boolean isCredentialVersionCurrent(long userId, long version);
+
     /**
      * 用户登录
      *
      * @param userAccount     用户账户
-     * @param encryptPassword 用户密码
+     * @param userPassword    用户密码
      * @param request         http 请求
      * @return 已登录用户视图
      */
-    LoginUserVO userLogin(String userAccount, String encryptPassword, HttpServletRequest request);
+    LoginUserVO userLogin(String userAccount, String userPassword, HttpServletRequest request);
+
+    boolean changePassword(String currentPassword, String newPassword, String confirmPassword,
+                           HttpServletRequest request);
 
     /**
      * 获取脱敏的已登录用户信息
@@ -74,14 +79,6 @@ public interface UserService extends IService<User> {
      * @return 已登录用户视图
      */
     LoginUserVO getLoginUserVO(User user);
-
-    /**
-     * 获取加密后的密码
-     *
-     * @param userPassword 用户密码
-     * @return 加密后的密码
-     */
-    String getEncryptPassword(String userPassword);
 
     /**
      * 用户注册方法

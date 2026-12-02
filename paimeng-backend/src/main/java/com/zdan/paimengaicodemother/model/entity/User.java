@@ -1,5 +1,6 @@
 package com.zdan.paimengaicodemother.model.entity;
 
+import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.mybatisflex.annotation.Column;
 import com.mybatisflex.annotation.Id;
 import com.mybatisflex.annotation.KeyType;
@@ -14,6 +15,7 @@ import lombok.AllArgsConstructor;
 import lombok.Builder;
 import lombok.Data;
 import lombok.NoArgsConstructor;
+import lombok.ToString;
 
 /**
  * 用户 实体类
@@ -43,10 +45,16 @@ public class User implements Serializable {
     private String userAccount;
 
     /**
-     * 密码
+     * 密码哈希
      */
+    @JsonIgnore
+    @ToString.Exclude
     @Column("userPassword")
     private String userPassword;
+
+    @JsonIgnore
+    @Column("credentialVersion")
+    private Long credentialVersion;
 
     /**
      * 用户昵称
