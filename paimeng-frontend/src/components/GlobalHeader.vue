@@ -25,7 +25,7 @@ async function doLogout() {
       message.error(data.message || '退出登录失败，请重试')
       return
     }
-    store.setLoginUser({ userName: '未登录' })
+    store.clearLoginUser()
     message.success('已退出登录')
     await router.push('/user/login')
   } catch {

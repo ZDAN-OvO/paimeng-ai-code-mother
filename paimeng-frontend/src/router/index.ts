@@ -33,6 +33,12 @@ const router = createRouter({
       component: UserRegisterPage,
     },
     {
+      path: '/user/profile',
+      name: '个人资料',
+      component: () => import('@/pages/user/UserProfilePage.vue'),
+      meta: { requiresLogin: true },
+    },
+    {
       path: '/admin/userManage',
       name: '用户管理',
       component: UserManagePage,

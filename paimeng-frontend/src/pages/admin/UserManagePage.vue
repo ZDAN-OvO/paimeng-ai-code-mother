@@ -38,9 +38,7 @@
         </template>
         <template #bodyCell="{ column, record }">
           <template v-if="column.dataIndex === 'userAvatar'">
-            <a-avatar :src="record.userAvatar">{{
-              (record.userName || record.userAccount || '用').charAt(0)
-            }}</a-avatar>
+            <UserAvatar :src="record.userAvatar" :name="record.userName || record.userAccount || '用'" />
           </template>
           <template v-else-if="column.dataIndex === 'userRole'">
             <a-tag
@@ -83,6 +81,7 @@ import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import { message, type TableProps } from 'ant-design-vue'
 import { deleteUser, listUserVoByPage } from '@/api/userController'
 import { formatTime } from '@/utils/time'
+import UserAvatar from '@/components/UserAvatar.vue'
 import '@/assets/creation.css'
 import './admin.css'
 

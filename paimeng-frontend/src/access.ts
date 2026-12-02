@@ -2,28 +2,21 @@ import { useLoginUserStore } from '@/stores/loginUser'
 import { message } from 'ant-design-vue'
 import router from '@/router'
 
-// 是否为首次获取登录用户
-let firstFetchLoginUser = true
+let initialLoginUser: Promise<void> | undefined
 
-/**
- * 全局权限校验
- */
-router.beforeEach(async (to, from, next) => {
-  const loginUserStore = useLoginUserStore()
-  let loginUser = loginUserStore.loginUser
-  // 确保页面刷新，首次加载时，能够等后端返回用户信息后再校验权限
-  if (firstFetchLoginUser) {
-    await loginUserStore.fetchLoginUser()
-    loginUser = loginUserStore.loginUser
-    firstFetchLoginUser = false
+router.beforeEach(async (to) => {
+  const store = useLoginUserStore()
+  initialLoginUser ??= store.fetchLoginUser().catch(() => {
+    initialLoginUser = undefined
+  })
+  await initialLoginUser
+
+  if (to.path.startsWith('/admin') && store.loginUser.userRole !== 'admin') {
+    message.error('没有权限')
+    return { path: '/user/login', query: { redirect: to.fullPath } }
   }
-  const toUrl = to.fullPath
-  if (toUrl.startsWith('/admin')) {
-    if (!loginUser || loginUser.userRole !== 'admin') {
-      message.error('没有权限')
-      next(`/user/login?redirect=${to.fullPath}`)
-      return
-    }
+  if (to.meta.requiresLogin && !store.loginUser.id) {
+    message.warning('请先登录')
+    return { path: '/user/login', query: { redirect: to.fullPath } }
   }
-  next()
 })

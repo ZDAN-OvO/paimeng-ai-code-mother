@@ -4,6 +4,7 @@ CREATE TABLE IF NOT EXISTS public."user" (
     id             BIGINT PRIMARY KEY,
     "userAccount"  VARCHAR(256) NOT NULL,
     "userPassword" VARCHAR(512) NOT NULL,
+    "credentialVersion" BIGINT NOT NULL DEFAULT 0,
     "userName"     VARCHAR(256),
     "userAvatar"   VARCHAR(1024),
     "userProfile"  VARCHAR(512),

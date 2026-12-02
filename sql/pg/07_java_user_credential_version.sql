@@ -1,0 +1,6 @@
+BEGIN;
+
+ALTER TABLE public."user"
+    ADD COLUMN IF NOT EXISTS "credentialVersion" BIGINT NOT NULL DEFAULT 0;
+
+COMMIT;

@@ -152,9 +152,10 @@ public class AppController {
             @RequestParam(required = false) String lastEventId,
             HttpServletRequest request) {
         try {
-            long userId = userService.getLoginUser(request).getId();
+            User loginUser = userService.getLoginUser(request);
             return ResponseEntity.ok(subscriptions.subscribe(
-                    taskId, userId, headerCursor == null ? lastEventId : headerCursor, false));
+                    taskId, loginUser.getId(), loginUser.getCredentialVersion(),
+                    headerCursor == null ? lastEventId : headerCursor, false));
         } catch (BusinessException error) {
             int code = error.getCode();
             if (code == ErrorCode.NOT_LOGIN_ERROR.getCode()) {
@@ -174,9 +175,10 @@ public class AppController {
     public SseEmitter chatToGenCode(@RequestParam Long appId,
                                     @RequestParam String message,
                                     HttpServletRequest request) {
-        long userId = userService.getLoginUser(request).getId();
-        Submission submitted = tasks.submit(appId, message, "legacy:" + UUID.randomUUID(), userId, List.of());
-        return subscriptions.subscribe(submitted.taskId(), userId, null, true);
+        User loginUser = userService.getLoginUser(request);
+        Submission submitted = tasks.submit(appId, message, "legacy:" + UUID.randomUUID(), loginUser.getId(), List.of());
+        return subscriptions.subscribe(submitted.taskId(), loginUser.getId(), loginUser.getCredentialVersion(),
+                null, true);
     }
 
     /**

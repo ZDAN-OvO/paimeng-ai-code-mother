@@ -29,6 +29,8 @@ spring:
 
 # 共享工作区。相对子目录以工作区根为基准，也可以单独配置绝对路径。
 paimeng:
+  auth:
+    argon2-writes-enabled: "${PAIMENG_AUTH_ARGON2_WRITES_ENABLED:false}"
   deploy-base-url: "${PAIMENG_DEPLOY_BASE_URL:http://127.0.0.1}"
   chat-images:
     private-bucket: "${COS_PRIVATE_CLIENT_BUCKET:}"

@@ -16,6 +16,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 
+import java.io.ByteArrayInputStream;
 import java.io.File;
 import java.io.InputStream;
 import java.time.Instant;
@@ -78,6 +79,24 @@ public class CosManager {
             throw imageStorageError();
         }
         return host.replaceAll("/+$", "") + "/" + key;
+    }
+
+    public void uploadPublic(String key, byte[] content, String mimeType) {
+        var metadata = new ObjectMetadata();
+        metadata.setContentType(mimeType);
+        metadata.setContentLength(content.length);
+        var request = new PutObjectRequest(cosClientConfig.getBucket(), key, new ByteArrayInputStream(content), metadata);
+        try {
+            if (cosClient.putObject(request) == null) {
+                throw imageStorageError();
+            }
+        } catch (CosClientException error) {
+            throw imageStorageError();
+        }
+    }
+
+    public void deletePublic(String key) {
+        cosClient.deleteObject(cosClientConfig.getBucket(), key);
     }
 
     public void copyToPublic(String sourceKey, String publicKey) {

@@ -89,7 +89,7 @@ def target_table(table):
 def copy_source(source, target, table, columns):
     stage = source_table(table)
     target.execute(
-        sql.SQL("CREATE TEMP TABLE {} (LIKE {}, PRIMARY KEY (id)) ON COMMIT DROP").format(
+        sql.SQL("CREATE TEMP TABLE {} (LIKE {} INCLUDING DEFAULTS, PRIMARY KEY (id)) ON COMMIT DROP").format(
             stage, target_table(table),
         )
     )
@@ -187,7 +187,7 @@ def main():
     argparse.ArgumentParser(
         description="把 MySQL 用户、应用和对话历史迁入已初始化的 Java PostgreSQL 数据库。",
         epilog=(
-            "先执行同目录下的 01_init_java_db.sql。"
+            "先执行同目录下的 01_init_java_db.sql 和 07_java_user_credential_version.sql。"
             "分别设置 MYSQL_* 和 JAVA_PG_* 下的 HOST、PORT、USER、PASSWORD、DATABASE。"
             "同 ID 同内容可重跑，遇到冲突整批回滚。"
         ),

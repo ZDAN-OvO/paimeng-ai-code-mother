@@ -2,6 +2,9 @@ package com.zdan.paimengaicodemother.task;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.zdan.paimengaicodemother.exception.ErrorCode;
+import com.zdan.paimengaicodemother.exception.ThrowUtils;
+import com.zdan.paimengaicodemother.service.UserService;
 import jakarta.annotation.PreDestroy;
 import java.io.IOException;
 import java.util.Map;
@@ -24,33 +27,39 @@ public class TaskEventSubscriptions {
     private final GenerationTaskStore store;
     private final TaskEventStreamService events;
     private final ObjectMapper mapper;
+    private final UserService users;
     private final ExecutorService readers = Executors.newVirtualThreadPerTaskExecutor();
 
     public TaskEventSubscriptions(GenerationTaskCoordinator coordinator, GenerationTaskStore store,
-                                  TaskEventStreamService events, ObjectMapper mapper) {
+                                  TaskEventStreamService events, ObjectMapper mapper, UserService users) {
         this.coordinator = coordinator;
         this.store = store;
         this.events = events;
         this.mapper = mapper;
+        this.users = users;
     }
 
-    public SseEmitter subscribe(UUID id, long userId, String cursor, boolean legacy) {
+    public SseEmitter subscribe(UUID id, long userId, long credentialVersion, String cursor, boolean legacy) {
+        ThrowUtils.throwIf(!users.isCredentialVersionCurrent(userId, credentialVersion), ErrorCode.NOT_LOGIN_ERROR);
         coordinator.authorizedTask(id, userId);
         SseEmitter emitter = new SseEmitter(0L);
         var stopped = new AtomicBoolean();
         emitter.onCompletion(() -> stopped.set(true));
         emitter.onTimeout(() -> stopped.set(true));
         emitter.onError(error -> stopped.set(true));
-        readers.execute(() -> follow(id, cursor, legacy, emitter, stopped));
+        readers.execute(() -> follow(id, userId, credentialVersion, cursor, legacy, emitter, stopped));
         return emitter;
     }
 
-    private void follow(UUID id, String cursor, boolean legacy, SseEmitter emitter, AtomicBoolean stopped) {
+    private void follow(UUID id, long userId, long credentialVersion, String cursor, boolean legacy,
+                        SseEmitter emitter, AtomicBoolean stopped) {
         String after = cursor == null || cursor.isEmpty() ? BEGINNING : cursor;
         try {
             if (!EVENT_ID.matcher(after).matches() || (!after.equals(BEGINNING) && !events.contains(id, after))) {
                 store.awaitSuccessfulDelivery(store.byId(id));
-                resync(id, BEGINNING, legacy, emitter);
+                if (!stopped.get() && users.isCredentialVersionCurrent(userId, credentialVersion)) {
+                    resync(id, BEGINNING, legacy, emitter);
+                }
                 return;
             }
             int idle = 0;
@@ -60,15 +69,24 @@ public class TaskEventSubscriptions {
                 }
                 var records = events.read(id, after);
                 if (records == null || records.isEmpty()) {
+                    // Redis 最多阻塞等候一秒，空闲订阅也会检查凭据。
+                    if (stopped.get() || !users.isCredentialVersionCurrent(userId, credentialVersion)) {
+                        return;
+                    }
                     GenerationTask task = store.byId(id);
                     if (task.status().terminal()) {
                         store.awaitSuccessfulDelivery(task);
                         if (events.terminalId(id) == null || !events.available(id)) {
-                            resync(id, after, legacy, emitter);
+                            if (!stopped.get() && users.isCredentialVersionCurrent(userId, credentialVersion)) {
+                                resync(id, after, legacy, emitter);
+                            }
                             return;
                         }
                     }
                     if (++idle == 15) {
+                        if (stopped.get() || !users.isCredentialVersionCurrent(userId, credentialVersion)) {
+                            return;
+                        }
                         emitter.send(SseEmitter.event().id(after).comment("keepalive"));
                         idle = 0;
                     }
@@ -76,7 +94,7 @@ public class TaskEventSubscriptions {
                 }
                 idle = 0;
                 for (var record : records) {
-                    if (stopped.get()) {
+                    if (stopped.get() || !users.isCredentialVersionCurrent(userId, credentialVersion)) {
                         return;
                     }
                     after = record.getId().getValue();

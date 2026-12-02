@@ -1,8 +1,6 @@
 <script setup lang="ts">
 import { ConfigProvider, theme as antdTheme } from 'ant-design-vue'
 import BasicLayout from './layouts/BasicLayout.vue'
-import { onMounted } from 'vue'
-import { useLoginUserStore } from '@/stores/loginUser.ts'
 
 const customTheme = {
   algorithm: antdTheme.defaultAlgorithm,
@@ -11,10 +9,6 @@ const customTheme = {
     colorInfo: '#cb573e',
   },
 }
-// 项目加载的时候默认出用户
-onMounted(() => {
-  useLoginUserStore().fetchLoginUser()
-})
 </script>
 
 <template>

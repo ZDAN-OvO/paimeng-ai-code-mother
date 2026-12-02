@@ -25,6 +25,7 @@ import com.zdan.paimengaicodemother.service.ScreenshotService;
 import com.zdan.paimengaicodemother.service.UserService;
 import com.zdan.paimengaicodemother.service.impl.AppServiceImpl;
 import com.zdan.paimengaicodemother.service.impl.ChatHistoryServiceImpl;
+import com.zdan.paimengaicodemother.service.impl.PasswordHashes;
 import com.zdan.paimengaicodemother.service.impl.UserServiceImpl;
 import com.zdan.paimengaicodemother.task.GenerationTaskCoordinator;
 import com.zdan.paimengaicodemother.task.GenerationTaskStore;
@@ -115,6 +116,9 @@ class PostgresRepositoryTest {
 
         MockHttpServletRequest request = new MockHttpServletRequest();
         assertThat(userService.userLogin("pGO'cLOCK", TEST_PASSWORD, request).getId()).isEqualTo(id);
+        assertThat((User) request.getSession().getAttribute("user_login"))
+                .extracting(User::getUserAccount, User::getUserPassword, User::getUserRole)
+                .containsOnlyNulls();
         assertThat(userService.getLoginUser(request).getId()).isEqualTo(id);
         assertThatThrownBy(() -> userService.userLogin(account, "different-password", request))
                 .isInstanceOf(BusinessException.class).hasMessage("用户不存在或密码错误");
@@ -354,7 +358,7 @@ class PostgresRepositoryTest {
         User owner = User.builder()
                 .id(LEGACY_USER_ID)
                 .userAccount("Legacy Owner")
-                .userPassword(userService.getEncryptPassword(TEST_PASSWORD))
+                .userPassword(PasswordHashes.legacyHash(TEST_PASSWORD))
                 .createTime(LEGACY_TIME)
                 .updateTime(LEGACY_TIME)
                 .build();
