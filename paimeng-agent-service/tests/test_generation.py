@@ -12,7 +12,7 @@ from langchain_openai import ChatOpenAI
 
 from app.api.dependencies import get_history
 from app.builder.npm_builder import BuildResult, _CommandLog
-from app.db.history_repository import GenerationTaskNotFound, HistorySnapshot, MessageConflict
+from app.db.history_repository import GenerationTaskNotFound, HistorySnapshot, MessageConflict, SummaryHistory
 from app.db.models import ImageAttachment
 from app.main import create_app
 from app.tools.sensitive_urls import REDACTED
@@ -361,6 +361,53 @@ def test_static_generation_separates_process_from_final_summary(generation, mode
     assert [item["content"] for item in requests[0]["input"] if item["role"] == "user"] == [request["message"]]
     build.assert_not_awaited()
     history.commit_generation_result.assert_not_called()
+
+
+@pytest.mark.parametrize("memory_mode", ["enabled", "read-only"])
+def test_enhanced_chat_reads_memory_and_reports_writes_through_internal_events(generation, monkeypatch, memory_mode):
+    client, history, turns, requests, start = generation
+    phrase = "以后请默认用深蓝色"
+    workspace, request = start("vue_project", phrase if memory_mode == "enabled" else "我的偏好是什么？")
+    request["memory"] = {
+        "mode": memory_mode,
+        "app": {"version": 1, "text": "预约功能因人手不足暂缓"},
+        "userPreference": {"version": 5, "text": "习惯使用大字"},
+        "userPortrait": {"version": 8, "text": "只熟悉 Java"},
+    }
+    history.load_summary_history.return_value = SummaryHistory(1, None, None, [])
+    build = AsyncMock(side_effect=AssertionError("记忆管理或查看不应构建工程"))
+    monkeypatch.setattr("app.agent.runner.NpmBuilder.build", build)
+    candidate = "习惯使用大字，默认选用深蓝色"
+    stage_call = _call(0, "memory", "updateUserPreference", {
+        "text": candidate, "operations": ["add"], "sourceQuote": phrase,
+    }) if memory_mode == "enabled" else []
+    turns.extend([
+        [*stage_call, *_call(1 if stage_call else 0, "exit", "exit", {"chatOnly": True}), _finish()],
+        [_text("这一轮已处理。"), _finish()],
+    ])
+
+    events = _events(client.post(RUN_URL, json=request, headers=HEADERS))
+
+    assert events[-1][0] == "completed"
+    assert events[-1][1]["chatOnly"] is True
+    assert not list(workspace.iterdir())
+    build.assert_not_awaited()
+    for body in requests:
+        assert all(region["text"] in str(body["input"]) for region in request["memory"].values()
+                   if isinstance(region, dict))
+    write_tools = {tool["name"] for tool in requests[0]["tools"] if tool["name"].startswith("update")}
+    staged = [data for kind, data in events if kind == "memory-staged"]
+    if memory_mode == "enabled":
+        assert write_tools == {"updateAppMemory", "updateUserPreference", "updateUserPortrait"}
+        assert staged == [{"region": "userPreference", "operation": "add"}]
+        assert events[-1][1]["memoryChanges"] == [
+            {"region": "userPreference", "version": 5, "text": candidate},
+        ]
+        assert candidate not in str(events[:-1])
+    else:
+        assert write_tools == set()
+        assert staged == []
+        assert "memoryChanges" not in events[-1][1]
 
 
 def test_multi_file_no_write_can_keep_valid_existing_preview(generation):

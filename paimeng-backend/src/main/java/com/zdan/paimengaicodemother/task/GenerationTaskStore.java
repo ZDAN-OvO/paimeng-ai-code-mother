@@ -3,12 +3,18 @@ package com.zdan.paimengaicodemother.task;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.mybatisflex.core.handler.JacksonTypeHandler;
+import com.zdan.paimengaicodemother.agent.AgentMemory.Change;
+import com.zdan.paimengaicodemother.agent.AgentMemory.Mode;
+import com.zdan.paimengaicodemother.agent.AgentMemory.Region;
+import com.zdan.paimengaicodemother.agent.AgentMemory.Snapshot;
+import com.zdan.paimengaicodemother.agent.AgentMemory.Stage;
 import com.zdan.paimengaicodemother.exception.BusinessException;
 import com.zdan.paimengaicodemother.exception.ErrorCode;
 import com.zdan.paimengaicodemother.mapper.UserImageAttachmentMapper;
 import com.zdan.paimengaicodemother.model.entity.App;
 import com.zdan.paimengaicodemother.model.entity.UserImageAttachment;
 import com.zdan.paimengaicodemother.model.vo.ChatImageVO;
+import com.zdan.paimengaicodemother.task.AgentMemoryRepository.Outcome;
 import com.zdan.paimengaicodemother.utils.LongListJsonbTypeHandler;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -18,7 +24,10 @@ import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
+import java.util.EnumMap;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 import java.util.function.Consumer;
 import java.util.function.Function;
@@ -38,6 +47,9 @@ public class GenerationTaskStore {
     private static final RowMapper<GenerationTask> TASK = (row, number) -> mapTask(row);
     private static final TypeReference<List<ChatImageVO>> IMAGES = new TypeReference<>() { };
     private static final TypeReference<List<ImageAssetReservation>> ASSETS = new TypeReference<>() { };
+
+    private static final TypeReference<List<Stage>> MEMORY_STAGES = new TypeReference<>() { };
+    private static final TypeReference<List<Change>> MEMORY_CHANGES = new TypeReference<>() { };
 
     private final DataSource dataSource;
     private final JdbcTemplate jdbc;
@@ -178,9 +190,11 @@ public class GenerationTaskStore {
 
     static final class Session {
         private final JdbcTemplate jdbc;
+        private final AgentMemoryRepository memory;
 
         Session(JdbcTemplate jdbc) {
             this.jdbc = jdbc;
+            this.memory = new AgentMemoryRepository(jdbc);
         }
 
         App app(long appId) {
@@ -225,13 +239,23 @@ public class GenerationTaskStore {
         }
 
         void create(GenerationTask task, List<Long> imageIds, Runnable acquireQuota) {
+            create(task, imageIds, acquireQuota, Mode.LEGACY);
+        }
+
+        void create(GenerationTask task, List<Long> imageIds, Runnable acquireQuota, Mode mode) {
+            withinTransaction(() -> {
+                var attachments = UserImageAttachmentMapper.bind(jdbc, imageIds, task.userId(), task.appId())
+                        .stream().map(ChatImageVO::of).toList();
+                insertTask(task, attachments, mode);
+                acquireQuota.run();
+            });
+        }
+
+        private void withinTransaction(Runnable work) {
             jdbc.execute((ConnectionCallback<Void>) connection -> {
                 connection.setAutoCommit(false);
                 try {
-                    var attachments = UserImageAttachmentMapper.bind(jdbc, imageIds, task.userId(), task.appId())
-                            .stream().map(ChatImageVO::of).toList();
-                    insertTask(task, attachments);
-                    acquireQuota.run();
+                    work.run();
                     connection.commit();
                 } catch (SQLException | RuntimeException | Error error) {
                     try {
@@ -249,14 +273,14 @@ public class GenerationTaskStore {
             });
         }
 
-        private void insertTask(GenerationTask task, List<ChatImageVO> attachments) {
+        private void insertTask(GenerationTask task, List<ChatImageVO> attachments, Mode mode) {
             jdbc.update("""
                     INSERT INTO generation_task (task_id, app_id, user_id, client_request_id, code_gen_type,
-                        message, status, staging_path, current_path, backup_path, image_attachments)
-                    VALUES (?, ?, ?, ?, ?, ?, 'RUNNING', ?, ?, ?, CAST(? AS jsonb))
+                        message, status, staging_path, current_path, backup_path, image_attachments, memory_mode)
+                    VALUES (?, ?, ?, ?, ?, ?, 'RUNNING', ?, ?, ?, CAST(? AS jsonb), ?)
                     """, task.id(), task.appId(), task.userId(), task.clientRequestId(), task.codeGenType(),
                     task.message(), task.paths().staging().toString(), task.paths().current().toString(),
-                    task.paths().backup().toString(), attachments.isEmpty() ? null : encode(attachments));
+                    task.paths().backup().toString(), attachments.isEmpty() ? null : encode(attachments), mode.wireValue());
         }
 
         boolean requestCancel(UUID id) {
@@ -266,12 +290,33 @@ public class GenerationTaskStore {
                     """, id) == 1;
         }
 
-        void prepareCancel(UUID id, String payload) {
+        Snapshot readMemory(GenerationTask task) {
+            return memory.read(task);
+        }
+
+        int appendMemoryStage(UUID id, Stage stage) {
+            return jdbc.queryForObject("""
+                    UPDATE generation_task
+                    SET memory_stages = memory_stages || CAST(? AS jsonb)
+                    WHERE task_id = ? AND status = 'RUNNING' AND cancel_requested_at IS NULL
+                      AND memory_mode = 'enabled'
+                    RETURNING jsonb_array_length(memory_stages)
+                    """, Integer.class, encode(List.of(stage)), id);
+        }
+
+        Map<Region, Outcome> discardedMemory(GenerationTask task) {
+            var outcomes = new EnumMap<Region, Outcome>(Region.class);
+            task.memoryStages().forEach(stage -> outcomes.put(stage.region(), Outcome.DISCARDED));
+            return outcomes;
+        }
+
+        void prepareCancel(UUID id, String payload, Map<Region, Outcome> outcomes) {
             if (jdbc.update("""
-                    UPDATE generation_task SET commit_payload = CAST(? AS jsonb)
+                    UPDATE generation_task SET commit_payload = CAST(? AS jsonb), memory_changes = NULL,
+                        memory_outcomes = CAST(? AS jsonb)
                     WHERE task_id = ? AND status = 'RUNNING' AND cancel_requested_at IS NOT NULL
                       AND commit_payload IS NULL
-                    """, payload, id) != 1) {
+                    """, payload, encodeOutcomes(outcomes), id) != 1) {
                 throw new IllegalStateException("无法持久化取消结果");
             }
         }
@@ -315,13 +360,37 @@ public class GenerationTaskStore {
         }
 
         void prepareCommit(UUID id, String payload, String code, String message, Boolean hadCurrent,
-                           List<ImageAssetReservation> manifest) {
+                           List<ImageAssetReservation> manifest, boolean chatOnly, List<Change> changes) {
             jdbc.update("""
                     UPDATE generation_task SET status = 'COMMITTING', workspace_phase = 'STAGED',
                         commit_payload = CAST(? AS jsonb), failure_code = ?, failure_message = ?, had_current = ?,
-                        asset_publish_manifest = CAST(? AS jsonb)
+                        asset_publish_manifest = CAST(? AS jsonb), chat_only = ?, memory_changes = CAST(? AS jsonb)
                     WHERE task_id = ?
-                    """, payload, code, message, hadCurrent, encode(manifest), id);
+                    """, payload, code, message, hadCurrent, encode(manifest), chatOnly,
+                    changes.isEmpty() ? null : encode(changes), id);
+        }
+
+        void settleMemory(GenerationTask task, boolean success, Function<Map<Region, Outcome>, String> finalizePayload) {
+            withinTransaction(() -> {
+                var outcomes = discardedMemory(task);
+                if (success && task.memoryMode() == Mode.ENABLED) {
+                    List<Change> changes = jdbc.queryForObject("""
+                            SELECT memory_changes FROM generation_task WHERE task_id = ?
+                            """, (row, number) -> decode(row.getString(1), MEMORY_CHANGES), task.id());
+                    if (!changes.isEmpty() && memory.lockOwner(task)) {
+                        for (Change change : changes) {
+                            outcomes.put(change.region(), memory.update(task, change) ? Outcome.SAVED : Outcome.CONFLICT);
+                        }
+                    }
+                }
+                if (jdbc.update("""
+                        UPDATE generation_task SET commit_payload = CAST(? AS jsonb), memory_changes = NULL,
+                            memory_outcomes = CAST(? AS jsonb)
+                        WHERE task_id = ? AND status = 'COMMITTING' AND memory_outcomes IS NULL
+                        """, finalizePayload.apply(outcomes), encodeOutcomes(outcomes), task.id()) != 1) {
+                    throw new IllegalStateException("无法持久化记忆结算结果");
+                }
+            });
         }
 
         void phase(UUID id, GenerationTask.Phase phase) {
@@ -331,7 +400,7 @@ public class GenerationTaskStore {
         void restore(UUID id, String payload, String code, String message) {
             jdbc.update("""
                     UPDATE generation_task SET workspace_phase = 'RESTORING', commit_payload = CAST(? AS jsonb),
-                        failure_code = ?, failure_message = ? WHERE task_id = ?
+                        failure_code = ?, failure_message = ?, memory_changes = NULL WHERE task_id = ?
                     """, payload, code, message, id);
         }
 
@@ -374,11 +443,17 @@ public class GenerationTaskStore {
         return records.isEmpty() ? null : records.getFirst();
     }
 
+    private static String encodeOutcomes(Map<Region, Outcome> outcomes) {
+        var wire = new LinkedHashMap<String, String>();
+        outcomes.forEach((region, outcome) -> wire.put(region.wireValue(), outcome.wireValue()));
+        return encode(wire);
+    }
+
     private static String encode(Object value) {
         try {
             return JacksonTypeHandler.getObjectMapper().writeValueAsString(value);
         } catch (JsonProcessingException error) {
-            throw new IllegalStateException("任务图片元数据无法保存");
+            throw new IllegalStateException("任务元数据无法保存");
         }
     }
 
@@ -389,7 +464,7 @@ public class GenerationTaskStore {
         try {
             return List.copyOf(JacksonTypeHandler.getObjectMapper().readValue(json, type));
         } catch (JsonProcessingException error) {
-            throw new SQLException("任务图片元数据无效");
+            throw new SQLException("任务元数据无效");
         }
     }
 
@@ -407,6 +482,8 @@ public class GenerationTaskStore {
                 cancelRequestedAt == null ? null : cancelRequestedAt.toInstant(ZoneOffset.UTC),
                 decode(row.getString("image_attachments"), IMAGES),
                 decode(row.getString("image_asset_reservations"), ASSETS),
-                decode(row.getString("asset_publish_manifest"), ASSETS));
+                decode(row.getString("asset_publish_manifest"), ASSETS),
+                Mode.fromWire(row.getString("memory_mode")), decode(row.getString("memory_stages"), MEMORY_STAGES),
+                row.getString("memory_outcomes") != null, row.getBoolean("chat_only"));
     }
 }

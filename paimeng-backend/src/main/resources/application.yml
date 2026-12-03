@@ -38,6 +38,7 @@ paimeng:
   agent:
     base-url: "${AGENT_SERVICE_BASE_URL:http://127.0.0.1:8000}"
     internal-token: "${INTERNAL_API_TOKEN:}"
+    memory-mode: "${PAIMENG_AGENT_MEMORY_MODE:legacy}"
   workspace:
     root: "${PAIMENG_WORKSPACE_ROOT:}"
     code-output-root-dir: code_output

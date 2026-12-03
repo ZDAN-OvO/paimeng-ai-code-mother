@@ -79,6 +79,29 @@ test('过程按稳定 itemId 原位归并，只将连续同类调用合并为第
   assert.deepEqual(buildProcessFold(record(items)).entries, live.entries)
 })
 
+test('记忆步骤重复到达时原位更新，实时与保存过程都使用记忆标签和服务端说明', () => {
+  const items = []
+  const event = { taskId: 'task', itemId: 'memory-1', toolName: 'agentMemory', label: '应用长期记忆' }
+  const title = applyProcessStatus(items, { ...event, phase: 'tool_running', summary: '已暂存' }, '10-1')
+  assert.equal(title, '正在处理应用长期记忆')
+  const result = { ...event, phase: 'tool_completed', summary: '合并 · 已保存' }
+  applyProcessStatus(items, result, '10-2')
+  applyProcessStatus(items, result, '10-3')
+  applyProcessStatus(items, {
+    ...result, itemId: 'memory-2', label: '个人偏好', summary: '忘记 · 已保存',
+  }, '10-4')
+
+  const saved = buildProcessFold(record(items))
+  assert.deepEqual(saved.entries, buildProcessFold(undefined, { items, title }).entries)
+  assert.equal(saved.entries.length, 1)
+  const [group] = saved.entries
+  assert.equal(group.label, '处理 2 项长期记忆')
+  assert.deepEqual(group.steps.map(({ id, label, summary }) => [id, label, summary]), [
+    ['memory-1', '处理应用长期记忆', '合并 · 已保存'],
+    ['memory-2', '处理个人偏好', '忘记 · 已保存'],
+  ])
+})
+
 test('权威终态覆盖本地过程，旧历史只显示 Markdown 正文，用时舍去不足一秒部分', () => {
   assert.equal(buildProcessFold(null), undefined)
   const saved = record([{ id: 'reply-final', kind: 'reply', text: '已核对' }])

@@ -13,7 +13,9 @@ import java.nio.file.Path;
 import java.nio.file.SimpleFileVisitor;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.BasicFileAttributes;
+import java.util.LinkedHashMap;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -63,6 +65,69 @@ public class WorkspaceStagingManager {
             throw new IOException("交付备份目录已存在");
         }
         return directory(paths.current());
+    }
+
+    boolean unchanged(GenerationTask task) throws IOException {
+        Paths paths = checkLayout(task);
+        require(directory(paths.staging()) && !directory(paths.backup()), "纯聊天任务的工作区状态无效");
+        Map<Path, BasicFileAttributes> current = directory(paths.current())
+                ? projectEntries(paths.current(), true) : Map.of();
+        Map<Path, BasicFileAttributes> staging = projectEntries(paths.staging(), false);
+        if (!current.keySet().equals(staging.keySet())) {
+            return false;
+        }
+        for (var entry : current.entrySet()) {
+            var relative = entry.getKey();
+            var original = entry.getValue();
+            var candidate = staging.get(relative);
+            if (original.isDirectory() != candidate.isDirectory()
+                    || original.isSymbolicLink() != candidate.isSymbolicLink()) {
+                return false;
+            }
+            var before = paths.current().resolve(relative);
+            var after = paths.staging().resolve(relative);
+            if (original.isSymbolicLink() && !Files.readSymbolicLink(before).equals(Files.readSymbolicLink(after))) {
+                return false;
+            }
+            if (original.isRegularFile()
+                    && (original.size() != candidate.size() || Files.mismatch(before, after) != -1)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static Map<Path, BasicFileAttributes> projectEntries(Path project, boolean omitDependencies)
+            throws IOException {
+        var entries = new LinkedHashMap<Path, BasicFileAttributes>();
+        Path root = project.toRealPath();
+        Files.walkFileTree(project, new SimpleFileVisitor<>() {
+            @Override
+            public FileVisitResult preVisitDirectory(Path path, BasicFileAttributes attributes) throws IOException {
+                if (path.equals(project)) {
+                    return FileVisitResult.CONTINUE;
+                }
+                if (omitDependencies && path.getFileName().toString().equalsIgnoreCase("node_modules")) {
+                    return FileVisitResult.SKIP_SUBTREE;
+                }
+                Path relative = project.relativize(path);
+                require(path.toRealPath().equals(root.resolve(relative)), "项目中存在重定向目录");
+                entries.put(relative, attributes);
+                return FileVisitResult.CONTINUE;
+            }
+
+            @Override
+            public FileVisitResult visitFile(Path file, BasicFileAttributes attributes) throws IOException {
+                if (!omitDependencies || !file.getFileName().toString().equalsIgnoreCase("node_modules")) {
+                    Path relative = project.relativize(file);
+                    require(attributes.isSymbolicLink() || (attributes.isRegularFile()
+                            && file.toRealPath().equals(root.resolve(relative))), "项目包含重定向或非普通文件");
+                    entries.put(relative, attributes);
+                }
+                return FileVisitResult.CONTINUE;
+            }
+        });
+        return entries;
     }
 
     private void verifyNoPrivateImages(Path project) throws IOException {

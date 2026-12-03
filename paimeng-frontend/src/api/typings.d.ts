@@ -95,6 +95,7 @@ declare namespace API {
     status: AgentProcessOutcome
     code?: string
     message?: string
+    content?: string | null
     processRecord?: AgentProcessRecord | null
     buildResult?: Record<string, unknown> | null
   }

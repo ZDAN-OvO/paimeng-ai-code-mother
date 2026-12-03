@@ -522,7 +522,12 @@ import {
   sameImageOrder,
   useImageAttachments,
 } from '@/composables/useImageAttachments'
-import { applyProcessStatus, buildProcessFold, sameProcessRecord } from '@/utils/processFold'
+import {
+  applyProcessStatus,
+  buildProcessFold,
+  getProcessMessageContent,
+  sameProcessRecord,
+} from '@/utils/processFold'
 import { getDeployBaseUrl, getDeployUrl, getStaticPreviewUrl } from '@/config/env'
 import { VisualEditor, type ElementInfo } from '@/utils/visualEditor'
 
@@ -591,7 +596,6 @@ const TASK_RECOVERY_DELAY = 2000
 const CANCEL_CONFIRM_DELAY = 5000
 const CANCEL_READ_TIMEOUT = 5000
 const DEFAULT_PROCESS_TITLE = '正在生成网站'
-const STOPPED_MESSAGE = '已停止生成'
 const MIN_CHAT_WIDTH = 280
 const MIN_PROJECTS_WIDTH = 144
 const MIN_PREVIEW_WIDTH = 290
@@ -638,9 +642,10 @@ const messages = computed(() => {
   const active = liveTask.value
   const tasks = active ? [...tasksAwaitingHistory.value, active] : tasksAwaitingHistory.value
   // 历史可能先于 SSE 终态写入，交接前保持同一任务只有一个助手气泡。
-  const history = active
-    ? historyMessages.value.filter((entry) => entry.taskId !== active.id)
-    : historyMessages.value
+  const pendingIds = new Set(tasks.map((task) => task.id))
+  const history = historyMessages.value.filter(
+    (entry) => entry.type !== 'ai' || !entry.taskId || !pendingIds.has(entry.taskId),
+  )
   return [
     ...history,
     ...tasks.flatMap(({ optimisticUser, assistant }) =>
@@ -939,8 +944,7 @@ async function loadChatHistory(
       .map<Message>((chat, index) => {
         const key = `history:${chat.id ?? `${chat.createTime}:${index}`}`
         const saved = previous.get(key)
-        const content =
-          chat.processRecord?.outcome === 'cancelled' ? STOPPED_MESSAGE : (chat.message ?? '')
+        const content = getProcessMessageContent(chat.message, chat.processRecord?.outcome)
         return {
           key,
           type: chat.messageType === 'user' ? 'user' : 'ai',
@@ -1434,7 +1438,10 @@ function connectTaskStream(page: ChatPage, task: TaskSession) {
         void finishTask(page, task, {
           terminal: payload,
           previewTaskId: status === 'success' ? task.id : undefined,
-          error: status === 'failed' ? payload.message?.trim() || '生成过程中出现错误' : undefined,
+          error:
+            status === 'failed'
+              ? payload.message?.trim() || (payload.content?.trim() ? undefined : '生成过程中出现错误')
+              : undefined,
         })
       }
     })
@@ -1593,7 +1600,10 @@ async function finishTask(
   closeTaskStream()
   clearCancellation(task)
   task.running = false
-  if (cancelled) task.assistant.content = STOPPED_MESSAGE
+  task.assistant.content = getProcessMessageContent(
+    terminal?.content ?? (cancelled ? undefined : task.assistant.content),
+    outcome,
+  )
   task.terminalError = error
   task.assistant.error = visibleTaskError(task.assistant.content, error)
   task.assistant.buildResult = terminal?.buildResult

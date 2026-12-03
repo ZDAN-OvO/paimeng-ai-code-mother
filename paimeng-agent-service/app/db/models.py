@@ -69,6 +69,9 @@ class ChatSession(Base):
     app_id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=False)
     version: Mapped[int] = mapped_column(BigInteger, server_default=text("0"))
     is_deleted: Mapped[bool] = mapped_column(Boolean, server_default=text("false"))
+    summary: Mapped[str | None] = mapped_column(Text)
+    summary_through_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(precision=0))
+    summary_through_id: Mapped[int | None] = mapped_column(BigInteger)
 
 
 class ChatMessage(Base):

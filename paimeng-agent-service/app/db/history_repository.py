@@ -12,6 +12,7 @@ from app.db.models import (
 )
 
 CONTEXT_MESSAGE_LIMIT = 20
+SUMMARY_PAGE_SIZE = 128
 CONTEXT_FIELDS = frozenset({
     "id", "app_id", "user_id", "message_type", "message", "created_at", "updated_at", "is_deleted", "attachments",
 })
@@ -20,6 +21,17 @@ MESSAGES = ChatMessage.__table__
 SESSIONS = ChatSession.__table__
 GENERATION_TASKS = GenerationMessageTask.__table__
 VISIBLE = ChatMessage.is_deleted.is_(False)
+ORDER_KEY = tuple_(MESSAGES.c.created_at, MESSAGES.c.id)
+CONTEXT_COLUMNS = tuple(column for column in MESSAGES.c if column.name in CONTEXT_FIELDS)
+
+
+type HistoryCursor = tuple[datetime, int]
+
+
+def message_cursor(message: HistoryMessage) -> HistoryCursor:
+    return message.created_at, message.id
+
+
 SORT_COLUMNS = {
     "id": ChatMessage.id,
     "appId": ChatMessage.app_id,
@@ -56,6 +68,21 @@ class HistorySnapshot:
 
 
 @dataclass(frozen=True)
+class SummaryRow:
+    message: HistoryMessage
+    task_id: UUID | int | None = None
+    pending: bool = False
+
+
+@dataclass(frozen=True)
+class SummaryHistory:
+    version: int
+    summary: str | None
+    cursor: HistoryCursor | None
+    rows: list[SummaryRow]
+
+
+@dataclass(frozen=True)
 class MessageWrite:
     message: HistoryMessage
     previous_version: int | None
@@ -67,14 +94,21 @@ async def _lock_session(connection: AsyncConnection, app_id: int):
         pg_insert(SESSIONS).values(app_id=app_id).on_conflict_do_nothing()
     )
     return (
-        await connection.execute(select(SESSIONS).where(SESSIONS.c.app_id == app_id).with_for_update())
+        await connection.execute(select(SESSIONS.c.version, SESSIONS.c.is_deleted)
+            .where(SESSIONS.c.app_id == app_id).with_for_update())
     ).mappings().one()
 
 
 def _cursor(before: datetime, before_id: int | None) -> ColumnElement[bool]:
     if before_id is None:
         return ChatMessage.created_at < before
-    return tuple_(ChatMessage.created_at, ChatMessage.id) < tuple_(before, before_id)
+    return ORDER_KEY < tuple_(before, before_id)
+
+
+def _context_message(row) -> HistoryMessage:
+    message = HistoryMessage.model_validate(row)
+    message.attachments = message.context_attachments()
+    return message
 
 
 async def _insert_message(
@@ -238,6 +272,82 @@ class HistoryRepository:
         async with self.engine.connect() as connection:
             return await self._read_version(connection, app_id)
 
+    async def summary_history(self, app_id: int, before: HistoryCursor) -> SummaryHistory:
+        started = GENERATION_TASKS.alias("started")
+        finished = GENERATION_TASKS.alias("finished")
+        result = MESSAGES.alias("result")
+        query = (
+            select(
+                *CONTEXT_COLUMNS, MESSAGES.c.task_id.label("legacy_task_id"),
+                func.coalesce(started.c.task_id, finished.c.task_id).label("context_task_id"),
+                (
+                    started.c.task_id.is_not(None)
+                    & (
+                        result.c.id.is_(None)
+                        | result.c.is_deleted
+                        | (tuple_(result.c.created_at, result.c.id) >= tuple_(*before))
+                    )
+                ).label("pending"),
+            )
+            .select_from(
+                MESSAGES
+                .outerjoin(started, (started.c.app_id == app_id) & (started.c.user_message_id == MESSAGES.c.id))
+                .outerjoin(finished, (finished.c.app_id == app_id) & (finished.c.result_message_id == MESSAGES.c.id))
+                .outerjoin(result, result.c.id == started.c.result_message_id)
+            )
+            .where(
+                MESSAGES.c.app_id == app_id, VISIBLE, _cursor(*before),
+                started.c.status.is_distinct_from("cancelled"), finished.c.status.is_distinct_from("cancelled"),
+            )
+            .order_by(MESSAGES.c.created_at, MESSAGES.c.id)
+            .limit(SUMMARY_PAGE_SIZE)
+        )
+        async with self.engine.begin() as connection:
+            await connection.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"))
+            session = (
+                await connection.execute(select(SESSIONS).where(SESSIONS.c.app_id == app_id))
+            ).mappings().one_or_none()
+            if session is None or session["is_deleted"]:
+                return SummaryHistory(0, None, None, [])
+            saved_cursor = (
+                (session["summary_through_at"], session["summary_through_id"])
+                if session["summary_through_id"] is not None else None
+            )
+            # 较晚的并发请求可能已经覆盖当前请求之后的消息。
+            cursor = saved_cursor if saved_cursor is not None and saved_cursor < before else None
+            summary = session["summary"] if cursor is not None else None
+            rows = []
+            position = cursor
+            while True:
+                page = query.where(ORDER_KEY > tuple_(*position)) if position is not None else query
+                batch = (await connection.execute(page)).mappings().all()
+                for row in batch:
+                    message = _context_message(row)
+                    rows.append(SummaryRow(
+                        message, row["context_task_id"] or row["legacy_task_id"], row["pending"],
+                    ))
+                if len(batch) < SUMMARY_PAGE_SIZE:
+                    return SummaryHistory(session["version"], summary, cursor, rows)
+                position = message_cursor(rows[-1].message)
+
+    async def save_summary(
+        self, app_id: int, version: int, previous: HistoryCursor | None, through: HistoryCursor, summary: str,
+    ) -> bool:
+        if not summary.strip() or (previous is not None and through <= previous):
+            return False
+        previous_at, previous_id = previous or (None, None)
+        async with self.engine.begin() as connection:
+            saved = await connection.scalar(
+                update(SESSIONS).where(
+                    SESSIONS.c.app_id == app_id, SESSIONS.c.version == version, SESSIONS.c.is_deleted.is_(False),
+                    SESSIONS.c.summary_through_at.is_not_distinct_from(previous_at),
+                    SESSIONS.c.summary_through_id.is_not_distinct_from(previous_id),
+                ).values(
+                    summary=summary, summary_through_at=through[0], summary_through_id=through[1],
+                ).returning(SESSIONS.c.app_id)
+            )
+            return saved is not None
+
     async def snapshot(self, app_id: int) -> HistorySnapshot:
         async with self.engine.begin() as connection:
             await connection.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"))
@@ -251,18 +361,13 @@ class HistoryRepository:
             ).exists()
             rows = (
                 await connection.execute(
-                    select(*(column for column in MESSAGES.c if column.name in CONTEXT_FIELDS))
+                    select(*CONTEXT_COLUMNS)
                     .where(ChatMessage.app_id == app_id, VISIBLE, ~cancelled)
                     .order_by(ChatMessage.created_at.desc(), ChatMessage.id.desc())
                     .limit(CONTEXT_MESSAGE_LIMIT)
                 )
             ).mappings().all()
-            messages = []
-            for row in reversed(rows):
-                message = HistoryMessage.model_validate(row)
-                message.attachments = message.context_attachments()
-                messages.append(message)
-            return HistorySnapshot(version, messages)
+            return HistorySnapshot(version, [_context_message(row) for row in reversed(rows)])
 
     async def _read_version(self, connection: AsyncConnection, app_id: int) -> int:
         version = await connection.scalar(select(ChatSession.version).where(ChatSession.app_id == app_id))
@@ -351,6 +456,6 @@ class HistoryRepository:
             )
             await connection.execute(
                 update(SESSIONS).where(SESSIONS.c.app_id == app_id)
-                .values(is_deleted=True, version=version)
+                .values(is_deleted=True, version=version, summary=None, summary_through_at=None, summary_through_id=None)
             )
             return version

@@ -3,7 +3,9 @@ from uuid import UUID
 
 from redis.exceptions import RedisError
 
-from app.db.history_repository import HistoryRepository, HistorySnapshot, MessageWrite
+from app.db.history_repository import (
+    HistoryCursor, HistoryRepository, HistorySnapshot, MessageWrite, SummaryHistory, message_cursor,
+)
 from app.db.models import Attachments, GenerationStatus, HistoryMessage, MessageType, ProcessRecord
 from app.memory.versioned_redis_memory import VersionedRedisMemory
 from app.tools.sensitive_urls import SensitiveURLs
@@ -95,6 +97,16 @@ class HistoryService:
         except RedisError:
             logger.warning("对话缓存重建失败，appId=%d", app_id)
         return snapshot
+
+    async def load_summary_history(self, current: HistoryMessage) -> SummaryHistory:
+        return await self.repository.summary_history(current.app_id, message_cursor(current))
+
+    async def save_summary(
+        self, app_id: int, snapshot: SummaryHistory, through: HistoryCursor, summary: str,
+    ) -> bool:
+        return await self.repository.save_summary(
+            app_id, snapshot.version, snapshot.cursor, through, self.sensitive_urls.redact(summary),
+        )
 
     async def delete(self, app_id: int) -> None:
         version = await self.repository.delete(app_id)

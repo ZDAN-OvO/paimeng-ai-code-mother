@@ -15,6 +15,7 @@ from pydantic import (
 from starlette.types import Receive, Scope, Send
 
 from app.agent.execution_authorizer import AuthorizationUnavailable, ExecutionAuthorizer, ExecutionRejected
+from app.agent.long_term_memory import MemoryContext
 from app.agent.run_registry import RunHandle, RunRegistry
 from app.agent.runner import (
     MAX_PROCESS_ITEMS, MAX_PROCESS_REPLY, MAX_STEP_SUMMARY, GenerationEvent, GenerationRun, GenerationRunner,
@@ -41,6 +42,7 @@ class GenerationBody(BaseModel):
     message: str
     attachments: Attachments | None = None
     executionToken: SecretStr | None = None
+    memory: MemoryContext | None = None
 
     @model_validator(mode="after")
     def validate_image_execution(self) -> Self:
@@ -155,7 +157,9 @@ class _RunResponse(StreamingResponse):
         user_message = await self.history.start_generation(
             app_id, int(body.userId), body.taskId, body.message, attachments=body.attachments,
         )
-        return GenerationRun(app_id, body.taskId, body.codeGenType, user_message, body.attachments, self.token)
+        return GenerationRun(
+            app_id, body.taskId, body.codeGenType, user_message, body.attachments, self.token, memory=body.memory,
+        )
 
     async def _stream(self) -> AsyncIterator[str]:
         assert self.run is not None

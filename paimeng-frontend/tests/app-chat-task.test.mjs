@@ -1476,7 +1476,8 @@ test('成功和主动停止都保留手动重开，未收到摘要的成功仍�
       assert.equal(reply().processOpen, true)
       await flush()
     }
-    records = [{ ...row(3, 'ai', '最终正文'), taskId, processRecord: saved }, ...oldHistory]
+    const savedContent = outcome === 'cancelled' ? '' : '最终正文'
+    records = [{ ...row(3, 'ai', savedContent), taskId, processRecord: saved }, ...oldHistory]
     stream.emit(event, '11-3', { taskId, status: outcome, processRecord: saved })
     assert.equal(reply().processOpen, reopen)
     await flush()
@@ -1584,11 +1585,123 @@ test('历史已写入而 SSE 仍在交付阶段时，同一轮只显示一个助
     row(3, 'user', '本轮请求'),
     ...oldHistory,
   ]
-  const tab = mountChat(t, { active: () => active(taskId, 'committing'), history: () => records })
+  let history = records
+  const tab = mountChat(t, { active: () => active(taskId, 'committing'), history: () => history })
   await flush()
   const keys = () => tab.state.messages.map(({ key }) => key)
-  assert.deepEqual(keys(), ['history:1', 'history:2', 'history:3', 'task:' + taskId + ':ai'])
-  tab.streams[0].emit('done', '17-1', { taskId, status: 'success', processRecord })
+  const pending = ['history:1', 'history:2', 'history:3', 'task:' + taskId + ':ai']
+  assert.deepEqual(keys(), pending)
+  let resolveHistory
+  history = new Promise((resolve) => { resolveHistory = resolve })
+  tab.streams[0].emit('done', '17-1', {
+    taskId, status: 'success', content: records[0].message, processRecord,
+  })
+  assert.deepEqual(keys(), pending)
+  resolveHistory(records)
   await flush()
   assert.deepEqual(keys(), ['history:1', 'history:2', 'history:3', 'history:4'])
+})
+
+
+test('记忆结算在三种终态使用服务端正文和过程，历史接管时同一任务只显示一次', async (t) => {
+  for (const [event, outcome, taskStatus, message, summary] of [
+    ['done', 'success', 'succeeded', '网站已更新。', '个人偏好已更新'],
+    ['business-error', 'failed', 'failed', '构建失败', '个人偏好变更已丢弃'],
+    ['cancelled', 'cancelled', 'cancelled', '已停止生成', '个人偏好变更已丢弃'],
+  ]) {
+    const taskId = 'memory-' + outcome
+    const content = message + '\n\n' + summary + '。'
+    const memory = { id: 'memory-preference', kind: 'tool', toolName: 'agentMemory' }
+    const status = outcome === 'success' ? 'completed' : 'failed'
+    const processRecord = { ...stoppedProcess, outcome, items: [{ ...memory, status, summary }] }
+    const requestRow = row(3, 'user', '改网站并记住我的长期偏好')
+    const finalRow = { ...row(4, 'ai', content), taskId, processRecord }
+    let snapshot = active(taskId)
+    let history = [requestRow, ...oldHistory]
+    const tab = mountChat(t, {
+      active: () => snapshot,
+      history: () => history,
+      cancel: () => response({ status: 'running' }),
+    })
+    await flush()
+    let stream = tab.streams[0]
+    const stage = {
+      taskId, phase: 'tool_running', itemId: memory.id, toolName: memory.toolName,
+      summary: '已暂存个人偏好变更',
+    }
+    stream.emit('status', '31-1', stage)
+    const reply = () => tab.state.messages.at(-1)
+    assert.equal(reply().process.entries[0].step.summary, stage.summary)
+    await flush()
+
+    if (outcome === 'cancelled') {
+      stream.emit('status', '0-0', { taskId, phase: 'resync_required' })
+      await flush()
+      stream = tab.streams[1]
+      stream.emit('status', '31-1', stage)
+      stream.emit('status', '31-1', stage)
+      assert.equal(reply().process.entries.length, 1)
+      await tab.state.stopGeneration()
+    } else {
+      stream.emit('message', '31-2', { taskId, d: '这段是模型流式正文' })
+    }
+    tab.state.setProcessOpen(reply(), true)
+
+    snapshot = active(taskId, taskStatus)
+    let resolveHistory
+    history = new Promise((resolve) => { resolveHistory = resolve })
+    const terminal = { taskId, status: outcome, content, processRecord }
+    stream.emit(event, '31-3', terminal)
+    stream.emit(event, '31-3', terminal)
+    assert.equal(reply().content, content)
+    assert.equal(reply().error, undefined)
+    assert.equal(reply().process.outcome, outcome)
+    assert.equal(reply().process.entries.length, 1)
+    assert.equal(reply().process.entries[0].step.summary, summary)
+    assert.equal(reply().processOpen, true)
+
+    history = [finalRow, requestRow, ...oldHistory]
+    resolveHistory(history)
+    await flush()
+    assert.deepEqual(tab.text(), ['创建网站', '旧预览已交付', requestRow.message, content])
+    assert.equal(reply().key, 'history:4')
+    assert.equal(reply().process.entries[0].step.summary, summary)
+    assert.equal(reply().processOpen, true)
+
+    const refreshed = mountChat(t, { active: () => snapshot, history: () => history })
+    await flush()
+    assert.equal(refreshed.streams.length, 0)
+    assert.deepEqual(refreshed.text(), tab.text())
+    assert.deepEqual(refreshed.state.messages.at(-1).process, reply().process)
+    assert.equal(refreshed.state.messages.at(-1).processOpen, false)
+  }
+})
+
+test('暂存后断线错过取消终态，回源读取已保存的记忆丢弃说明', async (t) => {
+  const taskId = 'memory-cancel-snapshot'
+  const requestRow = row(3, 'user', '更新页面并记住偏好')
+  const content = '已停止生成\n\n个人偏好变更已丢弃。'
+  const memory = { id: 'memory', kind: 'tool', toolName: 'agentMemory' }
+  const processRecord = {
+    ...stoppedProcess,
+    items: [{ ...memory, status: 'failed', summary: '个人偏好变更已丢弃' }],
+  }
+  let snapshot = active(taskId)
+  let records = [requestRow, ...oldHistory]
+  const tab = mountChat(t, { active: () => snapshot, history: () => records })
+  await flush()
+  const stream = tab.streams[0]
+  stream.emit('status', '32-1', {
+    taskId, phase: 'tool_running', itemId: memory.id, toolName: memory.toolName, summary: '已暂存',
+  })
+  await flush()
+
+  snapshot = active(taskId, 'cancelled')
+  records = [{ ...row(4, 'ai', content), taskId, processRecord }, ...records]
+  stream.disconnect(2)
+  tab.runTimers()
+  await flush()
+  assert.equal(tab.state.isGenerating, false)
+  assert.deepEqual(tab.text(), ['创建网站', '旧预览已交付', requestRow.message, content])
+  assert.equal(tab.state.messages.at(-1).process.entries[0].step.summary, '个人偏好变更已丢弃')
 })

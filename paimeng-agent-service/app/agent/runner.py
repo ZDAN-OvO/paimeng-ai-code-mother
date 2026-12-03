@@ -11,12 +11,20 @@ from urllib.parse import urlsplit
 from uuid import UUID
 
 from pydantic import SecretStr
+from sqlalchemy.exc import SQLAlchemyError
 
+from app.agent.context_budget import ContextBudgetError, RequestBudget, estimate_image_tokens
+from app.agent.long_term_memory import (
+    MEMORY_TOOL_INSTRUCTIONS, MEMORY_TOOL_NAMES, MEMORY_TOOL_SCHEMAS, MemoryContext, MemoryUpdates,
+)
 from app.agent.responses import FunctionCall, ResponsesError, ResponsesModel, ResponsesTurn
 from app.agent.run_registry import RunHandle
+from app.agent.session_context import (
+    HISTORY_PROMPT, SessionCompactor, context_item, history_blocks, history_item, history_message, user_text,
+)
 from app.builder.npm_builder import BuildResult, NpmBuilder
-from app.db.history_repository import CONTEXT_MESSAGE_LIMIT
-from app.db.models import GenerationStatus, HistoryMessage, ImageAttachment, ImageReference
+from app.db.history_repository import CONTEXT_MESSAGE_LIMIT, SummaryRow, message_cursor
+from app.db.models import GenerationStatus, HistoryMessage, ImageAttachment
 from app.guardrail.input_safety import validate_input
 from app.history import HistoryService
 from app.routing.type_router import CodeGenType
@@ -65,6 +73,7 @@ class GenerationRun:
     user_message: HistoryMessage
     attachments: list[ImageAttachment] | None = None
     execution_token: SecretStr | None = field(default=None, repr=False)
+    memory: MemoryContext | None = None
 
 
 @dataclass(frozen=True)
@@ -86,6 +95,11 @@ class _Conversation:
     image_ids: list[str]
     execution: ImageExecution | None
     urls: SensitiveURLs
+    image_tokens: int = 0
+    history: list[range] = field(default_factory=list)
+    summary_index: int | None = None
+    tool_batches: list[range] = field(default_factory=list)
+    repairs: list[int] = field(default_factory=list)
 
 
 class _GenerationFailure(Exception):
@@ -124,17 +138,11 @@ def _tool_target(call: FunctionCall) -> str:
     return ""
 
 
-def _user_text(message: str, images: list[ImageAttachment] | list[ImageReference]) -> str:
-    if not images:
-        return message
-    references = "\n".join(f"图片 ID {image.id}：{image.url}" for image in images)
-    return f"{message}\n\n用户图片：\n{references}"
-
-
 @dataclass
 class _Progress:
     content: str = ""
     build_result: dict | None = None
+    chat_only: bool = False
     call_ids: set[str] = field(default_factory=set)
     steps: dict[str, dict] = field(default_factory=dict)
     replies: int = 0
@@ -195,24 +203,73 @@ class GenerationRunner:
         self.private_image_bucket = private_image_bucket
         self.image_client = image_client
 
-    def _context(self, run: GenerationRun, messages: list[HistoryMessage]) -> list[dict]:
+    def _request_budget(self, schemas: list[dict] | None, image_tokens: int) -> RequestBudget:
+        return RequestBudget(
+            self.model, self.context_tokens, self.context_tokens // 4, schemas, image_tokens=image_tokens,
+        )
+
+    async def _context(
+        self, run: GenerationRun, history: HistoryService, schemas: list[dict], urls: SensitiveURLs,
+    ) -> _Conversation:
         system = SYSTEM_PROMPTS[run.mode] + "\n直接输出正文或调用工具，不在正文或文件中输出推理标记。"
         if run.execution_token is not None and self.image_client is not None:
             system += f"\n{IMAGE_PROMPT}"
-        current = _user_text(run.user_message.message, run.attachments or [])
-        # 估算模型消息封装的开销，同时为本轮用户消息预留预算。
-        budget = self.context_tokens - self.model.token_count(system) - self.model.token_count(current) - 16
-        recent = [message for message in messages if message.id < run.user_message.id]
-        previous = []
-        for message in reversed(recent[-(CONTEXT_MESSAGE_LIMIT - 1):]):
-            role = "user" if message.message_type == "user" else "assistant"
-            content = _user_text(message.message, message.attachments or []) if role == "user" else message.message
-            cost = self.model.token_count(content) + 8
-            if cost > budget:
-                break
-            previous.append({"role": role, "content": content})
-            budget -= cost
-        return [{"role": "system", "content": system}, *reversed(previous), {"role": "user", "content": current}]
+
+        items = [{"role": "system", "content": system}]
+        if run.memory is not None:
+            items[0]["content"] += f"\n{HISTORY_PROMPT}\n{MEMORY_TOOL_INSTRUCTIONS}"
+            items.append(context_item("longTermMemory", {
+                region: urls.redact(getattr(run.memory, region).text)
+                for region in ("app", "userPreference", "userPortrait")
+            }))
+        images = run.attachments or []
+        current = {"role": "user", "content": user_text(run.user_message.message, images)}
+        execution = (
+            ImageExecution(run.app_id, run.task_id, run.execution_token) if run.execution_token is not None else None
+        )
+        image_tokens = sum(estimate_image_tokens(image.width, image.height) for image in images)
+        conversation = _Conversation(items, 0, [image.id for image in images], execution, urls, image_tokens)
+        budget = self._request_budget(schemas, image_tokens)
+        # 先为当轮必留内容检查预算。发送前再用实际签名地址复算。
+        estimate = self._with_images(current, [""] * len(images)) if images else current
+        required = budget.item_tokens(estimate) + sum(map(budget.item_tokens, items))
+        if required > budget.input_tokens:
+            budget.fit_generation([*items, estimate], [], None, [], [])
+
+        previous = None
+        summary = None
+        if run.memory is not None and run.memory.mode == "enabled":
+            compactor = SessionCompactor(self.model, self.context_tokens, urls)
+            try:
+                summary, blocks = await compactor.load(history, run.user_message, budget.input_tokens - required)
+                previous = [[history_item(block)] for block in blocks if block.messages]
+            except SQLAlchemyError as exc:
+                logger.warning("会话摘要数据库不可用，appId=%d，type=%s", run.app_id, type(exc).__name__)
+
+        if previous is None:
+            snapshot = await history.load_context(run.app_id)
+            before = message_cursor(run.user_message)
+            recent = sorted(
+                (message for message in snapshot.messages if message_cursor(message) < before),
+                key=message_cursor,
+            )[-(CONTEXT_MESSAGE_LIMIT - 1):]
+            if run.memory is None:
+                previous = [[history_message(message)] for message in recent]
+            else:
+                previous = [
+                    [history_item(block)] for block in history_blocks([SummaryRow(message) for message in recent])
+                ]
+
+        if summary:
+            conversation.summary_index = len(items)
+            items.append(context_item("sessionSummary", urls.redact(summary)))
+        for group in previous:
+            start = len(items)
+            items.extend(group)
+            conversation.history.append(range(start, len(items)))
+        conversation.user_index = len(items)
+        items.append(current)
+        return conversation
 
     async def events(
         self, run: GenerationRun, history: HistoryService, handle: RunHandle,
@@ -250,6 +307,9 @@ class GenerationRunner:
     async def _events(
         self, run: GenerationRun, history: HistoryService, progress: _Progress, urls: SensitiveURLs,
     ) -> AsyncIterator[GenerationEvent]:
+        updates = None
+        if run.memory is not None and run.memory.mode == "enabled":
+            updates = MemoryUpdates(run.memory, run.user_message.message)
         try:
             validate_input(run.user_message.message)
         except ValueError as exc:
@@ -259,22 +319,25 @@ class GenerationRunner:
         try:
             workspace = generation_workspace(self.workspace_root, run.mode, run.app_id, run.task_id)
             scan_workspace(workspace)
-            snapshot = await history.load_context(run.app_id)
-            items = self._context(run, snapshot.messages)
             execution = (
                 ImageExecution(run.app_id, run.task_id, run.execution_token) if run.execution_token is not None else None
             )
-            conversation = _Conversation(items, len(items) - 1, [image.id for image in run.attachments or []], execution, urls)
             dispatcher = ToolDispatcher(
                 WorkspaceTools(workspace, run.mode, sensitive_urls=urls), self.external_tools, urls,
-                self.image_client, execution,
+                self.image_client, execution, allow_chat_only=run.memory is not None,
             )
-            async with aclosing(self._generate(dispatcher, conversation, progress, run.task_id)) as events:
+            schemas = dispatcher.schemas()
+            if updates is not None:
+                schemas.extend(MEMORY_TOOL_SCHEMAS)
+            conversation = await self._context(run, history, schemas, urls)
+            async with aclosing(self._generate(dispatcher, conversation, progress, run.task_id, schemas, updates)) as events:
                 async for event in events:
                     # 流式正文已在完整处理跨分片匹配后脱敏。
                     yield event if event.type == "delta" else GenerationEvent(event.type, urls.redact_json(event.data))
         except WorkspaceError as exc:
             terminal = progress.terminal("failed", code="INVALID_WORKSPACE", message=str(exc))
+        except ContextBudgetError as exc:
+            terminal = progress.terminal("failed", code="CONTEXT_BUDGET_EXCEEDED", message=str(exc))
         except ResponsesError as exc:
             terminal = progress.terminal("failed", code="MODEL_ERROR", message=str(exc))
         except ImageCallbackError as exc:
@@ -286,7 +349,21 @@ class GenerationRunner:
             terminal = progress.terminal("failed", code="GENERATION_FAILED", message="生成任务执行异常")
         else:
             terminal = progress.terminal("success")
+            if progress.chat_only:
+                terminal.data["chatOnly"] = True
+            if updates is not None and (candidates := updates.candidates()):
+                terminal.data["memoryChanges"] = candidates
         yield GenerationEvent(terminal.type, urls.redact_json(terminal.data))
+
+    @staticmethod
+    def _with_images(item: dict, signed: list[str]) -> dict:
+        return {
+            "role": "user",
+            "content": [
+                {"type": "input_text", "text": item["content"]},
+                *({"type": "input_image", "image_url": url, "detail": "auto"} for url in signed),
+            ],
+        }
 
     async def _stream_model(
         self, turn: ResponsesTurn, conversation: _Conversation, schemas: list[dict] | None,
@@ -300,19 +377,20 @@ class GenerationRunner:
                 conversation.urls.register(url)
             request_items = conversation.items.copy()
             user_index = conversation.user_index
-            request_items[user_index] = {
-                "role": "user",
-                "content": [
-                    {"type": "input_text", "text": conversation.items[user_index]["content"]},
-                    *({"type": "input_image", "image_url": url, "detail": "auto"} for url in signed),
-                ],
-            }
+            request_items[user_index] = self._with_images(request_items[user_index], signed)
+        budget = self._request_budget(schemas, conversation.image_tokens)
+        request_items = budget.fit_generation(
+            request_items, conversation.history, conversation.summary_index, conversation.tool_batches,
+            conversation.repairs,
+        )
+        turn.max_output_tokens = budget.output_tokens
         async with aclosing(self.model.stream(turn, request_items, schemas)) as segments:
             async for text in segments:
                 yield text
 
     async def _generate(
         self, dispatcher: ToolDispatcher, conversation: _Conversation, progress: _Progress, task_id: UUID,
+        schemas: list[dict], updates: MemoryUpdates | None,
     ) -> AsyncIterator[GenerationEvent]:
         items = conversation.items
         urls = conversation.urls
@@ -325,12 +403,16 @@ class GenerationRunner:
 
         for attempt in range(1, max_checks + 1):
             fallback = None
-            async with aclosing(self._run_tool_loop(dispatcher, conversation, progress)) as events:
+            async with aclosing(self._run_tool_loop(dispatcher, conversation, progress, schemas, updates)) as events:
                 async for event in events:
                     if isinstance(event, _ToolLoopEnd):
                         fallback = event.text
                     else:
                         yield event
+
+            if dispatcher.requested_chat_only and not dispatcher.started_site_work:
+                progress.chat_only = True
+                break
 
             if builder is not None:
                 async with aclosing(self._build(builder, workspace, attempt, progress, urls)) as events:
@@ -364,6 +446,7 @@ class GenerationRunner:
                     repair = f"页面校验失败：{urls.redact(str(exc))}。请通过文件工具修正后重新结束修改。"
                 else:
                     break
+            conversation.repairs.append(len(items))
             items.append({"role": "user", "content": repair})
 
         if fallback and fallback.strip():
@@ -371,7 +454,7 @@ class GenerationRunner:
             yield GenerationEvent("delta", {"text": fallback})
             return
 
-        unchanged = not vue and files.file_mutation_count == 0
+        unchanged = not progress.chat_only and not vue and files.file_mutation_count == 0
         if unchanged:
             items.append({"role": "user", "content": "你没有改动文件。请在总结中说明为何现有页面无需修改。"})
         if fallback is None:
@@ -392,6 +475,8 @@ class GenerationRunner:
             if turn.calls:
                 raise ResponsesError("模型在总结轮继续请求工具")
         if not progress.content.strip():
+            if progress.chat_only:
+                raise ResponsesError("模型未返回本轮回复")
             if unchanged:
                 raise ResponsesError("模型未说明为何保留现有页面")
             summary = "项目生成完成，构建通过。" if vue else "页面生成完成。"
@@ -400,8 +485,8 @@ class GenerationRunner:
 
     async def _run_tool_loop(
         self, dispatcher: ToolDispatcher, conversation: _Conversation, progress: _Progress,
+        schemas: list[dict], updates: MemoryUpdates | None,
     ) -> AsyncIterator[GenerationEvent | _ToolLoopEnd]:
-        schemas = dispatcher.schemas()
         items = conversation.items
         urls = conversation.urls
         while True:
@@ -410,10 +495,13 @@ class GenerationRunner:
                 async for _ in segments:
                     pass
 
+            start = len(items)
             text = urls.redact(turn.visible.content)
             if text:
                 items.append({"role": "assistant", "content": text})
             if not turn.calls:
+                if text:
+                    conversation.tool_batches.append(range(start, len(items)))
                 yield _ToolLoopEnd(text)
                 return
             if reply := progress.reply(text):
@@ -440,6 +528,19 @@ class GenerationRunner:
             )
             exited = False
             for call in calls:
+                if call.name in MEMORY_TOOL_NAMES:
+                    if updates is None or call.call_id in blocked:
+                        output = "此轮无法执行该记忆更新。"
+                    else:
+                        try:
+                            output, operations = updates.stage(call.name, call.arguments)
+                        except ValueError as exc:
+                            output = str(exc)
+                        else:
+                            for operation in operations:
+                                yield GenerationEvent("memory-staged", operation)
+                    items.append({"type": "function_call_output", "call_id": call.call_id, "output": output})
+                    continue
                 item_id = f"tc-{call.call_id}"
                 metadata = {
                     "toolName": call.name, "label": TOOL_LABELS.get(call.name, "调用工具"),
@@ -461,6 +562,7 @@ class GenerationRunner:
                 yield GenerationEvent("tool_result", {
                     **data, "summary": summary, "message": summary, "isError": result.is_error,
                 })
+            conversation.tool_batches.append(range(start, len(items)))
             if exited:
                 yield _ToolLoopEnd(None)
                 return

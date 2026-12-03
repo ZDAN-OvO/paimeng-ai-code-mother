@@ -5,6 +5,12 @@ import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.zdan.paimengaicodemother.agent.AgentMemory.Change;
+import com.zdan.paimengaicodemother.agent.AgentMemory.Document;
+import com.zdan.paimengaicodemother.agent.AgentMemory.Mode;
+import com.zdan.paimengaicodemother.agent.AgentMemory.Region;
+import com.zdan.paimengaicodemother.agent.AgentMemory.Snapshot;
+import com.zdan.paimengaicodemother.agent.AgentMemory.Stage;
 import com.zdan.paimengaicodemother.agent.PythonAgentClient;
 import com.zdan.paimengaicodemother.agent.PythonAgentClient.ActiveRun;
 import com.zdan.paimengaicodemother.agent.PythonAgentClient.AgentException;
@@ -22,6 +28,7 @@ import com.zdan.paimengaicodemother.model.entity.App;
 import com.zdan.paimengaicodemother.model.entity.User;
 import com.zdan.paimengaicodemother.model.vo.ChatImageVO;
 import com.zdan.paimengaicodemother.service.ChatImageService;
+import com.zdan.paimengaicodemother.task.AgentMemoryRepository.Outcome;
 import com.zdan.paimengaicodemother.task.GenerationTask.Status;
 import com.zdan.paimengaicodemother.task.TaskEventStreamService.Lease;
 import jakarta.annotation.PreDestroy;
@@ -29,6 +36,8 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.EnumMap;
+import java.util.EnumSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -140,7 +149,7 @@ public class GenerationTaskCoordinator {
             UUID id = UUID.randomUUID();
             var task = new GenerationTask(id, appId, userId, requestId, type, prompt, Status.RUNNING, null,
                     null, null, null, workspace.paths(appId, type, id), null, false, false);
-            session.create(task, ids, rateLimit::acquire);
+            session.create(task, ids, rateLimit::acquire, agent.memoryMode());
             return submission(task, false, false, "");
         });
         if (submission.taskId() != null && !submission.reused() && !submission.conflict()) {
@@ -406,12 +415,20 @@ public class GenerationTaskCoordinator {
                 }
                 Candidate failed = failure(id, "", process.buildResult, process.finish("failed"),
                         "GENERATION_INTERRUPTED", "生成任务中断，请重新提交");
-                persistCandidate(session, task, failed, null);
+                persistCandidate(session, task, failed);
                 return new RunDecision(null, finishCommit(session, session.byId(id), lease));
             }
             Instant startedAt = Instant.now();
+            Snapshot memory = task.memoryMode() == Mode.LEGACY ? null : session.readMemory(task);
+            if (task.memoryMode() != Mode.LEGACY && memory == null) {
+                var process = new ProcessSnapshot(startedAt);
+                var failed = failure(id, "", null, process.finish("failed"),
+                        "MEMORY_ACCESS_DENIED", "应用或账号已不可用");
+                persistCandidate(session, task, failed);
+                return new RunDecision(null, finishCommit(session, session.byId(id), lease));
+            }
             session.start(id);
-            return new RunDecision(new Attempt(task, lease, startedAt), null);
+            return new RunDecision(new Attempt(task, lease, startedAt, memory), null);
         });
         if (decision == null) {
             return;
@@ -436,7 +453,7 @@ public class GenerationTaskCoordinator {
     private void generate(Attempt attempt) {
         GenerationTask task = attempt.task();
         Lease lease = attempt.lease();
-        var result = new GenerationOutput(lease, attempt.startedAt());
+        var result = new GenerationOutput(attempt);
         var run = new ActiveRun();
         activeRuns.put(task.id(), run);
         var watcher = workers.submit(() -> watchCancellation(task.id(), run));
@@ -446,7 +463,7 @@ public class GenerationTaskCoordinator {
                 if (prepared && !store.cancelRequested(task.id()) && events.renew(lease)) {
                     agent.generate(new GenerationRequest(Long.toString(task.appId()), Long.toString(task.userId()),
                             task.id().toString(), task.codeGenType(), task.message(), task.imageAttachments(),
-                            lease.token()), run, result::accept);
+                            lease.token(), attempt.memory()), run, result::accept);
                 }
             } catch (UncheckedIOException error) {
                 log.warn("准备临时目录失败，taskId={}", task.id(), error.getCause());
@@ -526,23 +543,29 @@ public class GenerationTaskCoordinator {
             return null;
         }
         Boolean hadCurrent = null;
+        boolean chatOnly = false;
         List<ImageAssetReservation> manifest = List.of();
         if (candidate.success()) {
             try {
-                if (CodeGenTypeEnum.VUE_PROJECT.getValue().equals(task.codeGenType())
-                        && (candidate.result().buildResult() == null
-                            || !candidate.result().buildResult().path("success").asBoolean())) {
-                    throw new IOException("Vue 任务缺少成功的构建结果");
+                chatOnly = output.chatOnly && task.imageAssetReservations().isEmpty() && workspace.unchanged(task);
+                if (!chatOnly) {
+                    if (CodeGenTypeEnum.VUE_PROJECT.getValue().equals(task.codeGenType())
+                            && (candidate.result().buildResult() == null
+                                || !candidate.result().buildResult().path("success").asBoolean())) {
+                        throw new IOException("Vue 任务缺少成功的构建结果");
+                    }
+                    hadCurrent = workspace.verifyCandidate(task);
+                    manifest = publishManifest(task);
                 }
-                hadCurrent = workspace.verifyCandidate(task);
-                manifest = publishManifest(task);
             } catch (IOException error) {
                 log.warn("生成产物验收失败，taskId={}", task.id(), error);
                 candidate = reject(candidate.result(), "INVALID_ARTIFACT", "生成结果未通过工作区验收");
             }
         }
         if (events.renew(lease)) {
-            persistCandidate(session, task, candidate, hadCurrent, manifest);
+            var changes = candidate.success() ? output.memoryChanges(task.memoryStages()) : List.<Change>of();
+            session.prepareCommit(task.id(), encode(candidate.result()), candidate.code(), candidate.message(),
+                    hadCurrent, manifest, chatOnly, changes);
             return finishCommit(session, session.byId(task.id()), lease);
         }
         return null;
@@ -560,8 +583,9 @@ public class GenerationTaskCoordinator {
             return task;
         }
         if (task.commitPayload() == null) {
-            CommitResult result = cancellationResult(session, task, output);
-            session.prepareCancel(task.id(), encode(result));
+            var outcomes = session.discardedMemory(task);
+            CommitResult result = withMemoryOutcome(task, cancellationResult(session, task, output), outcomes);
+            session.prepareCancel(task.id(), encode(result), outcomes);
             task = session.byId(task.id());
         }
         commitHistory(task, decode(task.commitPayload()));
@@ -581,6 +605,57 @@ public class GenerationTaskCoordinator {
                 build == null ? process.buildResult : build, process.finish("cancelled"));
     }
 
+    private CommitResult withMemoryOutcome(GenerationTask task, CommitResult result, Map<Region, Outcome> outcomes) {
+        if (outcomes.isEmpty()) {
+            return result;
+        }
+        ObjectNode record = result.processRecord() instanceof ObjectNode process
+                ? process.deepCopy() : new ProcessSnapshot(Instant.now()).finish(result.status());
+        JsonNode originalItems = record.path("items");
+        var items = record.putArray("items");
+        var stages = task.memoryStages();
+        int existingLimit = MAX_PROCESS_ITEMS - Math.min(MAX_PROCESS_ITEMS, stages.size());
+        for (var item : originalItems) {
+            if (items.size() == existingLimit) {
+                break;
+            }
+            if (!"agentMemory".equals(item.path("toolName").asText())) {
+                items.add(item);
+            }
+        }
+        for (int i = Math.max(0, stages.size() - MAX_PROCESS_ITEMS); i < stages.size(); i++) {
+            Stage stage = stages.get(i);
+            Outcome outcome = outcomes.get(stage.region());
+            items.add(memoryStep(stage, memoryOutcomeText(outcome)).put("id", memoryItemId(i + 1)).put("kind", "tool")
+                    .put("status", outcome == Outcome.SAVED ? "completed" : "failed"));
+        }
+
+        String summary = outcomes.entrySet().stream().map(entry -> {
+            String operations = stages.stream().filter(stage -> stage.region() == entry.getKey())
+                    .map(stage -> stage.operation().label()).distinct().collect(Collectors.joining("、"));
+            return entry.getKey().label() + "（" + operations + "）" + memoryOutcomeText(entry.getValue()) + "。";
+        }).collect(Collectors.joining("\n"));
+        String content = result.content().isBlank() ? summary : result.content() + "\n\n" + summary;
+        return new CommitResult(result.taskId(), result.status(), content, result.buildResult(), record);
+    }
+
+    private ObjectNode memoryStep(Stage stage, String message) {
+        return mapper.createObjectNode().put("toolName", "agentMemory").put("target", stage.region().wireValue())
+                .put("label", stage.region().label()).put("summary", stage.operation().label() + " · " + message);
+    }
+
+    private static String memoryItemId(int sequence) {
+        return "agent-memory-" + sequence;
+    }
+
+    private static String memoryOutcomeText(Outcome outcome) {
+        return switch (outcome) {
+            case SAVED -> "已保存";
+            case CONFLICT -> "有版本冲突，已保留较新的记忆";
+            case DISCARDED -> "已丢弃";
+        };
+    }
+
     private void publishTerminal(GenerationTask task, boolean stopped) {
         // 交付锁释放后才发出终态，收到 done 的页面此时可以读取新预览。
         events.release(task.appId(), task.id());
@@ -588,6 +663,9 @@ public class GenerationTaskCoordinator {
         var payload = mapper.createObjectNode().put("taskId", task.id().toString()).put("status", result.status());
         payload.set("processRecord", result.processRecord());
         payload.set("buildResult", result.buildResult());
+        if (task.memoryMode() != Mode.LEGACY) {
+            payload.put("content", result.content());
+        }
         if (task.status() == Status.FAILED) {
             payload.put("code", task.failureCode()).put("message", task.failureMessage());
         }
@@ -597,15 +675,9 @@ public class GenerationTaskCoordinator {
         }
     }
 
-    private void persistCandidate(GenerationTaskStore.Session session, GenerationTask task,
-                                  Candidate candidate, Boolean hadCurrent) {
-        persistCandidate(session, task, candidate, hadCurrent, List.of());
-    }
-
-    private void persistCandidate(GenerationTaskStore.Session session, GenerationTask task,
-                                  Candidate candidate, Boolean hadCurrent, List<ImageAssetReservation> manifest) {
-        session.prepareCommit(task.id(), encode(candidate.result()), candidate.code(), candidate.message(), hadCurrent,
-                manifest);
+    private void persistCandidate(GenerationTaskStore.Session session, GenerationTask task, Candidate candidate) {
+        session.prepareCommit(task.id(), encode(candidate.result()), candidate.code(), candidate.message(), null,
+                List.of(), false, List.of());
     }
 
     private List<ImageAssetReservation> publishManifest(GenerationTask task) throws IOException {
@@ -626,7 +698,7 @@ public class GenerationTaskCoordinator {
         events.append(lease, "status", Map.of("taskId", task.id().toString(), "phase", "committing",
                 "message", "正在提交生成结果"), false);
         try {
-            if (success && !workspace.exchange(task, session)) {
+            if (success && !task.chatOnly() && !workspace.exchange(task, session)) {
                 Candidate failed = reject(result, "WORKSPACE_DELIVERY_FAILED", "生成目录切换失败");
                 session.restore(task.id(), encode(failed.result()), failed.code(), failed.message());
                 task = session.byId(task.id());
@@ -639,8 +711,15 @@ public class GenerationTaskCoordinator {
         } catch (IOException error) {
             throw new IllegalStateException("交付目录状态等待恢复，taskId=" + task.id(), error);
         }
-        if (success) {
+        if (success && !task.chatOnly()) {
             publishImages(session, task);
+        }
+        if (task.memoryMode() != Mode.LEGACY && !task.memorySettled()) {
+            GenerationTask pending = task;
+            CommitResult provisional = result;
+            session.settleMemory(task, success, outcomes -> encode(withMemoryOutcome(pending, provisional, outcomes)));
+            task = session.byId(task.id());
+            result = decode(task.commitPayload());
         }
         if (!task.resultCommitted()) {
             commitHistory(task, result);
@@ -786,7 +865,7 @@ public class GenerationTaskCoordinator {
     private record RunDecision(Attempt attempt, GenerationTask settlement) {
     }
 
-    private record Attempt(GenerationTask task, Lease lease, Instant startedAt) {
+    private record Attempt(GenerationTask task, Lease lease, Instant startedAt, Snapshot memory) {
     }
 
     private record Candidate(CommitResult result, String code, String message) {
@@ -799,14 +878,19 @@ public class GenerationTaskCoordinator {
         private final UUID id;
         private final Lease lease;
         private final ProcessSnapshot process;
+        private final Snapshot memory;
         private final StringBuilder content = new StringBuilder();
         private Candidate candidate;
         private CommitResult cancelled;
 
-        GenerationOutput(Lease lease, Instant startedAt) {
-            this.id = lease.taskId();
-            this.lease = lease;
-            this.process = new ProcessSnapshot(startedAt);
+        private boolean chatOnly;
+        private JsonNode memoryChanges;
+
+        GenerationOutput(Attempt attempt) {
+            this.id = attempt.task().id();
+            this.lease = attempt.lease();
+            this.process = new ProcessSnapshot(attempt.startedAt());
+            this.memory = attempt.memory();
         }
 
         void accept(PythonAgentClient.GenerationEvent event) {
@@ -830,6 +914,7 @@ public class GenerationTaskCoordinator {
                     String phase = data.path("phase").asText(attempt <= 1 ? "building" : "repairing");
                     status(phase, data, "itemId", "attempt", "label", "status", "summary", "message", "buildResult");
                 }
+                case "memory-staged" -> stageMemory(data);
                 case "cancelled" -> {
                     JsonNode authoritative = data.get("processRecord");
                     JsonNode cancelledProcess = authoritative instanceof ObjectNode record
@@ -842,6 +927,11 @@ public class GenerationTaskCoordinator {
                     build = build.isObject() ? build : null;
                     String full = data.path("content").asText(content.toString());
                     boolean success = event.type().equals("completed");
+                    chatOnly = success && memory != null && data.path("chatOnly").isBoolean()
+                            && data.path("chatOnly").booleanValue();
+                    if (success && memory != null && memory.mode() == Mode.ENABLED) {
+                        memoryChanges = data.get("memoryChanges");
+                    }
                     String outcome = success ? "success" : "failed";
                     JsonNode authoritative = data.get("processRecord");
                     if (authoritative == null || authoritative.isNull()) {
@@ -854,6 +944,71 @@ public class GenerationTaskCoordinator {
                 }
                 default -> log.debug("忽略未知 Python 事件，taskId={} type={}", id, event.type());
             }
+        }
+
+        private void stageMemory(JsonNode data) {
+            if (memory == null || memory.mode() != Mode.ENABLED || !data.isObject() || data.size() != 2
+                    || !data.path("region").isTextual() || !data.path("operation").isTextual()) {
+                return;
+            }
+            Stage stage;
+            try {
+                stage = mapper.treeToValue(data, Stage.class);
+            } catch (JsonProcessingException error) {
+                return;
+            }
+            if (stage.region() == null || stage.operation() == null) {
+                return;
+            }
+            store.ownDelivery(lease.appId(), session -> {
+                var task = session.byId(id);
+                if (task.status() != Status.RUNNING || task.cancelRequestedAt() != null) {
+                    return;
+                }
+                if (!events.renew(lease)) {
+                    throw new LostLease();
+                }
+                int sequence = session.appendMemoryStage(id, stage);
+                emit("status", memoryStep(stage, "已暂存，等待结算").put("taskId", id.toString())
+                        .put("phase", "tool_running").put("itemId", memoryItemId(sequence)));
+            });
+        }
+
+        private List<Change> memoryChanges(List<Stage> stages) {
+            if (memoryChanges == null || !memoryChanges.isArray() || stages.isEmpty()) {
+                return List.of();
+            }
+            var stagedRegions = EnumSet.noneOf(Region.class);
+            stages.forEach(stage -> stagedRegions.add(stage.region()));
+            var received = EnumSet.noneOf(Region.class);
+            var changes = new EnumMap<Region, Change>(Region.class);
+            for (JsonNode value : memoryChanges) {
+                var regionId = value.path("region");
+                if (!regionId.isTextual()) {
+                    continue;
+                }
+                Region region;
+                try {
+                    region = mapper.treeToValue(regionId, Region.class);
+                } catch (JsonProcessingException error) {
+                    continue;
+                }
+                if (region == null || !stagedRegions.contains(region)) {
+                    continue;
+                }
+                if (!received.add(region)) {
+                    changes.remove(region);
+                    continue;
+                }
+                JsonNode version = value.path("version");
+                String text = value.path("text").textValue();
+                var original = memory.document(region);
+                if (version.isIntegralNumber() && original.version().equals(version.bigIntegerValue())
+                        && Document.validText(text) && !original.text().equals(text)) {
+                    changes.put(region, new Change(region, original.version(), text));
+                }
+            }
+            return List.copyOf(changes.values());
         }
 
         private void status(String phase, JsonNode data, String... fields) {
@@ -889,7 +1044,7 @@ public class GenerationTaskCoordinator {
                 case "building", "repairing" -> "build";
                 default -> null;
             };
-            if (kind == null) {
+            if (kind == null || "agentMemory".equals(data.path("toolName").asText())) {
                 return;
             }
             if (kind.equals("build") && data.path("buildResult").isObject()) {
@@ -929,7 +1084,7 @@ public class GenerationTaskCoordinator {
             limitText(item, "summary", MAX_SUMMARY_CODE_POINTS);
         }
 
-        JsonNode finish(String outcome) {
+        ObjectNode finish(String outcome) {
             var process = mapper.createObjectNode().put("version", 1).put("startedAt", startedAt.toString());
             var steps = process.putArray("items");
             for (ObjectNode item : items.values()) {
