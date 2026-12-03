@@ -1,58 +1,62 @@
 <template>
   <section class="paimeng-panel profile-panel" aria-labelledby="change-password-title">
     <h2 id="change-password-title" class="paimeng-panel-title">修改密码</h2>
-    <p id="change-password-note" class="password-note">修改成功后，所有设备都需要重新登录。</p>
-
-    <a-form
-      name="change-password"
-      class="paimeng-form"
-      layout="vertical"
-      :model="form"
-      :disabled="disabled || submitting"
-      aria-describedby="change-password-note"
-      @finish="submit"
-      @finish-failed="focusFirstError"
-    >
-      <a-form-item
-        v-for="field in fields"
-        :key="field.name"
-        :name="field.name"
-        :label="field.label"
-        :rules="field.rules"
-        :dependencies="field.dependencies"
+    <div class="password-grid">
+      <a-form
+        name="change-password"
+        class="paimeng-form"
+        layout="vertical"
+        :model="form"
+        :disabled="disabled || submitting"
+        aria-describedby="change-password-note"
+        @finish="submit"
+        @finish-failed="focusFirstError"
       >
-        <a-input
-          v-model:value="form[field.name]"
-          :type="visible[field.name] ? 'text' : 'password'"
-          :autocomplete="field.autocomplete"
-          @update:value="submitError = ''"
+        <a-form-item
+          v-for="field in fields"
+          :key="field.name"
+          :name="field.name"
+          :label="field.label"
+          :rules="field.rules"
+          :dependencies="field.dependencies"
         >
-          <template #suffix>
-            <button
-              class="paimeng-field-action"
-              type="button"
-              :disabled="disabled || submitting"
-              :aria-label="(visible[field.name] ? '隐藏' : '显示') + field.label"
-              @mousedown.prevent
-              @click="visible[field.name] = !visible[field.name]"
-            >
-              <EyeInvisibleOutlined v-if="visible[field.name]" aria-hidden="true" />
-              <EyeOutlined v-else aria-hidden="true" />
-            </button>
-          </template>
-        </a-input>
-      </a-form-item>
+          <a-input
+            v-model:value="form[field.name]"
+            :type="visible[field.name] ? 'text' : 'password'"
+            :autocomplete="field.autocomplete"
+            @update:value="submitError = ''"
+          >
+            <template #suffix>
+              <button
+                class="paimeng-field-action"
+                type="button"
+                :disabled="disabled || submitting"
+                :aria-label="(visible[field.name] ? '隐藏' : '显示') + field.label"
+                @mousedown.prevent
+                @click="visible[field.name] = !visible[field.name]"
+              >
+                <EyeInvisibleOutlined v-if="visible[field.name]" aria-hidden="true" />
+                <EyeOutlined v-else aria-hidden="true" />
+              </button>
+            </template>
+          </a-input>
+        </a-form-item>
 
-      <p v-if="submitError" class="paimeng-form-error" role="alert">{{ submitError }}</p>
-      <a-button
-        type="primary"
-        class="paimeng-button-primary"
-        html-type="submit"
-        :loading="submitting"
-      >
-        修改密码
-      </a-button>
-    </a-form>
+        <p v-if="submitError" class="paimeng-form-error" role="alert">{{ submitError }}</p>
+        <a-button
+          type="primary"
+          class="paimeng-button-primary"
+          html-type="submit"
+          :loading="submitting"
+        >
+          修改密码
+        </a-button>
+      </a-form>
+      <aside class="security-note" aria-labelledby="profile-security-title">
+        <h3 id="profile-security-title">安全提示</h3>
+        <p id="change-password-note">修改成功后，所有设备都需要重新登录。</p>
+      </aside>
+    </div>
   </section>
 </template>
 
@@ -155,9 +159,39 @@ async function submit() {
 </script>
 
 <style scoped>
-.password-note {
-  margin: -8px 0 18px;
+.password-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
+  gap: 24px;
+}
+
+.security-note {
+  align-self: start;
+  padding: 16px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--paper);
+}
+
+.security-note h3 {
+  margin: 0 0 8px;
+  font-size: 14px;
+}
+
+.security-note p {
+  margin: 0;
   color: var(--muted);
   font-size: 13px;
+}
+
+@media (max-width: 700px) {
+  .password-grid {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 16px;
+  }
+
+  .security-note {
+    grid-row: 1;
+  }
 }
 </style>

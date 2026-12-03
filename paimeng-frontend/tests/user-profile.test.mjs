@@ -200,6 +200,7 @@ test('裁剪取消保留旧选择，保存失败可重试同一裁剪成品，�
       '@/utils/profileName': names,
       './AvatarCropModal.vue': {},
       './ChangePasswordForm.vue': {},
+      './ProfileMemorySection.vue': {},
     },
     {
       URL: {
@@ -302,5 +303,72 @@ test('改密失败保留当前会话，成功清空会话和字段后跳转登�
   await bindings.submit()
   assert.deepEqual(paths, ['/user/login'])
   assert.deepEqual(bindings.form, { currentPassword: '', newPassword: '', confirmPassword: '' })
+  unmount()
+})
+
+test('记忆编辑遇到业务或网络失败保留草稿，覆盖保存不影响另一段编辑', async () => {
+  const calls = []
+  const warnings = []
+  let response = { code: 50001, message: '正在停写维护' }
+  const component = load(
+    'pages/user/ProfileMemorySection.vue',
+    {
+      'ant-design-vue': { message: { success() {}, warning: (value) => warnings.push(value) } },
+      '@/api/userProfile': {
+        async getProfileMemory() {
+          return {
+            data: {
+              code: 0,
+              data: {
+                userPreference: { text: '旧偏好', version: '9007199254740993' },
+                userPortrait: { text: '旧画像', version: '1' },
+              },
+            },
+          }
+        },
+        async saveProfileMemory(...args) {
+          calls.push(args)
+          if (response instanceof Error) throw response
+          return { data: response }
+        },
+        profileRequestError: (_, fallback) => fallback,
+      },
+    },
+    { document: { getElementById: () => null } },
+  ).default
+  const { bindings, unmount } = mountComponent(component)
+  await Promise.resolve()
+  assert.equal(bindings.loading, false)
+  const { state } = bindings
+  const preference = state.userPreference
+  const portrait = state.userPortrait
+  await bindings.startEdit('userPreference')
+  await bindings.startEdit('userPortrait')
+  preference.draft = '新偏好'
+  portrait.draft = '未提交画像'
+  await bindings.saveDraft('userPreference')
+  assert.equal(preference.draft, '新偏好')
+  assert.equal(preference.error, '正在停写维护')
+  assert.equal(preference.document.text, '旧偏好')
+
+  response = new Error('network')
+  await bindings.saveDraft('userPreference')
+  assert.equal(preference.draft, '新偏好')
+  assert.match(preference.error, /检查网络/)
+
+  preference.draft = '测'.repeat(1366)
+  await bindings.saveDraft('userPreference')
+  assert.equal(calls.length, 2)
+  assert.match(bindings.counter(preference.draft), /超出上限/)
+  assert.match(bindings.counter('\u00a0\u0085\t'), /清空/)
+
+  preference.draft = '新偏好'
+  response = { code: 0, data: { text: '新偏好', version: '9007199254740995', overwritten: true } }
+  await bindings.saveDraft('userPreference')
+  assert.deepEqual(calls.at(-1), ['userPreference', '新偏好', '9007199254740993'])
+  assert.equal(preference.draft, null)
+  assert.deepEqual(preference.document, { text: '新偏好', version: '9007199254740995' })
+  assert.equal(portrait.draft, '未提交画像')
+  assert.match(warnings[0], /覆盖/)
   unmount()
 })

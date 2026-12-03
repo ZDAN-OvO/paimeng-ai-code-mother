@@ -75,6 +75,69 @@ class UserProfilePersistenceTest {
     }
 
     @Test
+    void savesAndClearsOnlyTheRequestedRegionForTheRequestedUser() {
+        long otherId = ThreadLocalRandom.current().nextLong(1, Long.MAX_VALUE);
+        String otherAccount = "profile-fixture-" + UUID.randomUUID();
+        jdbc.update("""
+                INSERT INTO public."user" (id, "userAccount", "userPassword") VALUES (?, ?, 'fixture-hash')
+                """, otherId, otherAccount);
+        try {
+            var memory = new UserProfileMemoryService(dataSource);
+            var empty = new UserProfileMemoryService.Document("", "0");
+            assertThat(memory.read(userId)).isEqualTo(new UserProfileMemoryService.Memories(empty, empty));
+
+            String limit = "测".repeat(1365) + "a";
+            assertThat(memory.save(userId, "userPreference", limit, "0"))
+                    .isEqualTo(new UserProfileMemoryService.SavedMemory(limit, "1", false));
+            String portrait = " 内容保留\n第二行 ";
+            assertThat(memory.save(userId, "userPortrait", portrait, "0"))
+                    .isEqualTo(new UserProfileMemoryService.SavedMemory(portrait, "1", false));
+            assertThat(memory.save(otherId, "userPreference", "另一位用户", "0").version()).isEqualTo("1");
+            assertThat(memory.save(userId, "userPreference", "\u00a0\u0085\t", "1"))
+                    .isEqualTo(new UserProfileMemoryService.SavedMemory("", "2", false));
+
+            var first = memory.read(userId);
+            assertThat(first.userPreference()).isEqualTo(new UserProfileMemoryService.Document("", "2"));
+            assertThat(first.userPortrait()).isEqualTo(new UserProfileMemoryService.Document(portrait, "1"));
+            assertThat(memory.read(otherId)).isEqualTo(new UserProfileMemoryService.Memories(
+                    new UserProfileMemoryService.Document("另一位用户", "1"), empty));
+        } finally {
+            jdbc.update("DELETE FROM public.\"user\" WHERE id = ? AND \"userAccount\" = ?", otherId, otherAccount);
+        }
+    }
+
+    @Test
+    void rejectsInvalidMemoryWithoutChangingStoredTextOrVersion() {
+        var memory = new UserProfileMemoryService(dataSource);
+        memory.save(userId, "userPreference", "已有", "0");
+        var before = memory.read(userId);
+        assertInvalidMemory(() -> memory.save(userId, "app", "文本", "1"));
+        assertInvalidMemory(() -> memory.save(userId, "userPreference", null, "1"));
+        assertInvalidMemory(() -> memory.save(userId, "userPreference", "测".repeat(1365) + "ab", "1"));
+        assertInvalidMemory(() -> memory.save(userId, "userPreference", "带空字符" + (char) 0, "1"));
+        assertInvalidMemory(() -> memory.save(userId, "userPreference", "文本", null));
+        assertInvalidMemory(() -> memory.save(userId, "userPreference", "文本", "2"));
+        assertInvalidMemory(() -> memory.save(userId, "userPreference", "文本", "-1"));
+        assertInvalidMemory(() -> memory.save(userId, "userPreference", "文本", "9223372036854775808"));
+        assertThat(memory.read(userId)).isEqualTo(before);
+
+        jdbc.update("""
+                UPDATE public."user" SET "agUserPreferenceVersion" = 9223372036854775807 WHERE id = ?
+                """, userId);
+        assertThatThrownBy(() -> memory.save(userId, "userPreference", "文本", "9223372036854775807"))
+                .isInstanceOfSatisfying(BusinessException.class,
+                        error -> assertThat(error.getCode()).isEqualTo(ErrorCode.OPERATION_ERROR.getCode()));
+        assertThat(memory.read(userId).userPreference())
+                .isEqualTo(new UserProfileMemoryService.Document("已有", "9223372036854775807"));
+    }
+
+    private static void assertInvalidMemory(Runnable save) {
+        assertThatThrownBy(save::run)
+                .isInstanceOfSatisfying(BusinessException.class,
+                        error -> assertThat(error.getCode()).isEqualTo(ErrorCode.PARAMS_ERROR.getCode()));
+    }
+
+    @Test
     void keepPreservesLegacyAvatarAndDefaultWritesNull() {
         var kept = profiles.save(userId, "  新昵称　", "KEEP", null);
         assertThat(kept.getId()).isEqualTo(userId);
