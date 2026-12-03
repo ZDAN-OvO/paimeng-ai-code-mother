@@ -33,6 +33,7 @@ def postgres_schemas():
                 "02_init_python_history_db.sql",
                 "04_python_generation_history.sql",
                 "05_python_process_and_attachments.sql",
+                "09_python_session_summary.sql",
             ):
                 ddl = (SQL_ROOT / filename).read_text(encoding="utf-8")
                 admin.execute(ddl)

@@ -58,6 +58,10 @@ public class PythonAgentClient {
         this.sensitiveImages = new SensitiveImageReferences(images.privateBucket());
     }
 
+    public AgentMemory.Mode memoryMode() {
+        return properties.memoryMode();
+    }
+
     public String route(String initPrompt) {
         return json("routing/code-gen-type", "POST", Map.of("initPrompt", initPrompt), JsonNode.class)
                 .path("codeGenType").asText();
@@ -347,9 +351,15 @@ public class PythonAgentClient {
 
     @JsonInclude(JsonInclude.Include.NON_EMPTY)
     public record GenerationRequest(String appId, String userId, String taskId, String codeGenType, String message,
-                                    List<ChatImageVO> attachments, String executionToken) {
+                                    List<ChatImageVO> attachments, String executionToken,
+                                    AgentMemory.Snapshot memory) {
+        public GenerationRequest(String appId, String userId, String taskId, String codeGenType, String message,
+                                 List<ChatImageVO> attachments, String executionToken) {
+            this(appId, userId, taskId, codeGenType, message, attachments, executionToken, null);
+        }
+
         public GenerationRequest(String appId, String userId, String taskId, String codeGenType, String message) {
-            this(appId, userId, taskId, codeGenType, message, List.of(), null);
+            this(appId, userId, taskId, codeGenType, message, List.of(), null, null);
         }
     }
 

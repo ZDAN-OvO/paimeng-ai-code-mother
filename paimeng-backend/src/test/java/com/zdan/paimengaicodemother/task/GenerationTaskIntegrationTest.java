@@ -6,6 +6,11 @@ import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import com.zaxxer.hikari.HikariConfig;
 import com.zaxxer.hikari.HikariDataSource;
+import com.zdan.paimengaicodemother.agent.AgentMemory.Change;
+import com.zdan.paimengaicodemother.agent.AgentMemory.Mode;
+import com.zdan.paimengaicodemother.agent.AgentMemory.Operation;
+import com.zdan.paimengaicodemother.agent.AgentMemory.Region;
+import com.zdan.paimengaicodemother.agent.AgentMemory.Stage;
 import com.zdan.paimengaicodemother.agent.AgentServiceProperties;
 import com.zdan.paimengaicodemother.agent.PythonAgentClient;
 import com.zdan.paimengaicodemother.config.JsonConfig;
@@ -38,6 +43,7 @@ import com.zdan.paimengaicodemother.service.UserService;
 import io.lettuce.core.RedisURI;
 import java.io.IOException;
 import java.io.Serializable;
+import java.math.BigInteger;
 import java.net.InetSocketAddress;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
@@ -144,6 +150,7 @@ class GenerationTaskIntegrationTest {
     private final Map<String, JsonNode> registeredAttachments = new ConcurrentHashMap<>();
     private final Map<String, String> registered = new ConcurrentHashMap<>();
     private final Map<String, JsonNode> committed = new ConcurrentHashMap<>();
+    private final AtomicReference<Mode> memoryMode = new AtomicReference<>(Mode.LEGACY);
     private final AtomicReference<RunScript> runScript = new AtomicReference<>(this::completeNormally);
     private final List<GenerationTaskCoordinator> coordinators = new ArrayList<>();
     private final CosManager cos = mock(CosManager.class);
@@ -213,6 +220,11 @@ class GenerationTaskIntegrationTest {
         server.start();
         agent = new PythonAgentClient(new AgentServiceProperties(URI.create("http://127.0.0.1:"
                 + server.getAddress().getPort()), "test-token"), mapper) {
+            @Override
+            public Mode memoryMode() {
+                return memoryMode.get();
+            }
+
             @Override
             public void generate(GenerationRequest request, ActiveRun run, Consumer<GenerationEvent> output) {
                 try {
@@ -1093,6 +1105,7 @@ class GenerationTaskIntegrationTest {
                 jdbc.update("DELETE FROM user_image_attachment WHERE user_id = ?", user);
                 jdbc.update("DELETE FROM generation_history_deletion WHERE app_id IN (?, ?)", app, app + 1);
                 jdbc.update("DELETE FROM app WHERE \"userId\" = ?", user);
+                jdbc.update("DELETE FROM public.\"user\" WHERE id = ?", user);
             }
             db.close();
         }
@@ -1848,11 +1861,15 @@ class GenerationTaskIntegrationTest {
     }
 
     private GenerationTask seedTask(List<Long> images, String requestId) {
+        return seedTask(images, requestId, Mode.LEGACY);
+    }
+
+    private GenerationTask seedTask(List<Long> images, String requestId, Mode mode) {
         UUID id = UUID.randomUUID();
         var task = new GenerationTask(id, app, user, requestId, "html", "原始用户消息", GenerationTask.Status.RUNNING,
                 null, null, null, null, manager.paths(app, "html", id), null, false, false);
         store.admission(app, session -> {
-            session.create(task, images, () -> { });
+            session.create(task, images, () -> { }, mode);
             return null;
         });
         return task;
@@ -1889,6 +1906,330 @@ class GenerationTaskIntegrationTest {
 
     private String barrierCommand(String... arguments) {
         return redis.execute(barrierScript, List.of(prefix + "barrier:writes"), (Object[]) arguments);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void memoryChatSkipsDeliveryOnEmptyAndVueWorkspaces(boolean vue) throws Exception {
+        addMemoryUser();
+        memoryMode.set(Mode.ENABLED);
+        Path current = workspace.getCodeOutputRootDir().resolve((vue ? "vue_project_" : "html_") + app);
+        if (vue) {
+            jdbc.update("UPDATE app SET \"codeGenType\" = 'vue_project' WHERE id = ?", app);
+            Files.createDirectories(current.resolve("dist"));
+            Files.createDirectories(current.resolve("node_modules"));
+            Files.writeString(current.resolve("dist/index.html"), OLD);
+            Files.writeString(current.resolve("node_modules/dependency"), "已有依赖");
+        }
+        var posted = new AtomicReference<JsonNode>();
+        runScript.set((exchange, body) -> {
+            posted.set(body);
+            startEvents(exchange);
+            send(exchange, "delta", Map.of("text", BODY));
+            send(exchange, "memory-staged", Map.of("region", "userPreference", "operation", "forget"));
+            send(exchange, "memory-staged", Map.of("region", "userPreference", "operation", "compress"));
+            send(exchange, "completed", Map.of("content", BODY, "chatOnly", true, "processRecord", process("success"),
+                    "memoryChanges", List.of(Map.of("region", "userPreference", "version", 0, "text", ""))));
+        });
+
+        var engine = coordinator(mock(GenerationRateLimitService.class));
+        UUID task = engine.submit(app, "忘记偏好", "memory-chat", user).taskId();
+        awaitTerminal(task);
+
+        assertThat(posted.get().path("memory")).isEqualTo(mapper.readTree("""
+                {"mode":"enabled","app":{"text":"","version":0},"userPreference":{"text":"初始偏好","version":0},
+                "userPortrait":{"text":"","version":0}}
+                """));
+        assertThat(store.byId(task).status()).isEqualTo(GenerationTask.Status.SUCCEEDED);
+        assertThat(store.byId(task).chatOnly()).isTrue();
+        assertThat(verificationRequests.get()).isZero();
+        if (vue) {
+            assertThat(current.resolve("dist/index.html")).hasContent(OLD);
+            assertThat(current.resolve("node_modules/dependency")).hasContent("已有依赖");
+        } else {
+            assertThat(current).doesNotExist();
+        }
+        assertThat(preference()).isEmpty();
+        assertThat(preferenceVersion()).isEqualTo(1);
+        assertThat(memoryOutcomes(task).path("userPreference").asText()).isEqualTo("saved");
+        var history = committed.get(task.toString());
+        assertThat(history.path("content").asText()).contains("个人偏好（忘记、压缩）已保存");
+        assertThat(history.at("/processRecord/items/1/summary").asText()).contains("忘记", "已保存");
+        assertThat(history.at("/processRecord/items/2/summary").asText()).contains("压缩", "已保存");
+        assertTerminalMatchesCommit(task, "done");
+    }
+
+    @Test
+    void concurrentAppsSettleUserRegionsIndependentlyAndKeepSiteDelivery() throws Exception {
+        addMemoryUser();
+        addApp(app + 1);
+        memoryMode.set(Mode.ENABLED);
+        var snapshots = new ConcurrentHashMap<String, JsonNode>();
+        var bothRunning = new CountDownLatch(2);
+        var firstMayCommit = new CountDownLatch(1);
+        var secondMayCommit = new CountDownLatch(1);
+        runScript.set((exchange, body) -> {
+            String appId = body.path("appId").asText();
+            boolean first = appId.equals(Long.toString(app));
+            snapshots.put(appId, body.path("memory"));
+            startEvents(exchange);
+            send(exchange, "memory-staged", Map.of("region", "userPreference", "operation", "correct"));
+            bothRunning.countDown();
+            if (first) {
+                waitFor(firstMayCommit);
+                send(exchange, "completed", Map.of("content", BODY, "chatOnly", true, "memoryChanges",
+                        List.of(Map.of("region", "userPreference", "version", 0, "text", "应用一偏好"))));
+            } else {
+                waitFor(secondMayCommit);
+                Files.writeString(staging(body).resolve("index.html"), NEW);
+                send(exchange, "memory-staged", Map.of("region", "userPortrait", "operation", "add"));
+                send(exchange, "completed", Map.of("content", BODY, "memoryChanges", List.of(
+                        Map.of("region", "userPreference", "version", 0, "text", "应用二偏好"),
+                        Map.of("region", "userPortrait", "version", 0, "text", "跨应用画像"))));
+            }
+        });
+        var engine = coordinator(mock(GenerationRateLimitService.class));
+        var first = engine.submit(app, "更新偏好", "memory-first-app", user).taskId();
+        var second = engine.submit(app + 1, "改站和更新记忆", "memory-second-app", user).taskId();
+        try {
+            assertThat(bothRunning.await(10, TimeUnit.SECONDS)).isTrue();
+            assertThat(snapshots.get(Long.toString(app)).path("userPreference"))
+                    .isEqualTo(snapshots.get(Long.toString(app + 1)).path("userPreference"));
+            firstMayCommit.countDown();
+            awaitTerminal(first);
+            secondMayCommit.countDown();
+            awaitTerminal(second);
+        } finally {
+            firstMayCommit.countDown();
+            secondMayCommit.countDown();
+        }
+        assertThat(preference()).isEqualTo("应用一偏好");
+        assertThat(preferenceVersion()).isEqualTo(1);
+        assertThat(jdbc.queryForObject("""
+                SELECT "agUserPortrait" FROM public."user" WHERE id = ? AND "agUserPortraitVersion" = 1
+                """, String.class, user)).isEqualTo("跨应用画像");
+        assertThat(memoryOutcomes(first)).isEqualTo(mapper.readTree("{\"userPreference\":\"saved\"}"));
+        assertThat(memoryOutcomes(second)).isEqualTo(mapper.readTree(
+                "{\"userPreference\":\"conflict\",\"userPortrait\":\"saved\"}"));
+        assertThat(store.byId(second).paths().current().resolve("index.html")).hasContent(NEW);
+        assertThat(committed.get(second.toString()).path("content").asText())
+                .contains("个人偏好（更正）有版本冲突", "用户画像（新增）已保存")
+                .doesNotContain("应用二偏好", "跨应用画像");
+        assertTerminalMatchesCommit(second, "done");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"python", "build", "delivery"})
+    void generationAndDeliveryFailuresDiscardMemory(String failure) throws Exception {
+        addMemoryUser();
+        memoryMode.set(Mode.ENABLED);
+        if (failure.equals("build")) {
+            jdbc.update("UPDATE app SET \"codeGenType\" = 'vue_project' WHERE id = ?", app);
+        }
+        if (failure.equals("delivery")) {
+            manager.failDelivery = true;
+            Path current = workspace.getCodeOutputRootDir().resolve("html_" + app);
+            Files.createDirectories(current);
+            Files.writeString(current.resolve("index.html"), OLD);
+        }
+        runScript.set((exchange, body) -> {
+            startEvents(exchange);
+            send(exchange, "memory-staged", Map.of("region", "userPreference", "operation", "add"));
+            var change = List.of(Map.of("region", "userPreference", "version", 0, "text", "不可提交的候选"));
+            if (failure.equals("python")) {
+                send(exchange, "failed", Map.of("content", BODY, "memoryChanges", change,
+                        "processRecord", process("failed")));
+            } else {
+                Path stage = staging(body);
+                if (failure.equals("build")) {
+                    stage = Files.createDirectory(stage.resolve("dist"));
+                }
+                Files.writeString(stage.resolve("index.html"), NEW);
+                send(exchange, "completed", Map.of("content", BODY, "chatOnly", true, "memoryChanges", change,
+                        "processRecord", process("success")));
+            }
+        });
+        var engine = coordinator(mock(GenerationRateLimitService.class));
+        UUID task = engine.submit(app, "改站并记住", "memory-failure", user).taskId();
+        awaitTerminal(task);
+        assertThat(store.byId(task).status()).isEqualTo(GenerationTask.Status.FAILED);
+        assertThat(store.byId(task).failureCode()).isEqualTo(switch (failure) {
+            case "python" -> "GENERATION_FAILED";
+            case "build" -> "INVALID_ARTIFACT";
+            default -> "WORKSPACE_DELIVERY_FAILED";
+        });
+        assertThat(preference()).isEqualTo("初始偏好");
+        assertThat(preferenceVersion()).isZero();
+        if (failure.equals("delivery")) {
+            assertThat(store.byId(task).paths().current().resolve("index.html")).hasContent(OLD);
+        }
+        assertThat(memoryOutcomes(task).path("userPreference").asText()).isEqualTo("discarded");
+        assertThat(store.byId(task).commitPayload()).contains("已丢弃").doesNotContain("不可提交的候选");
+        assertTerminalMatchesCommit(task, "business-error");
+    }
+
+    @Test
+    void cancellingAfterPublishedMemoryStageReplaysDiscardedResult() throws Exception {
+        addMemoryUser();
+        memoryMode.set(Mode.ENABLED);
+        var release = new CountDownLatch(1);
+        runScript.set((exchange, body) -> {
+            startEvents(exchange);
+            send(exchange, "memory-staged", Map.of("region", "userPreference", "operation", "evict"));
+            waitFor(release);
+        });
+        var engine = coordinator(mock(GenerationRateLimitService.class));
+        UUID task = engine.submit(app, "更新偏好", "memory-cancel", user).taskId();
+        try {
+            await().atMost(WAIT).until(() -> events.available(task));
+            var stage = events.read(task, "0-0").getFirst().getValue();
+            assertThat(stage.get("event")).isEqualTo("status");
+            assertThat(mapper.readTree(stage.get("data")).path("toolName").asText()).isEqualTo("agentMemory");
+            assertThat(stage.get("data")).contains("淘汰", "已暂存").doesNotContain("初始偏好");
+            assertThat(store.byId(task).memoryStages()).hasSize(1);
+            engine.cancel(task, User.builder().id(user).userRole(UserConstant.DEFAULT_ROLE).build());
+        } finally {
+            release.countDown();
+        }
+        awaitTerminal(task);
+        assertThat(preferenceVersion()).isZero();
+        assertThat(memoryOutcomes(task).path("userPreference").asText()).isEqualTo("discarded");
+        assertThat(committed.get(task.toString()).path("content").asText())
+                .contains("已停止生成", "个人偏好（淘汰）已丢弃");
+        assertTerminalMatchesCommit(task, "cancelled");
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = CrashPoint.class, names = {"BEFORE_HISTORY", "AFTER_HISTORY"})
+    void enabledTaskReplaysItsFinalizedMemoryAfterSwitchingToReadOnly(CrashPoint point) throws Exception {
+        addMemoryUser();
+        var task = seedTask(List.of(), "memory-recovery", Mode.ENABLED);
+        memoryMode.set(Mode.READ_ONLY);
+        var posted = new AtomicReference<JsonNode>();
+        runScript.set((exchange, body) -> {
+            posted.set(body);
+            startEvents(exchange);
+            send(exchange, "memory-staged", Map.of("region", "userPreference", "operation", "merge"));
+            send(exchange, "completed", Map.of("content", BODY, "chatOnly", true, "memoryChanges",
+                    List.of(Map.of("region", "userPreference", "version", 0, "text", "更新偏好"))));
+        });
+        var original = coordinator(mock(GenerationRateLimitService.class));
+        crash.set(point);
+        assertThatThrownBy(() -> original.runOrRecover(task.id(), app)).isSameAs(CRASH);
+        original.shutdown();
+
+        var saved = store.byId(task.id());
+        assertThat(posted.get().at("/memory/mode").asText()).isEqualTo("enabled");
+        assertThat(saved.status()).isEqualTo(GenerationTask.Status.COMMITTING);
+        assertThat(saved.memorySettled()).isTrue();
+        assertThat(preference()).isEqualTo("更新偏好");
+        assertThat(preferenceVersion()).isEqualTo(1);
+        assertThat(jdbc.queryForObject("SELECT memory_changes FROM generation_task WHERE task_id = ?",
+                String.class, task.id())).isNull();
+
+        expireLease();
+        var recovered = coordinator(mock(GenerationRateLimitService.class));
+        recovered.runOrRecover(task.id(), app);
+        assertThat(store.byId(task.id()).commitPayload()).isEqualTo(saved.commitPayload());
+        assertThat(runs.get()).isEqualTo(1);
+        assertThat(preferenceVersion()).isEqualTo(1);
+        assertTerminalMatchesCommit(task.id(), "done");
+
+        UUID readOnly = recovered.submit(app, "看看偏好", "memory-read-only", user).taskId();
+        awaitTerminal(readOnly);
+        assertThat(posted.get().at("/memory/mode").asText()).isEqualTo("read-only");
+        assertThat(posted.get().at("/memory/userPreference/text").asText()).isEqualTo("更新偏好");
+        assertThat(posted.get().at("/memory/userPreference/version").isIntegralNumber()).isTrue();
+        assertThat(store.byId(readOnly).memoryStages()).isEmpty();
+        assertThat(memoryOutcomes(readOnly).isEmpty()).isTrue();
+        assertThat(preferenceVersion()).isEqualTo(1);
+        assertTerminalMatchesCommit(readOnly, "done");
+    }
+
+    @Test
+    void deletedOwnerCannotLoadOrCommitMemory() throws Exception {
+        addMemoryUser();
+        memoryMode.set(Mode.ENABLED);
+        var started = new CountDownLatch(1);
+        var finish = new CountDownLatch(1);
+        runScript.set((exchange, body) -> {
+            startEvents(exchange);
+            send(exchange, "memory-staged", Map.of("region", "userPreference", "operation", "correct"));
+            started.countDown();
+            waitFor(finish);
+            send(exchange, "completed", Map.of("content", BODY, "chatOnly", true, "memoryChanges",
+                    List.of(Map.of("region", "userPreference", "version", 0, "text", "不可复活的偏好"))));
+        });
+
+        var engine = coordinator(mock(GenerationRateLimitService.class));
+        assertThatThrownBy(() -> engine.submit(app, "查看", "other-owner", user + 100))
+                .isInstanceOf(BusinessException.class).hasMessageContaining("无权");
+        UUID task = engine.submit(app, "更新偏好", "memory-delete", user).taskId();
+        try {
+            assertThat(started.await(10, TimeUnit.SECONDS)).isTrue();
+            await().atMost(WAIT).untilAsserted(() -> assertThat(store.byId(task).memoryStages()).hasSize(1));
+            jdbc.update("UPDATE public.\"user\" SET \"isDelete\" = 1 WHERE id = ?", user);
+        } finally {
+            finish.countDown();
+        }
+        awaitTerminal(task);
+        assertThat(memoryOutcomes(task).path("userPreference").asText()).isEqualTo("discarded");
+        assertThat(preference()).isEmpty();
+        assertThat(preferenceVersion()).isEqualTo(1);
+
+        UUID afterDelete = engine.submit(app, "查看偏好", "memory-deleted-owner", user).taskId();
+        awaitTerminal(afterDelete);
+        assertThat(store.byId(afterDelete).failureCode()).isEqualTo("MEMORY_ACCESS_DENIED");
+        assertThat(runs.get()).isEqualTo(1);
+    }
+
+    @Test
+    void memorySettlementRollsBackUpdatesWhenWritingFinalResultFails() {
+        addMemoryUser();
+        var task = seedTask(List.of(), "memory-rollback", Mode.ENABLED);
+        var change = new Change(Region.USER_PREFERENCE, BigInteger.ZERO, "事务里的偏好");
+        store.ownDelivery(app, session -> {
+            session.appendMemoryStage(task.id(), new Stage(Region.USER_PREFERENCE, Operation.CORRECT));
+            session.prepareCommit(task.id(), "{\"content\":\"待结算\"}", null, null, null,
+                    List.of(), true, List.of(change));
+            assertThatThrownBy(() -> session.settleMemory(session.byId(task.id()), true, outcomes -> {
+                assertThat(outcomes).containsEntry(Region.USER_PREFERENCE, AgentMemoryRepository.Outcome.SAVED);
+                throw new IllegalStateException("模拟最终结果保存失败");
+            })).isInstanceOf(IllegalStateException.class).hasMessageContaining("模拟最终结果");
+        });
+        assertThat(preference()).isEqualTo("初始偏好");
+        assertThat(preferenceVersion()).isZero();
+        assertThat(store.byId(task.id()).memorySettled()).isFalse();
+        assertThat(jdbc.queryForObject("SELECT memory_changes FROM generation_task WHERE task_id = ?",
+                String.class, task.id())).contains("事务里的偏好");
+    }
+
+    private void addMemoryUser() {
+        jdbc.update("""
+                INSERT INTO public."user" (id, "userAccount", "userPassword", "agUserPreference")
+                VALUES (?, ?, 'fixture-digest', '初始偏好')
+                """, user, "memory-fixture-" + user);
+    }
+
+    private String preference() {
+        return jdbc.queryForObject("""
+                SELECT "agUserPreference" FROM public."user" WHERE id = ?
+                """, String.class, user);
+    }
+
+    private long preferenceVersion() {
+        return jdbc.queryForObject("""
+                SELECT "agUserPreferenceVersion" FROM public."user" WHERE id = ?
+                """, Long.class, user);
+    }
+
+    private JsonNode memoryOutcomes(UUID taskId) throws IOException {
+        return mapper.readTree(jdbc.queryForObject(
+                "SELECT memory_outcomes FROM generation_task WHERE task_id = ?", String.class, taskId));
+    }
+
+    private void awaitTerminal(UUID taskId) {
+        await().atMost(WAIT).until(() -> events.terminalId(taskId) != null);
     }
 
     private void addApp(long id) {
@@ -1976,6 +2317,12 @@ class GenerationTaskIntegrationTest {
         var terminal = mapper.readTree(values.get("data"));
         var history = committed.get(taskId.toString());
         var saved = mapper.readTree(store.byId(taskId).commitPayload());
+        if (store.byId(taskId).memoryMode() != Mode.LEGACY) {
+            assertThat(terminal.path("content")).isEqualTo(history.path("content")).isEqualTo(saved.path("content"));
+        } else {
+            assertThat(terminal.has("content")).isFalse();
+        }
+        assertThat(history.has("memoryChanges") || history.has("chatOnly")).isFalse();
         for (String field : List.of("processRecord", "buildResult")) {
             assertThat(terminal.path(field)).isEqualTo(history.path(field)).isEqualTo(saved.path(field));
         }

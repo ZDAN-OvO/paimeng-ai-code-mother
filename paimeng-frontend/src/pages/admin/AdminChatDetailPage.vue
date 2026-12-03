@@ -191,7 +191,7 @@ import WorkspacePreview from '@/components/WorkspacePreview.vue'
 import { getStaticPreviewUrl } from '@/config/env'
 import { useLoginUserStore } from '@/stores/loginUser'
 import { CodeGenTypeEnum, formatCodeGenType } from '@/utils/codeGenTypes'
-import { buildProcessFold } from '@/utils/processFold'
+import { buildProcessFold, getProcessMessageContent } from '@/utils/processFold'
 import '@/assets/creation.css'
 import './admin.css'
 
@@ -224,13 +224,12 @@ let detailRequest: AbortController | undefined
 
 function toMessage(record: API.ChatHistory, fallbackKey: string): ChatHistoryMessage {
   const type = record.messageType === 'user' ? 'user' : 'ai'
-  const text = record.processRecord?.outcome === 'cancelled' ? '已停止生成' : (record.message ?? '')
   const userId = viewerId.value
 
   return {
     key: record.id ? `history:${record.id}` : fallbackKey,
     type,
-    content: text,
+    content: getProcessMessageContent(record.message, record.processRecord?.outcome),
     attachments: record.attachments,
     allowImageRequests:
       userId != null && record.userId != null && String(userId) === String(record.userId),

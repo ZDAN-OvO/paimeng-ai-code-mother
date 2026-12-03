@@ -24,6 +24,7 @@ const toolActions: Record<string, { label: string; group: string }> = {
   fetchWebPage: { label: '读取资料', group: 'research' },
   searchImages: { label: '查找配图', group: 'images' },
   publishImage: { label: '准备图片素材', group: 'publish' },
+  agentMemory: { label: '处理长期记忆', group: 'memory' },
   exit: { label: '完成操作', group: 'finish' },
 }
 const groupLabels: Record<string, (count: number) => string> = {
@@ -33,10 +34,14 @@ const groupLabels: Record<string, (count: number) => string> = {
   research: (count) => '查阅 ' + count + ' 次资料',
   images: (count) => '查找 ' + count + ' 次配图',
   publish: (count) => '准备 ' + count + ' 项图片素材',
+  memory: (count) => '处理 ' + count + ' 项长期记忆',
   finish: (count) => '完成 ' + count + ' 项操作',
 }
 
 function stepLabel(step: Step) {
+  if (step.kind === 'tool' && step.toolName === 'agentMemory' && step.label) {
+    return '处理' + step.label
+  }
   if (step.kind === 'tool') return toolActions[step.toolName ?? '']?.label ?? '处理网站内容'
   return (step.attempt ?? 1) > 1 ? '修复并重新构建（第 ' + step.attempt + ' 次）' : '构建网站'
 }
@@ -142,6 +147,13 @@ export function buildProcessFold(
     outcome: record?.outcome,
     entries,
   }
+}
+
+export function getProcessMessageContent(
+  content: string | null | undefined,
+  outcome?: API.AgentProcessOutcome,
+) {
+  return outcome === 'cancelled' && !content?.trim() ? '已停止生成' : (content ?? '')
 }
 
 export function formatProcessDuration(durationMs: number) {

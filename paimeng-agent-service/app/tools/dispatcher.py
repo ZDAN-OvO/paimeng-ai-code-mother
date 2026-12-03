@@ -1,9 +1,11 @@
 import json
 from typing import Protocol
 
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
 from app.tools.image_publisher import PUBLISH_IMAGE_SCHEMA, ImageAttachmentClient, ImageExecution
 from app.tools.sensitive_urls import SensitiveURLs
-from app.tools.workspace_tools import ToolResult, WorkspaceTools
+from app.tools.workspace_tools import MUTATION_TOOLS, ToolResult, WorkspaceTools
 
 
 class AsyncTools(Protocol):
@@ -12,10 +14,25 @@ class AsyncTools(Protocol):
     async def call(self, name: str, raw_arguments: str, *, sensitive_urls: SensitiveURLs) -> ToolResult: ...
 
 
+class _ExitArguments(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    chatOnly: bool = Field(default=False, description="只需聊天、查看或管理记忆、或确认范围时设为 true。")
+
+
+_CHAT_EXIT = {
+    "type": "function",
+    "name": "exit",
+    "description": "结束工具调用，准备输出最终结果。",
+    "parameters": _ExitArguments.model_json_schema(),
+}
+
+
 class ToolDispatcher:
     def __init__(
         self, workspace: WorkspaceTools, external: AsyncTools, urls: SensitiveURLs,
         image_client: ImageAttachmentClient | None, image_execution: ImageExecution | None,
+        *, allow_chat_only: bool = False,
     ):
         self.workspace = workspace
         self.external = external
@@ -24,9 +41,14 @@ class ToolDispatcher:
         self.image_execution = image_execution
         self.external_schemas = external.schemas()
         self.external_names = {schema["name"] for schema in self.external_schemas}
+        self.allow_chat_only = allow_chat_only
+        self.requested_chat_only = False
+        self.started_site_work = False
 
     def schemas(self) -> list[dict]:
         schemas = [*self.workspace.schemas(), *self.external_schemas]
+        if self.allow_chat_only:
+            schemas = [_CHAT_EXIT if schema["name"] == "exit" else schema for schema in schemas]
         if self.image_client is not None and self.image_execution is not None:
             schemas.append(PUBLISH_IMAGE_SCHEMA)
         return schemas
@@ -41,9 +63,18 @@ class ToolDispatcher:
         return self.urls.contains_json(arguments)
 
     async def call(self, name: str, raw_arguments: str) -> ToolResult:
+        if name in MUTATION_TOOLS or name == "publishImage":
+            self.started_site_work = True
         if self.blocked(raw_arguments):
             message = "工具参数含私有图片地址，请用图片 ID 调用 publishImage 获取素材地址"
             return ToolResult(message, message, is_error=True)
+        if self.allow_chat_only and name == "exit":
+            try:
+                self.requested_chat_only = _ExitArguments.model_validate_json(raw_arguments).chatOnly
+            except ValidationError:
+                message = "结束工具的参数格式错误"
+                return ToolResult(message, message, is_error=True)
+            return self.workspace.call(name, "{}")
         if name == "publishImage" and self.image_client is not None and self.image_execution is not None:
             return await self.image_client.publish(self.image_execution, raw_arguments, self.urls)
         if name in self.external_names:
