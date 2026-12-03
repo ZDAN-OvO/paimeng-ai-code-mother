@@ -17,6 +17,7 @@ public class WorkspaceProperties {
     private final Path codeStagingRootDir;
     private final Path codeDeployRootDir;
     private final Path screenshotRootDir;
+    private final Path sourceRootDir;
 
     @ConstructorBinding
     public WorkspaceProperties(
@@ -24,18 +25,32 @@ public class WorkspaceProperties {
             @DefaultValue("code_output") String codeOutputRootDir,
             @DefaultValue("code_staging") String codeStagingRootDir,
             @DefaultValue("code_deploy") String codeDeployRootDir,
-            @DefaultValue("screenshots") String screenshotRootDir) {
+            @DefaultValue("screenshots") String screenshotRootDir,
+            @DefaultValue("source") String sourceRootDir) {
         this(Path.of(System.getProperty("user.dir")), root, codeOutputRootDir, codeStagingRootDir,
-                codeDeployRootDir, screenshotRootDir);
+                codeDeployRootDir, screenshotRootDir, sourceRootDir);
+    }
+
+    public WorkspaceProperties(String root, String codeOutputRootDir, String codeStagingRootDir,
+                               String codeDeployRootDir, String screenshotRootDir) {
+        this(root, codeOutputRootDir, codeStagingRootDir, codeDeployRootDir, screenshotRootDir, "source");
     }
 
     WorkspaceProperties(Path workingDirectory, String root, String codeOutputRootDir,
                         String codeStagingRootDir, String codeDeployRootDir, String screenshotRootDir) {
+        this(workingDirectory, root, codeOutputRootDir, codeStagingRootDir, codeDeployRootDir, screenshotRootDir,
+                "source");
+    }
+
+    private WorkspaceProperties(Path workingDirectory, String root, String codeOutputRootDir,
+                                String codeStagingRootDir, String codeDeployRootDir, String screenshotRootDir,
+                                String sourceRootDir) {
         this.root = resolveRoot(workingDirectory, root);
         this.codeOutputRootDir = resolveDirectory(codeOutputRootDir, "code-output-root-dir");
         this.codeStagingRootDir = resolveDirectory(codeStagingRootDir, "code-staging-root-dir");
         this.codeDeployRootDir = resolveDirectory(codeDeployRootDir, "code-deploy-root-dir");
         this.screenshotRootDir = resolveDirectory(screenshotRootDir, "screenshot-root-dir");
+        this.sourceRootDir = resolveDirectory(sourceRootDir, "source-root-dir");
     }
 
     public Path getRoot() {
@@ -56,6 +71,10 @@ public class WorkspaceProperties {
 
     public Path getScreenshotRootDir() {
         return screenshotRootDir;
+    }
+
+    public Path getSourceRootDir() {
+        return sourceRootDir;
     }
 
     private Path resolveDirectory(String configuredDirectory, String property) {
