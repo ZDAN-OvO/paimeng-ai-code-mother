@@ -12,6 +12,7 @@ import com.zdan.paimengaicodemother.agent.PythonAgentClient;
 import com.zdan.paimengaicodemother.agent.PythonAgentClient.AgentException;
 import com.zdan.paimengaicodemother.config.DeployProperties;
 import com.zdan.paimengaicodemother.config.WorkspaceProperties;
+import com.zdan.paimengaicodemother.cutover.CutoverWrite;
 import com.zdan.paimengaicodemother.cutover.WriteBarrier;
 import com.zdan.paimengaicodemother.cutover.WriteBarrier.Ticket;
 import com.zdan.paimengaicodemother.exception.BusinessException;
@@ -29,12 +30,15 @@ import com.zdan.paimengaicodemother.service.AppService;
 import com.zdan.paimengaicodemother.service.ChatImageService;
 import com.zdan.paimengaicodemother.service.ScreenshotService;
 import com.zdan.paimengaicodemother.service.UserService;
+import com.zdan.paimengaicodemother.source.state.VersionedAppOperations;
 import com.zdan.paimengaicodemother.task.GenerationTaskCoordinator;
 import com.zdan.paimengaicodemother.task.GenerationTaskStore;
 import com.zdan.paimengaicodemother.task.WorkspaceStagingManager;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
 import java.io.File;
@@ -71,6 +75,12 @@ public class AppServiceImpl extends ServiceImpl<AppMapper, App> implements AppSe
     private final WriteBarrier writeBarrier;
     private final TransactionTemplate transactions;
 
+    @Value("${paimeng.source-history.enabled:false}")
+    private boolean sourceHistoryEnabled;
+
+    @Autowired(required = false)
+    private VersionedAppOperations versionedApps;
+
     public AppServiceImpl(UserService userService,
                           ScreenshotService screenshotService,
                           PythonAgentClient agent,
@@ -92,6 +102,7 @@ public class AppServiceImpl extends ServiceImpl<AppMapper, App> implements AppSe
     }
 
     @Override
+    @CutoverWrite
     public Long createApp(AppAddRequest appAddRequest, User loginUser) {
         var imageIds = ChatImageService.resolveImageIds(appAddRequest.getInitImageIds());
         String initPrompt = appAddRequest.getInitPrompt();
@@ -105,6 +116,7 @@ public class AppServiceImpl extends ServiceImpl<AppMapper, App> implements AppSe
         app.setInitPrompt(initPrompt);
         app.setInitImageIds(imageIds.isEmpty() ? null : imageIds);
         app.setUserId(loginUser.getId());
+        app.setSourceVersioned(sourceHistoryEnabled);
 
         // 应用名称暂时为 initPrompt 前 12 位
         app.setAppName(initPrompt.substring(0, Math.min(initPrompt.length(), 12)));
@@ -126,6 +138,11 @@ public class AppServiceImpl extends ServiceImpl<AppMapper, App> implements AppSe
                 ThrowUtils.throwIf(getMapper().bindImage(imageId, app.getUserId(), app.getId()) != 1,
                         ErrorCode.NO_AUTH_ERROR, "图片不存在、无权访问或已绑定其他应用");
             }
+            if (Boolean.TRUE.equals(app.getSourceVersioned())) {
+                int inserted = getMapper().insertSourceWorkspace(app.getId(), app.getUserId(),
+                        UUID.randomUUID().toString());
+                ThrowUtils.throwIf(inserted != 1, ErrorCode.OPERATION_ERROR, "版本化源码工作区初始化失败");
+            }
             return app.getId();
         });
         log.info("应用创建成功，ID: {}，类型: {}", appId, selectedCodeGenType);
@@ -141,6 +158,16 @@ public class AppServiceImpl extends ServiceImpl<AppMapper, App> implements AppSe
         if (appId <= 0) {
             return false;
         }
+        if (versionedApps != null) {
+            if (versionedApps.deleteIfVersioned(appId)) {
+                return true;
+            }
+        } else {
+            App app = getById(appId);
+            if (app != null && Boolean.TRUE.equals(app.getSourceVersioned())) {
+                throw new BusinessException(ErrorCode.OPERATION_ERROR, "版本化源码删除处理器未配置");
+            }
+        }
         return tasks.deleteApp(appId);
     }
 
@@ -148,9 +175,18 @@ public class AppServiceImpl extends ServiceImpl<AppMapper, App> implements AppSe
     public String deployApp(Long appId, User loginUser, String apiHost) {
         ThrowUtils.throwIf(deployProperties.isOnHost(apiHost), ErrorCode.OPERATION_ERROR,
                 "发布站点必须与平台 API 使用不同主机");
+        validateParam(appId, loginUser);
+        App app = Optional.ofNullable(this.getById(appId))
+                .orElseThrow(() -> new BusinessException(ErrorCode.PARAMS_ERROR, "应用不存在"));
+        if (!app.getUserId().equals(loginUser.getId())) {
+            throw new BusinessException(ErrorCode.PARAMS_ERROR, "无权限生成代码");
+        }
+        if (Boolean.TRUE.equals(app.getSourceVersioned())) {
+            throw new BusinessException(VersionedAppOperations.CONFIRMATION_REQUIRED_CODE, "请先确认要部署的预览版本");
+        }
         try (var ticket = writeBarrier.begin("app.publish:" + appId)) {
             try {
-                return deployApp(appId, loginUser, ticket);
+                return deployLegacyApp(app, ticket);
             } catch (BusinessException error) {
                 throw error;
             } catch (RuntimeException | Error error) {
@@ -160,15 +196,8 @@ public class AppServiceImpl extends ServiceImpl<AppMapper, App> implements AppSe
         }
     }
 
-    private String deployApp(Long appId, User loginUser, Ticket ticket) {
-        // 参数校验
-        validateParam(appId, loginUser);
-        // 身份校验
-        App app = Optional.ofNullable(this.getById(appId))
-                .orElseThrow(() -> new BusinessException(ErrorCode.PARAMS_ERROR, "应用不存在"));
-        if (!app.getUserId().equals(loginUser.getId())) {
-            throw new BusinessException(ErrorCode.PARAMS_ERROR, "无权限生成代码");
-        }
+    private String deployLegacyApp(App app, Ticket ticket) {
+        Long appId = app.getId();
         // 检查是否已有 deployKey
         String deployKey = app.getDeployKey();
         // 如果没有则生成部署 6 位 deployKey

@@ -42,6 +42,8 @@ public class AppVO implements Serializable {
      */
     private String codeGenType;
 
+    private Boolean sourceVersioned;
+
     /**
      * 部署标识
      */

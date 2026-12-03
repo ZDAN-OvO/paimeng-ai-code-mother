@@ -1,0 +1,29 @@
+{
+  "java": [
+    "com.zdan.paimengaicodemother.source.SourceWorkspaceTest#processDeathReleasesTheStableApplicationLock",
+    "com.zdan.paimengaicodemother.source.SourceWorkspaceTest#fullBundleRestoresTwoRevisionsAndRejectsAMismatchedManifest",
+    "com.zdan.paimengaicodemother.mapper.SourceWorkspacePersistenceTest#deletionRegistersOneDurableIntentUnderTheSharedAdmissionLock",
+    "com.zdan.paimengaicodemother.controller.VersionedAppApiTest#oldDeploymentRequiresConfirmationBeforeItTouchesTheLegacyDirectory",
+    "com.zdan.paimengaicodemother.source.cos.TencentCosObjectsTest#signsConditionalPutAndReadsBytesThroughSdk",
+    "com.zdan.paimengaicodemother.source.backup.SourceBackupFaultTest#secondWorkerCannotTakeSameAttemptAndDeletingAppRejectsResultFromLateWorker",
+    "com.zdan.paimengaicodemother.source.backup.SourceBackupFaultTest#fencesLostVolumeAndRestoresLastVerifiedCommitWithoutLosingHistoryOfUnbackedCommit",
+    "com.zdan.paimengaicodemother.source.backup.SourceBackupFaultTest#rebuildsMissingIndexOnlyFromKnownRevisionAndRejectsIndependentTombstone",
+    "com.zdan.paimengaicodemother.source.SourcePublicationTest#confirmsTheFixedPreviewAndRestoresArchivedReleaseAcrossSwitchAndDeletion",
+    "com.zdan.paimengaicodemother.source.generation.VersionedGenerationFlowTest#publicTaskBuildsAFixedCommitAndOnlyMakesTheCandidateReadyDuringSettlement",
+    "com.zdan.paimengaicodemother.source.generation.VersionedGenerationFlowTest#vuePreparationArchivesTheLockfileAndExportsTheFinalCommitToASeparateBuild",
+    "com.zdan.paimengaicodemother.source.generation.VersionedGenerationFlowTest#historicalPreviewUsesTheOriginalCommitAndAnExpiredCapabilityIsNeverResumed",
+    "com.zdan.paimengaicodemother.source.generation.VersionedGenerationFlowTest#cancellationFencesLateSourceAndBuildCallbacksAndSettlesSavedDraft",
+    "com.zdan.paimengaicodemother.source.ReleaseVolumeTest#keepsTheOldReleaseReadableThroughAnAtomicSwitchAndReplaysTheSameRelease",
+    "com.zdan.paimengaicodemother.source.cos.TencentCosObjectsTest#distinguishesPermissionFailuresAndUnrelatedConflicts",
+    "com.zdan.paimengaicodemother.source.backup.SourceBackupFaultTest#retriesDefinitivelyRejectedPutWithoutAnOutstandingAttempt",
+    "com.zdan.paimengaicodemother.source.backup.SourceBackupFaultTest#settlesAbsentUnknownPutWithEvidenceButRefusesAnExistingObject",
+    "com.zdan.paimengaicodemother.source.SourcePublicationTest#confirmationKeepsItsFixedPreviewReadableUntilConfirmationExpires",
+    "com.zdan.paimengaicodemother.source.generation.VersionedGenerationFlowTest#volumeLossCancelsOnlyBuildsWithExactFencedTerminationProofInRecoveryTransaction"
+  ],
+  "python": [
+    "tests.integration.test_history_postgres_redis#test_database_transaction_fronts_atomic_redis_append",
+    "tests.integration.test_npm_container#test_npm_lifecycle_and_build_only_see_task_files_and_safe_env",
+    "tests.integration.test_npm_container#test_cancel_recovers_a_real_container_after_builder_process_is_killed",
+    "tests.integration.test_fixed_npm_container#test_fixed_vue_uses_real_proxy_offline_scripts_and_build_id_cancel"
+  ]
+}

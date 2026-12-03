@@ -43,30 +43,47 @@ export function resolveAttachmentUrl(
   return new URL(path, api.origin).href
 }
 
+function getStaticPreviewBase(pageOrigin: string) {
+  try {
+    if (!/^https?:\/\/[^/?#@\\\s]+(?:\/[^?#\\\s]*)?(?![\s\S])/i.test(STATIC_BASE_URL)) return
+    const preview = new URL(STATIC_BASE_URL)
+    const api = new URL(API_BASE_URL, pageOrigin)
+    const host = (url: URL) => url.hostname.replace(/\.$/, '')
+    // Cookie 以主机隔离，换端口不能隔离登录 Cookie。
+    if (
+      preview.username ||
+      preview.password ||
+      !['https:', 'http:'].includes(preview.protocol) ||
+      host(preview) === host(api) ||
+      host(preview) === host(new URL(pageOrigin))
+    ) {
+      return
+    }
+    return preview
+  } catch {
+    return undefined
+  }
+}
+
 export function getStaticPreviewUrl(
   codeGenType: string,
   appId: string,
   pageOrigin = window.location.origin,
 ) {
-  let preview: URL
-  try {
-    preview = new URL(STATIC_BASE_URL)
-  } catch {
-    return ''
-  }
-  const api = new URL(API_BASE_URL, pageOrigin)
-  // Cookie 以主机隔离，换端口不能隔离登录 Cookie。
+  const preview = getStaticPreviewBase(pageOrigin)
+  if (!preview) return ''
+  const baseUrl = preview.href.replace(/\/$/, '') + '/' + codeGenType + '_' + appId + '/'
+  return codeGenType === CodeGenTypeEnum.VUE_PROJECT ? baseUrl + 'dist/index.html' : baseUrl
+}
+
+export function getVersionedPreviewUrl(path: unknown, pageOrigin = window.location.origin) {
+  // 产物地址是能力链接，只允许 Java 返回的完整规范路径。
   if (
-    preview.username ||
-    preview.password ||
-    preview.search ||
-    preview.hash ||
-    !['https:', 'http:'].includes(preview.protocol) ||
-    preview.hostname === api.hostname ||
-    preview.hostname === new URL(pageOrigin).hostname
+    typeof path !== 'string' ||
+    !/^\/api\/static\/v\/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\/(?![\s\S])/.test(path)
   ) {
     return ''
   }
-  const baseUrl = preview.href.replace(/\/$/, '') + '/' + codeGenType + '_' + appId + '/'
-  return codeGenType === CodeGenTypeEnum.VUE_PROJECT ? baseUrl + 'dist/index.html' : baseUrl
+  const preview = getStaticPreviewBase(pageOrigin)
+  return preview ? preview.origin + path : ''
 }

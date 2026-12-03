@@ -157,7 +157,8 @@
             sandbox="allow-scripts allow-same-origin"
           />
           <div v-else class="detail-state preview-empty" role="status">
-            <template v-if="previewChecking"><a-spin size="small" /> 正在检查预览…</template>
+            <template v-if="app?.sourceVersioned">版本预览由应用所有者在工作区查看。</template>
+            <template v-else-if="previewChecking"><a-spin size="small" /> 正在检查预览…</template>
             <template v-else>
               暂无可用预览
               <a-button class="admin-secondary" size="small" @click="checkPreview"
@@ -332,7 +333,9 @@ function setProcessOpen(entry: ChatHistoryMessage, open: boolean) {
 
 async function checkPreview() {
   const signal = detailRequest?.signal
-  if (!app.value || !signal || signal.aborted || previewChecking.value) return
+  if (!app.value || app.value.sourceVersioned || !signal || signal.aborted || previewChecking.value) {
+    return
+  }
   const url = getStaticPreviewUrl(app.value.codeGenType || CodeGenTypeEnum.HTML, appId.value)
   if (!url) return
 

@@ -68,3 +68,49 @@ test('拒绝协议、凭据、查询、片段或路径不符合要求的发布�
     assert.equal(loadEnv({ VITE_DEPLOY_DOMAIN: base }).getDeployUrl('s1gSxD'), '', base)
   }
 })
+
+test('固定预览只接受规范路径，并使用静态主机而非 API 或发布主机', () => {
+  const path = '/api/static/v/0a547327-e3fe-401a-9310-52a38774ad1a/'
+  const env = loadEnv({
+    VITE_STATIC_BASE_URL: 'https://preview.example.test:8443/api/static',
+    VITE_API_BASE_URL: 'https://api.example.test/api',
+    VITE_DEPLOY_DOMAIN: 'https://publish.example.test',
+  })
+  assert.equal(env.getVersionedPreviewUrl(path), 'https://preview.example.test:8443' + path)
+  for (const invalid of [
+    'https://preview.example.test' + path,
+    '//other.example.test' + path,
+    ' ' + path,
+    path + '\n',
+    path + '?credential=fixture',
+    path + '#',
+    path + 'index.html',
+    path.slice(0, -1),
+    path.replace('/v/', '/v/../v/'),
+    path.replace('/v/', '/v%2f'),
+    path.replace('0a54', '0A54'),
+    path.replace('0a54', 'a54'),
+    path.replace('/v/', '\\v\\'),
+    null,
+    {},
+  ]) {
+    assert.equal(env.getVersionedPreviewUrl(invalid), '')
+  }
+})
+
+test('固定预览拒绝带凭据的静态配置和复用平台主机的配置', () => {
+  const path = '/api/static/v/0a547327-e3fe-401a-9310-52a38774ad1a/'
+  const options = { VITE_API_BASE_URL: 'https://api.example.test/api' }
+  for (const base of [
+    'https://user:fixture-password@preview.example.test/api/static',
+    'https://@preview.example.test/api/static',
+    'https://preview.example.test/api/static?',
+    'https://preview.example.test/api/static#',
+    'https://api.example.test.:8443/api/static',
+    'http://localhost.:8123/api/static',
+    'ftp://preview.example.test/api/static',
+    '/api/static',
+  ]) {
+    assert.equal(loadEnv({ ...options, VITE_STATIC_BASE_URL: base }).getVersionedPreviewUrl(path), '')
+  }
+})

@@ -44,8 +44,9 @@ if operation == 'seal' or operation == 'resume' or operation == 'abort' or opera
 end
 
 local ticket = 'active:' .. ARGV[2]
-if operation == 'begin' or operation == 'child' or operation == 'recover' then
+if operation == 'begin' or operation == 'child' or operation == 'recover' or operation == 'recover-closed' then
     if operation == 'begin' and mode ~= 'open' then return 'closed' end
+    if operation == 'recover-closed' and mode ~= 'closed' then return 'closed' end
     if mode ~= 'open' and mode ~= 'closed' then return 'closed' end
     if operation == 'child' and redis.call('HEXISTS', key, 'active:' .. ARGV[4]) == 0 then
         return 'no-parent'

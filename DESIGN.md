@@ -24,6 +24,17 @@ Java 与 Python 分别使用独立的 PostgreSQL 账号。Python 在同一事务
 
 浏览器可通过 `GET /api/app/chat/tasks/active` 找回运行中任务或最近的终态。公开流包含 `message`、`status`、`done`、`cancelled` 和 `business-error`。成功、失败与已取消各有一条终态。
 
+## 版本化源码与固定发布
+
+启用 `paimeng.source-history.enabled` 后创建的应用拥有独立仓库身份。关闭开关暂停纳入新应用，已登记的应用继续使用各自的源码链路。已有旧应用的生成、预览、下载和部署沿用目录交付。
+
+- Java 独占草稿和本地 Git。PostgreSQL 记录应用、仓库身份、工作区代次和待恢复意图。源码卷只挂给 Java 读写。两个 Java 实例用同一卷上的稳定锁文件串行访问一个应用，拿锁后复核持久代次。锁顺序是应用准入、交付、源码卷、产物。发布取备份引用与清理写删除意图再锁同一条 PG 备份记录。
+- Python 用当前任务令牌调用 Java 源码工具。历史查询和历史预览保留草稿。恢复历史产生新的提交。Java 把固定提交交给 Python 构建，Python 只读输入并把结果交回专用输出目录。Vue 使用提交锁文件、固定镜像摘要和平台 npm 代理。Java 核对实际交付内容并结算素材，随后放行预览。
+- 当前预览与历史预览各自绑定产物和提交。预览主机按应用产物签发不透明只读链接，历史链接默认有效 24 小时。当前草稿预览可使用可视化选区。发布确认绑定应用所有者、产物、提交和默认 30 分钟的截止时间。等备份时保留用户选择和现有站点，凭证过期后可从同一预览重新确认。
+- 源码全量 bundle、清单和独立墓碑存入源码专用私有 COS。备份工作回读并在空仓库核对完整历史。发布前核对所选提交可从已验证备份访问，并持久保护备份引用。生产清理用独立角色。墓碑经过回读验证后，删除才可完成。
+- Nginx 通过同卷指针把稳定站点地址重定向到某一次不可变发布。发布中断后根据 PG 意图和卷指针结算。截图绑定发布 ID，较早版本的迟到截图不会覆盖当前封面。部署产物另存到私有备份卷，清单绑定发布时的 PG 元数据和文件哈希。
+- 回收只处理工作区干净、任务已结算且完整历史可恢复的应用。正常回收及恢复提升代次。整卷损毁从可核验的已验证包恢复，之后的源码可能丢失。首包验证前没有异地恢复点。旧 PG 恢复先核对连续 WAL 边界和 COS 墓碑，再回建已知修订的索引。 [ADR 0011](docs/adr/0011-use-local-git-and-private-cos-for-source-history.md)
+
 ## Agent 上下文管理
 
 每轮对话的首次模型调用前，服务端读取当前应用的应用长期记忆，以及当前用户的个人偏好和用户画像，将三块记忆装入各自的上下文区域。三块记忆在该轮后续生成调用中常驻。服务端同时装入该应用的短期记忆，短期记忆由会话摘要和最近几轮对话原文组成。每次生成调用还包含本轮请求和当前需要的工具结果。各部分占用独立预算，优先保留本轮请求、最近的关键工具结果和当前构建错误。
@@ -98,6 +109,8 @@ Python 通过 `MODEL_BASE_URL`、`MODEL_NAME` 和 `MODEL_API_KEY` 配置 Respons
 启用 Agent 上下文管理前，Java PG 在 `07_java_user_credential_version.sql` 之后执行 `08_java_agent_memory.sql`，Python PG 执行 `09_python_session_summary.sql`。先部署支持增强请求的 Python，再部署 Java 和前端。Java 的 `PAIMENG_AGENT_MEMORY_MODE` 默认使用 `legacy` 兼容旧契约。联调后切到 `enabled` 开启长期记忆写入和会话摘要。停用时切到 `read-only`，新任务继续读取当轮长期记忆，短期上下文使用版本化近期窗口。已经接收的任务沿用原来的模式完成结算。
 
 升级既有 Java PG 时先执行 `07_java_user_credential_version.sql`。新库由 `01_init_java_db.sql` 创建凭据版本列，旧 MySQL 导入时由目标库补初始版本。所有 Java 实例完成双格式兼容升级后，再启用 `PAIMENG_AUTH_ARGON2_WRITES_ENABLED`。关闭该开关会暂停改密和登录迁移，并恢复注册使用旧格式。回滚仍需保留双格式读取、凭据版本检查与新增列。详见 [ADR 0010](docs/adr/0010-migrate-password-hashes-to-argon2id.md)。
+
+版本化源码按 `10_java_source_history.sql`、`11_java_source_backup.sql`、`12_java_source_generation.sql` 和 `13_java_source_delivery.sql` 的顺序升级 Java PG。先更新兼容的 Python、Java、前端和发布代理，验证目标工作卷、源码桶、产物备份和发布代理后再开启新应用开关。保留期和备份滞后由业务批准，生产配置与本机演练分开验收。 [上线配置](docs/source-history-rollout.md) · [PostgreSQL 恢复规程](docs/restore-java-postgres.md)
 
 ### 停写与排空
 
