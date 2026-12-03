@@ -110,7 +110,7 @@ Python 通过 `MODEL_BASE_URL`、`MODEL_NAME` 和 `MODEL_API_KEY` 配置 Respons
 
 升级既有 Java PG 时先执行 `07_java_user_credential_version.sql`。新库由 `01_init_java_db.sql` 创建凭据版本列，旧 MySQL 导入时由目标库补初始版本。所有 Java 实例完成双格式兼容升级后，再启用 `PAIMENG_AUTH_ARGON2_WRITES_ENABLED`。关闭该开关会暂停改密和登录迁移，并恢复注册使用旧格式。回滚仍需保留双格式读取、凭据版本检查与新增列。详见 [ADR 0010](docs/adr/0010-migrate-password-hashes-to-argon2id.md)。
 
-版本化源码按 `10_java_source_history.sql`、`11_java_source_backup.sql`、`12_java_source_generation.sql` 和 `13_java_source_delivery.sql` 的顺序升级 Java PG。先更新兼容的 Python、Java、前端和发布代理，验证目标工作卷、源码桶、产物备份和发布代理后再开启新应用开关。保留期和备份滞后由业务批准，生产配置与本机演练分开验收。 [上线配置](docs/source-history-rollout.md) · [PostgreSQL 恢复规程](docs/restore-java-postgres.md)
+版本化源码按 `10_java_source_history.sql`、`11_java_source_backup.sql`、`12_java_source_generation.sql` 和 `13_java_source_delivery.sql` 的顺序升级 Java PG。先更新兼容的 Python、Java、前端和发布代理，验证目标工作卷、源码桶、产物备份和发布代理后再开启新应用开关。保留期和备份滞后由业务批准，生产配置与本机演练分开验收。 [上线配置](deploy/runbooks/source-history-rollout.md) · [PostgreSQL 恢复规程](deploy/runbooks/restore-java-postgres.md)
 
 ### 停写与排空
 
