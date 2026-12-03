@@ -1,5 +1,6 @@
 package com.zdan.paimengaicodemother.agent;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
@@ -25,6 +26,7 @@ import java.nio.charset.StandardCharsets;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -74,6 +76,47 @@ class PythonAgentClientTest {
     @AfterEach
     void stop() {
         server.stop(0);
+    }
+
+    @Test
+    void sendsVersionedGenerationAndBuildNumbersWithoutChangingIdStrings() throws IOException {
+        var run = new AtomicReference<JsonNode>();
+        var build = new AtomicReference<JsonNode>();
+        server.createContext("/internal/v1/generation/runs", exchange -> {
+            run.set(mapper.readTree(exchange.getRequestBody()));
+            respond(exchange, 200, "event: completed\ndata: {}\n\n");
+        });
+        server.createContext("/internal/v1/generation/builds", exchange -> {
+            build.set(mapper.readTree(exchange.getRequestBody()));
+            respond(exchange, 202, null);
+        });
+
+        String app = Long.toString(APP);
+        String user = Long.toString(USER);
+        long generation = Long.MAX_VALUE;
+        var context = mapper.createObjectNode().put("draftDirty", false);
+        client.generate(new PythonAgentClient.GenerationRequest(app, user, TASK, "html", "合成输入", List.of(),
+                TOKEN, null, generation, context), event -> {});
+        assertThat(run.get().path("workspaceGeneration").isIntegralNumber()).isTrue();
+        assertThat(run.get().path("workspaceGeneration").longValue()).isEqualTo(generation);
+        assertThat(run.get().path("appId").textValue()).isEqualTo(app);
+        assertThat(run.get().path("userId").textValue()).isEqualTo(user);
+        assertThat(run.get().path("taskId").textValue()).isEqualTo(TASK);
+        assertThat(run.get().path("sourceContext")).isEqualTo(context);
+
+        UUID buildId = UUID.randomUUID();
+        client.launchSourceBuild(new PythonAgentClient.SourceBuildRequest(app, UUID.fromString(TASK), buildId,
+                "a".repeat(40), "html", "build", buildId, TOKEN, generation, "b".repeat(64), null, null));
+        assertThat(build.get().path("workspaceGeneration").isIntegralNumber()).isTrue();
+        assertThat(build.get().path("workspaceGeneration").longValue()).isEqualTo(generation);
+        assertThat(build.get().path("appId").textValue()).isEqualTo(app);
+        assertThat(build.get().path("taskId").textValue()).isEqualTo(TASK);
+        assertThat(build.get().path("buildId").textValue()).isEqualTo(buildId.toString());
+        assertThat(build.get().path("directoryId").textValue()).isEqualTo(buildId.toString());
+
+        client.generate(new PythonAgentClient.GenerationRequest(app, user, TASK, "html", "旧应用"), event -> {});
+        assertThat(run.get().has("workspaceGeneration")).isFalse();
+        assertThat(run.get().has("sourceContext")).isFalse();
     }
 
     @Test

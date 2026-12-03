@@ -14,6 +14,7 @@ import com.zdan.paimengaicodemother.mapper.UserImageAttachmentMapper;
 import com.zdan.paimengaicodemother.model.entity.App;
 import com.zdan.paimengaicodemother.model.entity.UserImageAttachment;
 import com.zdan.paimengaicodemother.model.vo.ChatImageVO;
+import com.zdan.paimengaicodemother.source.state.SourceWorkspaceState;
 import com.zdan.paimengaicodemother.task.AgentMemoryRepository.Outcome;
 import com.zdan.paimengaicodemother.utils.LongListJsonbTypeHandler;
 import java.nio.file.Path;
@@ -72,6 +73,10 @@ public class GenerationTaskStore {
 
     <T> T lockDelivery(long appId, Function<Session, T> work) {
         return locked(DELIVERY + appId, true, work);
+    }
+
+    public <T> T withVersionedDelivery(long appId, Supplier<T> work) {
+        return lockDelivery(appId, session -> work.get());
     }
 
     void ownDelivery(long appId, Consumer<Session> work) {
@@ -274,6 +279,16 @@ public class GenerationTaskStore {
         }
 
         private void insertTask(GenerationTask task, List<ChatImageVO> attachments, Mode mode) {
+            if (task.source() != null) {
+                jdbc.update("""
+                        INSERT INTO generation_task (task_id, app_id, user_id, client_request_id, code_gen_type,
+                            message, status, image_attachments, memory_mode, source_repository_id, source_generation)
+                        VALUES (?, ?, ?, ?, ?, ?, 'RUNNING', CAST(? AS jsonb), ?, ?, ?)
+                        """, task.id(), task.appId(), task.userId(), task.clientRequestId(), task.codeGenType(),
+                        task.message(), attachments.isEmpty() ? null : encode(attachments), mode.wireValue(),
+                        task.source().repositoryId(), task.source().generation());
+                return;
+            }
             jdbc.update("""
                     INSERT INTO generation_task (task_id, app_id, user_id, client_request_id, code_gen_type,
                         message, status, staging_path, current_path, backup_path, image_attachments, memory_mode)
@@ -352,6 +367,36 @@ public class GenerationTaskStore {
 
         void start(UUID id) {
             jdbc.update("UPDATE generation_task SET started_at = clock_timestamp() WHERE task_id = ?", id);
+        }
+
+        void sourceSettled(UUID id) {
+            if (jdbc.update("""
+                    UPDATE generation_task SET source_settled = TRUE
+                    WHERE task_id = ? AND source_repository_id IS NOT NULL
+                    """, id) != 1) {
+                throw new IllegalStateException("无法结算生成源码");
+            }
+        }
+
+        void rejectVersioned(UUID id, String payload, String code, String message) {
+            if (jdbc.update("""
+                    UPDATE generation_task SET commit_payload=CAST(? AS jsonb), failure_code=?, failure_message=?,
+                        memory_changes=NULL
+                    WHERE task_id=? AND source_repository_id IS NOT NULL AND status='COMMITTING'
+                      AND NOT source_settled AND NOT result_committed
+                    """, payload, code, message, id) != 1) {
+                throw new IllegalStateException("无法记录版本化生成失败");
+            }
+        }
+
+        void updateVersionedResult(UUID id, String payload) {
+            if (jdbc.update("""
+                    UPDATE generation_task SET commit_payload=CAST(? AS jsonb)
+                    WHERE task_id=? AND source_repository_id IS NOT NULL AND status='COMMITTING'
+                      AND NOT source_settled AND NOT result_committed
+                    """, payload, id) != 1) {
+                throw new IllegalStateException("无法记录已接收的版本化产物");
+            }
         }
 
         Instant startedAt(UUID id) {
@@ -471,19 +516,24 @@ public class GenerationTaskStore {
     private static GenerationTask mapTask(ResultSet row) throws SQLException {
         var phase = row.getString("workspace_phase");
         var cancelRequestedAt = row.getObject("cancel_requested_at", LocalDateTime.class);
+        String staging = row.getString("staging_path");
+        var source = staging == null ? new SourceWorkspaceState(row.getLong("app_id"), row.getLong("user_id"),
+                row.getObject("source_repository_id", UUID.class), row.getLong("source_generation"),
+                SourceWorkspaceState.Status.ACTIVE, null) : null;
         return new GenerationTask(row.getObject("task_id", UUID.class), row.getLong("app_id"), row.getLong("user_id"),
                 row.getString("client_request_id"), row.getString("code_gen_type"), row.getString("message"),
                 GenerationTask.Status.valueOf(row.getString("status")),
                 phase == null ? null : GenerationTask.Phase.valueOf(phase), row.getString("commit_payload"),
-                row.getString("failure_code"), row.getString("failure_message"), new WorkspaceStagingManager.Paths(
-                Path.of(row.getString("staging_path")), Path.of(row.getString("current_path")),
-                Path.of(row.getString("backup_path"))), row.getObject("had_current", Boolean.class),
+                row.getString("failure_code"), row.getString("failure_message"), staging == null ? null :
+                new WorkspaceStagingManager.Paths(Path.of(staging), Path.of(row.getString("current_path")),
+                        Path.of(row.getString("backup_path"))), row.getObject("had_current", Boolean.class),
                 row.getTimestamp("started_at") != null, row.getBoolean("result_committed"),
                 cancelRequestedAt == null ? null : cancelRequestedAt.toInstant(ZoneOffset.UTC),
                 decode(row.getString("image_attachments"), IMAGES),
                 decode(row.getString("image_asset_reservations"), ASSETS),
                 decode(row.getString("asset_publish_manifest"), ASSETS),
                 Mode.fromWire(row.getString("memory_mode")), decode(row.getString("memory_stages"), MEMORY_STAGES),
-                row.getString("memory_outcomes") != null, row.getBoolean("chat_only"));
+                row.getString("memory_outcomes") != null, row.getBoolean("chat_only"), source,
+                source != null && row.getBoolean("source_settled"));
     }
 }
