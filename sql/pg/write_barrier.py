@@ -30,7 +30,7 @@ def show(value: dict) -> None:
 def pending_in_postgres(dsn: str) -> dict:
     with psycopg.connect(dsn, connect_timeout=5, autocommit=True) as connection:
         connection.execute("SET statement_timeout = '5s'")
-        return connection.execute("""
+        pending = connection.execute("""
             SELECT json_build_object(
                 'generation', ARRAY(
                     SELECT task_id::text || ':' || status
@@ -44,6 +44,54 @@ def pending_in_postgres(dsn: str) -> dict:
                 )
             )
             """).fetchone()[0]
+        versioned_operations = (
+            ("app_source_workspace", "source_deletion", """
+                SELECT w.app_id::text FROM public.app_source_workspace w
+                JOIN public.app a ON a.id = w.app_id
+                WHERE w.workspace_status = 'DELETING' AND a."isDelete" = 0
+                ORDER BY w.deletion_requested_at, w.app_id LIMIT 20
+                """),
+            ("app_source_backup", "source_backup", """
+                SELECT backup_id::text || ':' || phase FROM public.app_source_backup
+                WHERE phase IN ('PINNING', 'PINNED', 'STAGED', 'DELETE_PENDING')
+                   OR (put_bundle_started AND NOT put_bundle_settled)
+                   OR (put_manifest_started AND NOT put_manifest_settled)
+                ORDER BY created_at, backup_id LIMIT 20
+                """),
+            ("app_source_recovery", "source_recovery", """
+                SELECT recovery_id::text || ':' || phase FROM public.app_source_recovery
+                WHERE phase IN ('ISOLATING', 'RESTORING')
+                ORDER BY created_at, recovery_id LIMIT 20
+                """),
+            ("app_source_tombstone", "source_tombstone", """
+                SELECT app_id::text FROM public.app_source_tombstone
+                WHERE completed_at IS NULL ORDER BY deletion_requested_at, app_id LIMIT 20
+                """),
+            ("generation_source_operation", "source_settlement", """
+                SELECT task_id::text FROM public.generation_task
+                WHERE source_repository_id IS NOT NULL AND NOT source_settled
+                ORDER BY created_at, task_id LIMIT 20
+                """),
+            ("generation_source_operation", "source_writes", """
+                SELECT task_id::text || ':' || kind || ':' || operation_id::text
+                FROM public.generation_source_operation WHERE result IS NULL
+                ORDER BY task_id, kind, operation_id LIMIT 20
+                """),
+            ("generation_source_build", "source_builds", """
+                SELECT build_id::text || ':' || status FROM public.generation_source_build
+                WHERE status IN ('preparing', 'running', 'received')
+                ORDER BY build_id LIMIT 20
+                """),
+            ("app_source_release", "source_releases", """
+                SELECT release_id::text || ':' || phase FROM public.app_source_release
+                WHERE phase IN ('PREPARING', 'STAGED')
+                ORDER BY release_id LIMIT 20
+                """),
+        )
+        for table, operation, query in versioned_operations:
+            if connection.execute("SELECT to_regclass(%s)", (f"public.{table}",)).fetchone()[0] is not None:
+                pending[operation] = [row[0] for row in connection.execute(query)]
+        return pending
 
 
 def await_seal(client, key: str, call, epoch: str, timeout: float, interval: float) -> int:
