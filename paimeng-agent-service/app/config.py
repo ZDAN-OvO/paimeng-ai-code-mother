@@ -23,6 +23,10 @@ class Settings(BaseSettings):
     model_name: str = Field(min_length=1)
     model_api_key: SecretStr
     paimeng_workspace_root: Path | None = None
+    paimeng_source_build_root: Path | None = None
+    paimeng_npm_build_network: str | None = None
+    paimeng_npm_proxy_container: str | None = None
+    paimeng_npm_proxy_url: str | None = None
     generation_context_tokens: int = Field(default=16_000, ge=1_000)
     max_tool_calls: int = Field(default=150, ge=1, le=1_000_000)
     internal_api_token: SecretStr
@@ -64,3 +68,11 @@ class Settings(BaseSettings):
             port=self.python_pg_port,
             database=self.python_pg_database,
         )
+
+    @property
+    def source_build_root(self) -> Path | None:
+        if self.paimeng_source_build_root is not None:
+            return self.paimeng_source_build_root
+        if self.paimeng_workspace_root is not None:
+            return self.paimeng_workspace_root / "source_builds"
+        return None

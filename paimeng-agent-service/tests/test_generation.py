@@ -3,7 +3,7 @@ import logging
 from functools import partial
 from unittest.mock import AsyncMock
 from urllib.parse import quote
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import httpx
 import pytest
@@ -408,6 +408,179 @@ def test_enhanced_chat_reads_memory_and_reports_writes_through_internal_events(g
         assert write_tools == set()
         assert staged == []
         assert "memoryChanges" not in events[-1][1]
+
+
+def test_versioned_generation_retries_original_write_and_never_writes_staging(generation):
+    client, _, turns, requests, start = generation
+    workspace, request = start("multi_file")
+    workspace.rmdir()
+    request.update(workspaceGeneration=7, sourceContext={"draft": {"revision": 41}, "currentPreview": None})
+    seen = []
+    commit = "a" * 40
+    build_id = str(uuid4())
+    revision = "revision-one"
+
+    def java(inbound):
+        body = json.loads(inbound.content)
+        action = inbound.url.path.rsplit("/", 1)[-1]
+        assert inbound.url.path == f"/api/internal/v1/source/apps/123/tasks/{request['taskId']}/{action}"
+        assert inbound.headers["X-Internal-Token"] == HEADERS["X-Internal-Token"]
+        assert inbound.headers["X-Task-Execution-Token"] == request["executionToken"]
+        assert body.pop("workspaceGeneration") == 7
+        seen.append((action, body))
+        if action == "write" and sum(name == "write" for name, _ in seen) == 1:
+            raise httpx.ReadTimeout("合成超时")
+        if action == "operation":
+            assert body == {"operation": "write", "operationId": seen[0][1]["operationId"]}
+            return httpx.Response(404)
+        if action == "write":
+            assert body == seen[0][1]
+        if action == "read":
+            return httpx.Response(200, json={"path": "index.html", "content": "<p>before</p>", "revision": revision})
+        if action == "modify":
+            assert body["expectedRevision"] == revision
+            assert (body["oldText"], body["newText"]) == ("before", "after")
+        if action == "delete":
+            assert body["path"] == "obsolete.txt"
+        if action == "freeze":
+            return httpx.Response(200, json={"commitId": commit, "revision": 42})
+        if action == "build":
+            assert body["commitId"] == commit
+            return httpx.Response(200, json={"buildId": build_id, "commitId": commit, "status": "running"})
+        if action == "build-status":
+            assert body == {"buildId": build_id}
+            return httpx.Response(200, json={"buildId": build_id, "commitId": commit, "status": "received"})
+        assert UUID(body["operationId"]).version == 4
+        return httpx.Response(200, json={"path": body["path"], "revision": "new-revision", "changed": True})
+
+    client.app.state.generation.source_client.transport = httpx.MockTransport(java)
+    turns.extend([
+        [
+            *_call(0, "w", "writeFile", {"relativeFilePath": "index.html", "content": "<p>before</p>"}),
+            *_call(1, "r", "readFile", {"relativeFilePath": "index.html"}),
+            *_call(2, "m", "modifyFile", {"relativeFilePath": "index.html", "oldContent": "before", "newContent": "after"}),
+            *_call(3, "d", "deleteFile", {"relativeFilePath": "obsolete.txt"}),
+            *_call(4, "e", "exit", {}), _finish(),
+        ],
+        [_text("已生成新版。"), _finish()],
+    ])
+    events = _events(client.post(RUN_URL, json=request, headers=HEADERS))
+
+    assert [action for action, _ in seen] == ["write", "operation", "write", "read", "modify", "delete", "freeze",
+                                              "build", "build-status"]
+    assert events[-1][0] == "completed"
+    assert events[-1][1]["buildResult"]["buildId"] == build_id
+    assert events[-1][1]["buildResult"]["commitId"] == commit
+    assert "chatOnly" not in events[-1][1]
+    assert not workspace.exists()
+    assert "sourceContext" in str(requests[0]["input"]) and "41" in str(requests[0]["input"])
+
+
+@pytest.mark.parametrize("preview_outcome", [None, "succeeded", "failed"])
+def test_versioned_history_never_builds_draft(generation, preview_outcome):
+    client, _, turns, requests, start = generation
+    workspace, request = start("vue_project", "查看这个应用的历史版本")
+    workspace.rmdir()
+    request["workspaceGeneration"] = 9
+    commit = "c" * 40
+    other = "d" * 40
+    artifact = {
+        "buildId": str(uuid4()), "commitId": commit, "artifactId": str(uuid4()), "previewUrl": "/preview/fixture",
+    }
+    seen = []
+
+    def java(inbound):
+        body = json.loads(inbound.content)
+        assert body.pop("workspaceGeneration") == 9
+        action = inbound.url.path.rsplit("/", 1)[-1]
+        seen.append(action)
+        if action == "log":
+            assert body == {"limit": 10, "beforeCommitId": other}
+            return httpx.Response(200, json={"commits": [{"commitId": commit, "taskId": request["taskId"]}]})
+        if action == "diff":
+            assert body == {"fromCommitId": other, "toCommitId": commit, "path": "src/App.vue"}
+            return httpx.Response(200, json={"diff": "+更新内容"})
+        if action == "show":
+            assert body == {"commitId": commit, "path": "src/App.vue"}
+            return httpx.Response(200, json={"content": "<template/>"})
+        if action == "build":
+            assert body["history"] is True and body["commitId"] == commit and body["currentEnvironment"] is True
+            return httpx.Response(200, json={"buildId": artifact["buildId"], "commitId": commit, "status": "received"})
+        if action == "build-status":
+            assert body == {"buildId": artifact["buildId"]}
+            result = artifact if preview_outcome == "succeeded" else {
+                "buildId": artifact["buildId"], "commitId": commit, "errorCode": "INCOMPATIBLE_LOCKFILE",
+            }
+            return httpx.Response(200, json={**result, "status": preview_outcome})
+        raise AssertionError(f"纯历史任务触发了 {action}")
+
+    client.app.state.generation.source_client.transport = httpx.MockTransport(java)
+    history_calls = [
+        *_call(0, "l", "sourceLog", {"limit": 10, "beforeCommitId": other}),
+        *_call(1, "d", "sourceDiff", {"fromCommitId": other, "toCommitId": commit, "path": "src/App.vue"}),
+        *_call(2, "s", "sourceShow", {"commitId": commit, "path": "src/App.vue"}),
+    ]
+    if preview_outcome:
+        history_calls += _call(3, "p", "previewSourceVersion", {"commitId": commit, "currentEnvironment": True})
+    turns.extend([
+        [*history_calls, *_call(4, "e", "exit", {}), _finish()],
+        [_text("已查阅历史。"), _finish()],
+    ])
+    events = _events(client.post(RUN_URL, json=request, headers=HEADERS))
+
+    assert seen == ["log", "diff", "show"] + (["build", "build-status"] if preview_outcome else [])
+    assert events[-1][0] == "completed" and events[-1][1]["chatOnly"] is True
+    assert events[-1][1]["buildResult"] is None
+    assert [data for kind, data in events if kind == "history_preview"] == ([artifact] if preview_outcome == "succeeded" else [])
+    if preview_outcome == "failed":
+        assert "INCOMPATIBLE_LOCKFILE" in str(requests[-1]["input"])
+    assert not workspace.exists()
+
+
+def test_versioned_restores_use_server_commit_and_active_build(generation):
+    client, _, turns, _, start = generation
+    workspace, request = start("multi_file")
+    workspace.rmdir()
+    request["workspaceGeneration"] = 7
+    target, restored = "c" * 40, "d" * 40
+    seen = []
+
+    def java(inbound):
+        body = json.loads(inbound.content)
+        action = inbound.url.path.rsplit("/", 1)[-1]
+        seen.append(action)
+        if action == "list":
+            assert body["path"] == "src"
+            return httpx.Response(200, json={"paths": ["src/a.txt"]})
+        assert UUID(body["operationId"]).version == 4
+        if action == "restore-file":
+            assert body["commitId"] == target and body["path"] == "src/a.txt"
+            return httpx.Response(200, json={"path": "src/a.txt", "revision": "new", "changed": True})
+        if action == "commit":
+            assert body["message"] == "保存单文件恢复"
+            return httpx.Response(200, json={"commitId": target, "revision": 1})
+        if action == "restore":
+            assert body["commitId"] == target
+            return httpx.Response(200, json={"commitId": restored, "revision": 2})
+        assert action == "build" and body["commitId"] == restored
+        return httpx.Response(200, json={"buildId": str(uuid4()), "commitId": restored, "status": "succeeded"})
+
+    client.app.state.generation.source_client.transport = httpx.MockTransport(java)
+    turns.extend([
+        [
+            *_call(0, "l", "readDir", {"relativeDirPath": "src"}),
+            *_call(1, "f", "restoreSourceFile", {"commitId": target, "path": "src/a.txt"}),
+            *_call(2, "c", "sourceCommit", {"message": "保存单文件恢复"}),
+            *_call(3, "r", "restoreSourceVersion", {"commitId": target}),
+            *_call(4, "e", "exit", {}), _finish(),
+        ],
+        [_text("已恢复并构建。"), _finish()],
+    ])
+    events = _events(client.post(RUN_URL, json=request, headers=HEADERS))
+
+    assert seen == ["list", "restore-file", "commit", "restore", "build"]
+    assert events[-1][0] == "completed" and events[-1][1]["buildResult"]["commitId"] == restored
+    assert not workspace.exists()
 
 
 def test_multi_file_no_write_can_keep_valid_existing_preview(generation):

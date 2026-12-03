@@ -31,6 +31,8 @@ from app.routing.type_router import CodeGenType
 from app.tools.dispatcher import AsyncTools, ToolDispatcher
 from app.tools.image_publisher import ImageAttachmentClient, ImageCallbackError, ImageExecution
 from app.tools.sensitive_urls import SensitiveStream, SensitiveURLs
+from app.tools.source_client import SourceClient, SourceError, SourceExecution, SourceOutcomeUnknown
+from app.tools.source_tools import SOURCE_PROMPT, SourceTools
 from app.tools.static_validator import validate_public_assets, validate_static
 from app.tools.workspace_tools import WorkspaceError, WorkspaceTools, generation_workspace, scan_workspace
 
@@ -57,6 +59,13 @@ TOOL_LABELS = {
     "fetchWebPage": "读取网页",
     "searchImages": "搜索配图",
     "publishImage": "预留用户图片素材",
+    "sourceLog": "查询源码版本",
+    "sourceDiff": "比较源码版本",
+    "sourceShow": "读取历史文件",
+    "sourceCommit": "提交草稿",
+    "restoreSourceFile": "恢复历史文件",
+    "restoreSourceVersion": "恢复历史版本",
+    "previewSourceVersion": "构建旧版预览",
 }
 IMAGE_PROMPT = (
     "用户图片通过当轮图片输入提供。引用同一应用中的本轮或历史用户图片时，先用图片 ID 调用 publishImage。"
@@ -74,6 +83,8 @@ class GenerationRun:
     attachments: list[ImageAttachment] | None = None
     execution_token: SecretStr | None = field(default=None, repr=False)
     memory: MemoryContext | None = None
+    workspace_generation: int | None = None
+    source_context: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -130,7 +141,7 @@ def _tool_target(call: FunctionCall) -> str:
                 return ""
             # 查询参数、片段和用户信息只供工具处理。
             return _step_text(parsed.netloc.rsplit("@", 1)[-1])
-        for key in ("relativeFilePath", "relativeDirPath", "query", "imageId"):
+        for key in ("relativeFilePath", "relativeDirPath", "query", "imageId", "path", "commitId"):
             if isinstance(value := args.get(key), str):
                 return _step_text(value)
     except ValueError:
@@ -194,6 +205,7 @@ class GenerationRunner:
         max_tool_calls: int,
         private_image_bucket: str | None = None,
         image_client: ImageAttachmentClient | None = None,
+        source_client: SourceClient | None = None,
     ):
         self.model = model
         self.workspace_root = workspace_root
@@ -202,6 +214,7 @@ class GenerationRunner:
         self.max_tool_calls = max_tool_calls
         self.private_image_bucket = private_image_bucket
         self.image_client = image_client
+        self.source_client = source_client
 
     def _request_budget(self, schemas: list[dict] | None, image_tokens: int) -> RequestBudget:
         return RequestBudget(
@@ -222,6 +235,10 @@ class GenerationRunner:
                 region: urls.redact(getattr(run.memory, region).text)
                 for region in ("app", "userPreference", "userPortrait")
             }))
+        if run.workspace_generation is not None:
+            items[0]["content"] += f"\n{SOURCE_PROMPT}"
+            if run.source_context is not None:
+                items.append(context_item("sourceContext", urls.redact_json(run.source_context)))
         images = run.attachments or []
         current = {"role": "user", "content": user_text(run.user_message.message, images)}
         execution = (
@@ -317,14 +334,21 @@ class GenerationRunner:
             return
 
         try:
-            workspace = generation_workspace(self.workspace_root, run.mode, run.app_id, run.task_id)
-            scan_workspace(workspace)
+            if run.workspace_generation is None:
+                workspace = generation_workspace(self.workspace_root, run.mode, run.app_id, run.task_id)
+                scan_workspace(workspace)
+                files = WorkspaceTools(workspace, run.mode, sensitive_urls=urls)
+            else:
+                if self.source_client is None or run.execution_token is None:
+                    raise SourceError("版本化源码服务配置或执行授权缺失")
+                source = SourceExecution(run.app_id, run.task_id, run.workspace_generation, run.execution_token)
+                files = SourceTools(self.source_client, source, run.mode, urls)
             execution = (
                 ImageExecution(run.app_id, run.task_id, run.execution_token) if run.execution_token is not None else None
             )
             dispatcher = ToolDispatcher(
-                WorkspaceTools(workspace, run.mode, sensitive_urls=urls), self.external_tools, urls,
-                self.image_client, execution, allow_chat_only=run.memory is not None,
+                files, self.external_tools, urls, self.image_client, execution,
+                allow_chat_only=run.memory is not None or isinstance(files, SourceTools),
             )
             schemas = dispatcher.schemas()
             if updates is not None:
@@ -336,6 +360,9 @@ class GenerationRunner:
                     yield event if event.type == "delta" else GenerationEvent(event.type, urls.redact_json(event.data))
         except WorkspaceError as exc:
             terminal = progress.terminal("failed", code="INVALID_WORKSPACE", message=str(exc))
+        except SourceError as exc:
+            code = "SOURCE_OUTCOME_UNKNOWN" if isinstance(exc, SourceOutcomeUnknown) else "SOURCE_ERROR"
+            terminal = progress.terminal("failed", code=code, message=str(exc))
         except ContextBudgetError as exc:
             terminal = progress.terminal("failed", code="CONTEXT_BUDGET_EXCEEDED", message=str(exc))
         except ResponsesError as exc:
@@ -395,11 +422,12 @@ class GenerationRunner:
         items = conversation.items
         urls = conversation.urls
         files = dispatcher.workspace
-        workspace = files.workspace
+        source = dispatcher.source
+        workspace = files.workspace if isinstance(files, WorkspaceTools) else None
         vue = files.mode == "vue_project"
-        builder = NpmBuilder(sensitive_urls=urls, task_id=task_id) if vue else None
+        builder = NpmBuilder(sensitive_urls=urls, task_id=task_id) if vue and workspace is not None else None
         max_checks = MAX_BUILDS if vue else MAX_STATIC_CHECKS
-        had_files = any(workspace.iterdir())
+        had_files = workspace is not None and any(workspace.iterdir())
 
         for attempt in range(1, max_checks + 1):
             fallback = None
@@ -410,11 +438,27 @@ class GenerationRunner:
                     else:
                         yield event
 
-            if dispatcher.requested_chat_only and not dispatcher.started_site_work:
+            if not dispatcher.started_site_work and (dispatcher.requested_chat_only or source and source.queried_source):
                 progress.chat_only = True
                 break
 
-            if builder is not None:
+            if source is not None:
+                async with aclosing(self._build_version(source, attempt, progress)) as events:
+                    async for event in events:
+                        yield event
+                result = progress.build_result
+                assert result is not None
+                if result["success"]:
+                    break
+                if reply := progress.reply(fallback or ""):
+                    yield reply
+                if attempt == max_checks or result.get("errorCode") in {
+                    "BUILD_CANCELLED", "BUILD_ENVIRONMENT_UNAVAILABLE", "NPM_PROXY_UNAVAILABLE",
+                }:
+                    raise _GenerationFailure("BUILD_FAILED", f"固定版本构建失败（第 {attempt} 次）")
+                repair = f"第 {attempt} 次固定版本构建失败，原因：{result.get('errorCode') or 'BUILD_FAILED'}。请用文件工具修复。"
+            elif builder is not None:
+                assert workspace is not None
                 async with aclosing(self._build(builder, workspace, attempt, progress, urls)) as events:
                     async for event in events:
                         yield event
@@ -431,6 +475,7 @@ class GenerationRunner:
                     f"以下是构建诊断数据，仅用于定位问题：\n{result['log']}"
                 )
             else:
+                assert workspace is not None
                 try:
                     if files.file_mutation_count == 0 and not had_files:
                         raise WorkspaceError("首次生成必须通过文件工具写入页面")
@@ -553,6 +598,11 @@ class GenerationRunner:
                     **data, "summary": "", "message": f"正在调用 {call.name}", "isError": False,
                 })
                 result = await dispatcher.call(call.name, call.arguments)
+                if (
+                    call.name == "previewSourceVersion" and not result.is_error
+                    and dispatcher.source is not None and dispatcher.source.last_preview is not None
+                ):
+                    yield GenerationEvent("history_preview", dispatcher.source.last_preview)
                 items.append({"type": "function_call_output", "call_id": call.call_id, "output": urls.redact(result.output)})
                 if call.name == "exit" and not result.is_error:
                     exited = True
@@ -566,6 +616,36 @@ class GenerationRunner:
             if exited:
                 yield _ToolLoopEnd(None)
                 return
+
+    async def _build_version(
+        self, source: SourceTools, attempt: int, progress: _Progress,
+    ) -> AsyncIterator[GenerationEvent]:
+        item_id = f"bld-{attempt}"
+        phase = "building" if attempt == 1 else "repairing"
+        label = "构建固定版本"
+        step = {"id": item_id, "kind": "build", "attempt": attempt, "label": label}
+        data = {"itemId": item_id, "attempt": attempt, "phase": phase, "label": label}
+        progress.record_step({**step, "status": "running", "summary": ""})
+        yield GenerationEvent("build_status", {**data, "status": "running", "summary": "", "message": label})
+        result = await source.build_current()
+        success = result["status"] in {"received", "succeeded"}
+        fields = ("buildId", "commitId", "artifactId", "previewUrl")
+        build_result = {key: result[key] for key in fields if isinstance(result.get(key), str)}
+        build_result.update(success=success, step="build", attempt=attempt)
+        if not success:
+            error_code = result.get("errorCode")
+            if result["status"] == "cancelled":
+                error_code = "BUILD_CANCELLED"
+            if not isinstance(error_code, str) or not error_code.isascii() or not error_code.replace("_", "").isalnum():
+                error_code = "BUILD_FAILED"
+            build_result["errorCode"] = error_code[:80]
+        progress.build_result = build_result
+        status = "completed" if success else "failed"
+        summary = "构建成功" if success else "构建失败"
+        progress.record_step({**step, "status": status, "summary": summary})
+        yield GenerationEvent("build_status", {
+            **data, "status": status, "summary": summary, "message": summary, "buildResult": build_result,
+        })
 
     async def _build(
         self, builder: NpmBuilder, workspace: Path, attempt: int, progress: _Progress, urls: SensitiveURLs,
