@@ -28,3 +28,25 @@ export function profileRequestError(error: unknown, fallback: string) {
   }
   return fallback
 }
+
+export type ProfileMemoryRegion = 'userPreference' | 'userPortrait'
+
+export interface ProfileMemoryDocument {
+  text: string
+  version: string
+}
+
+type ProfileMemoryResponse<T> = { code: number; message?: string; data?: T }
+
+export function getProfileMemory() {
+  return request.get<ProfileMemoryResponse<Record<ProfileMemoryRegion, ProfileMemoryDocument>>>(
+    '/user/profile/memory',
+  )
+}
+
+export function saveProfileMemory(region: ProfileMemoryRegion, text: string, baseVersion: string) {
+  return request.put<ProfileMemoryResponse<ProfileMemoryDocument & { overwritten: boolean }>>(
+    `/user/profile/memory/${region}`,
+    { text, baseVersion },
+  )
+}

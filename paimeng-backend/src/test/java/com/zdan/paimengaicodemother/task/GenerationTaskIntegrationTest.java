@@ -32,6 +32,7 @@ import com.zdan.paimengaicodemother.manager.CosManager;
 import com.zdan.paimengaicodemother.model.entity.User;
 import com.zdan.paimengaicodemother.model.vo.ChatImageVO;
 import com.zdan.paimengaicodemother.ratelimiter.aspect.RateLimitAspect;
+import com.zdan.paimengaicodemother.service.UserProfileMemoryService;
 import com.zdan.paimengaicodemother.service.AppService;
 import com.zdan.paimengaicodemother.service.ChatImageService;
 import com.zdan.paimengaicodemother.service.ScreenshotService;
@@ -1906,6 +1907,69 @@ class GenerationTaskIntegrationTest {
 
     private String barrierCommand(String... arguments) {
         return redis.execute(barrierScript, List.of(prefix + "barrier:writes"), (Object[]) arguments);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void manualMemoryAndAgentShareVersionsAndNextTaskReadsClearedRegion(boolean manualFirst) throws Exception {
+        addMemoryUser();
+        memoryMode.set(Mode.ENABLED);
+        var profile = new UserProfileMemoryService(db);
+        profile.save(user, "userPortrait", "保留画像", "0");
+        var firstSnapshot = new AtomicReference<JsonNode>();
+        var started = new CountDownLatch(1);
+        var mayCommit = new CountDownLatch(1);
+        runScript.set((exchange, body) -> {
+            firstSnapshot.set(body.at("/memory/userPreference"));
+            startEvents(exchange);
+            send(exchange, "memory-staged", Map.of("region", "userPreference", "operation", "correct"));
+            started.countDown();
+            waitFor(mayCommit);
+            send(exchange, "completed", Map.of("content", BODY, "chatOnly", true, "memoryChanges",
+                    List.of(Map.of("region", "userPreference", "version", 0, "text", "Agent 的偏好"))));
+        });
+
+        var engine = coordinator(mock(GenerationRateLimitService.class));
+        var first = engine.submit(app, "更新偏好", "memory-write-order", user).taskId();
+        UserProfileMemoryService.SavedMemory manual;
+        try {
+            assertThat(started.await(10, TimeUnit.SECONDS)).isTrue();
+            assertThat(firstSnapshot.get().path("text").asText()).isEqualTo("初始偏好");
+            assertThat(firstSnapshot.get().path("version").asLong()).isZero();
+            if (manualFirst) {
+                manual = profile.save(user, "userPreference", "我的偏好", "0");
+                mayCommit.countDown();
+                awaitTerminal(first);
+            } else {
+                mayCommit.countDown();
+                awaitTerminal(first);
+                assertThat(preference()).isEqualTo("Agent 的偏好");
+                manual = profile.save(user, "userPreference", "我的偏好", "0");
+            }
+        } finally {
+            mayCommit.countDown();
+        }
+        assertThat(manual.overwritten()).isEqualTo(!manualFirst);
+        assertThat(memoryOutcomes(first).path("userPreference").asText())
+                .isEqualTo(manualFirst ? "conflict" : "saved");
+        assertThat(preference()).isEqualTo("我的偏好");
+        var seen = new AtomicReference<JsonNode>();
+        runScript.set((exchange, body) -> {
+            seen.set(body.path("memory"));
+            startEvents(exchange);
+            send(exchange, "completed", Map.of("content", BODY, "chatOnly", true));
+        });
+
+        awaitTerminal(engine.submit(app, "查看偏好", "memory-manual-next", user).taskId());
+        assertThat(seen.get().at("/userPreference/text").asText()).isEqualTo("我的偏好");
+        assertThat(seen.get().at("/userPreference/version").asText()).isEqualTo(manual.version());
+
+        var cleared = profile.save(user, "userPreference", "", manual.version());
+        awaitTerminal(engine.submit(app, "查看清空后的偏好", "memory-cleared-next", user).taskId());
+        assertThat(seen.get().at("/userPreference/text").asText()).isEmpty();
+        assertThat(seen.get().at("/userPreference/version").asText()).isEqualTo(cleared.version());
+        assertThat(seen.get().at("/userPortrait/text").asText()).isEqualTo("保留画像");
+        assertThat(seen.get().at("/userPortrait/version").asInt()).isEqualTo(1);
     }
 
     @ParameterizedTest
