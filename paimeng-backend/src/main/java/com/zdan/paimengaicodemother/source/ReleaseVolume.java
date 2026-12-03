@@ -3,6 +3,7 @@ package com.zdan.paimengaicodemother.source;
 import com.zdan.paimengaicodemother.config.WorkspaceProperties;
 import java.io.IOException;
 import java.io.OutputStream;
+import java.nio.channels.Channels;
 import java.nio.channels.FileChannel;
 import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.FileVisitResult;
@@ -18,6 +19,7 @@ import java.util.HexFormat;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.TreeMap;
 import java.util.UUID;
 import org.springframework.stereotype.Component;
@@ -25,6 +27,7 @@ import org.springframework.stereotype.Component;
 import static java.nio.file.LinkOption.NOFOLLOW_LINKS;
 import static java.nio.file.StandardCopyOption.ATOMIC_MOVE;
 import static java.nio.file.StandardCopyOption.REPLACE_EXISTING;
+import static java.nio.file.StandardOpenOption.CREATE_NEW;
 import static java.nio.file.StandardOpenOption.WRITE;
 
 /** 由 Java 持有应用交付锁和产物锁时操作。代理只读挂载部署根。 */
@@ -187,9 +190,11 @@ public final class ReleaseVolume {
                 Path result = file;
                 if (destination != null) {
                     result = destination.resolve(relative);
-                    Files.copy(file, result, NOFOLLOW_LINKS);
-                    SourcePaths.singleFile(result);
-                    try (var channel = FileChannel.open(result, WRITE, NOFOLLOW_LINKS)) {
+                    try (var input = Files.newInputStream(file, NOFOLLOW_LINKS);
+                         var channel = FileChannel.open(result, Set.of(CREATE_NEW, WRITE, NOFOLLOW_LINKS),
+                                 PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")))) {
+                        input.transferTo(Channels.newOutputStream(channel));
+                        SourcePaths.singleFile(result);
                         Files.setPosixFilePermissions(result, PosixFilePermissions.fromString("r--r--r--"));
                         channel.force(true);
                     }
