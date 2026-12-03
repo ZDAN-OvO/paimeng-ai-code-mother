@@ -27,6 +27,8 @@ MAX_LOG_LINE_BYTES = 8192
 ERROR_LINE = re.compile(r"\b(error|failed|cannot|exception|enoent|npm err)\b", re.IGNORECASE)
 PROXY_VARIABLES = ("HTTP_PROXY", "HTTPS_PROXY", "FTP_PROXY", "NO_PROXY", "ALL_PROXY")
 TASK_LABEL = "paimeng.task_id"
+BUILD_LABEL = "paimeng.build_id"
+BUILD_CONTAINER_PREFIX = "paimeng-source-npm-"
 
 
 @dataclass(frozen=True)
@@ -103,9 +105,13 @@ async def _docker_output(arguments: list[str], push: Callable[[bytes], None]) ->
 
 
 async def _task_containers(task_id: UUID) -> list[str] | None:
+    return await _labeled_containers(TASK_LABEL, task_id)
+
+
+async def _labeled_containers(label: str, identifier: UUID) -> list[str] | None:
     output = bytearray()
     code = await _docker_output(
-        ["ps", "--all", "--quiet", "--no-trunc", "--filter", f"label={TASK_LABEL}={task_id}"],
+        ["ps", "--all", "--quiet", "--no-trunc", "--filter", f"label={label}={identifier}"],
         output.extend,
     )
     ids = output.split()
@@ -115,14 +121,35 @@ async def _task_containers(task_id: UUID) -> list[str] | None:
 
 
 async def stop_task_containers(task_id: UUID) -> bool:
+    return await _stop_containers(TASK_LABEL, task_id)
+
+
+async def stop_build_containers(build_id: UUID) -> bool:
+    return await _stop_containers(BUILD_LABEL, build_id)
+
+
+async def docker_daemon_id() -> str | None:
+    output = bytearray()
+    try:
+        async with asyncio.timeout(10):
+            status = await _docker_output(["info", "--format", "{{.ID}}"], output.extend)
+    except (OSError, TimeoutError):
+        return None
+    value = output.strip()
+    if status == 0 and re.fullmatch(rb"[A-Za-z0-9:-]{16,128}", value):
+        return value.decode("ascii")
+    return None
+
+
+async def _stop_containers(label: str, identifier: UUID) -> bool:
     try:
         async with asyncio.timeout(2.5):
-            ids = await _task_containers(task_id)
+            ids = await _labeled_containers(label, identifier)
             if not ids:
                 return ids == []
             await _docker(["rm", "--force", *ids], _CommandLog())
             # 另一个请求也可能先删掉容器，以重查结果为准。
-            return await _task_containers(task_id) == []
+            return await _labeled_containers(label, identifier) == []
     except (OSError, TimeoutError):
         return False
 
@@ -153,23 +180,27 @@ def _mount(workspace: Path) -> str:
 async def _run_container(
     workspace: Path, step: str, command: list[str], timeout: int, *, network: bool = False,
     sensitive_urls: SensitiveURLs | None = None, task_id: UUID | None = None,
+    build_id: UUID | None = None, proxy_network: str | None = None, proxy_host: str | None = None,
 ) -> BuildResult:
-    name = f"paimeng-npm-{uuid4().hex}"
+    name = f"{BUILD_CONTAINER_PREFIX}{build_id.hex}-{step}" if build_id is not None else f"paimeng-npm-{uuid4().hex}"
     user = "1000:1000"
     if os.name == "posix" and os.geteuid() != 0:
         user = f"{os.geteuid()}:{os.getegid()}"
     # Docker CLI 可以把本机配置的代理 URL 自动注入容器，其中可能带认证信息。
     empty_proxies = [f"--env={name}=" for key in PROXY_VARIABLES for name in (key, key.lower())]
     create = [
-        "create", "--name", name, "--pull", "missing", "--init", "--log-driver=none", "--entrypoint", command[0],
+        "create", "--name", name, "--pull", "never" if build_id else "missing",
+        "--init", "--log-driver=none", "--entrypoint", command[0],
         "--user", user, "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges=true",
         "--pids-limit", "128", "--memory", "768m", "--memory-swap", "768m", "--cpus", "2",
-        "--network", "bridge" if network else "none",
+        "--network", proxy_network or ("bridge" if network else "none"),
         "--mount", _mount(workspace), "--workdir", "/workspace",
         "--tmpfs", "/tmp:rw,nosuid,nodev,size=512m,mode=1777",
         "--env", "HOME=/tmp", "--env", "NPM_CONFIG_CACHE=/tmp/npm-cache", "--env", "CI=true",
         *empty_proxies,
         *([f"--label={TASK_LABEL}={task_id}"] if task_id is not None else []),
+        *([f"--label={BUILD_LABEL}={build_id}"] if build_id is not None else []),
+        *(["--dns=127.0.0.1", "--add-host", proxy_host] if proxy_host is not None else []),
         NODE_IMAGE, *command[1:],
     ]
     log = _CommandLog(sensitive_urls)
