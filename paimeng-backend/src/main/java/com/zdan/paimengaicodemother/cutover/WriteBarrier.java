@@ -52,6 +52,11 @@ public class WriteBarrier {
         return start("recover", operation, "");
     }
 
+    /** 供已停写的独立灾备操作使用。 */
+    public Ticket recoverWhilePaused(String operation) {
+        return start("recover-closed", operation, "");
+    }
+
     private Ticket start(String action, String operation, String parent) {
         String id = UUID.randomUUID().toString();
         String result = redis.execute(SCRIPT, keys, action, id, operation, parent);
@@ -59,7 +64,7 @@ public class WriteBarrier {
             return new Ticket(id, operation);
         }
         if ("closed".equals(result) || "missing".equals(result)) {
-            if ("recover".equals(action)) {
+            if ("recover".equals(action) || "recover-closed".equals(action)) {
                 return null;
             }
             if ("begin".equals(action)) {
