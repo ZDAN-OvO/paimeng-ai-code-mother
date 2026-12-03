@@ -1,13 +1,17 @@
 package com.zdan.paimengaicodemother.controller;
 
 import com.zdan.paimengaicodemother.config.WorkspaceProperties;
+import com.zdan.paimengaicodemother.source.SourceArtifacts;
+import com.zdan.paimengaicodemother.source.state.SourceWorkspaceStore;
 import com.zdan.paimengaicodemother.task.GenerationTaskStore;
 import com.zdan.paimengaicodemother.task.WorkspaceResponseSnapshot;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.core.io.Resource;
 import org.springframework.http.HttpHeaders;
+import org.springframework.http.MediaTypeFactory;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
@@ -20,6 +24,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
+import java.util.UUID;
 import java.util.regex.Pattern;
 
 /**
@@ -46,9 +51,20 @@ public class StaticResourceController {
     private final WorkspaceProperties workspaceProperties;
     private final GenerationTaskStore taskStore;
 
+    private final SourceWorkspaceStore sourceStates;
+    private final SourceArtifacts sourceArtifacts;
+
     public StaticResourceController(WorkspaceProperties workspaceProperties, GenerationTaskStore taskStore) {
+        this(workspaceProperties, taskStore, null, null);
+    }
+
+    @Autowired
+    public StaticResourceController(WorkspaceProperties workspaceProperties, GenerationTaskStore taskStore,
+                                    SourceWorkspaceStore sourceStates, SourceArtifacts sourceArtifacts) {
         this.workspaceProperties = workspaceProperties;
         this.taskStore = taskStore;
+        this.sourceStates = sourceStates;
+        this.sourceArtifacts = sourceArtifacts;
     }
 
     @GetMapping("/" + EDITOR_SCRIPT)
@@ -79,6 +95,10 @@ public class StaticResourceController {
             response.setStatus(HttpServletResponse.SC_NOT_FOUND);
             return;
         }
+        if (sourceStates != null && sourceStates.isVersioned(appId)) {
+            response.setStatus(HttpServletResponse.SC_NOT_FOUND);
+            return;
+        }
         String matched = (String) request.getAttribute(HandlerMapping.PATH_WITHIN_HANDLER_MAPPING_ATTRIBUTE);
         String resourcePath = matched.substring(("/static/" + deployKey).length());
         if (resourcePath.isEmpty()) {
@@ -93,6 +113,45 @@ public class StaticResourceController {
                 return;
             }
             response.setContentType(getContentTypeWithCharset(resourcePath.equals("/") ? "index.html" : resourcePath));
+            snapshot.send(response);
+        }
+    }
+
+    @GetMapping("/v/{capability}/**")
+    public void serveVersionedResource(@PathVariable String capability, HttpServletRequest request,
+                                       HttpServletResponse response) throws IOException {
+        response.setHeader(HttpHeaders.CACHE_CONTROL, "private, no-store");
+        response.setHeader("Referrer-Policy", "no-referrer");
+        response.setHeader("X-Content-Type-Options", "nosniff");
+        UUID token;
+        try {
+            token = UUID.fromString(capability);
+        } catch (IllegalArgumentException invalid) {
+            response.setStatus(HttpServletResponse.SC_NOT_FOUND);
+            return;
+        }
+        String matched = (String) request.getAttribute(HandlerMapping.PATH_WITHIN_HANDLER_MAPPING_ATTRIBUTE);
+        String suffix = matched.substring(("/static/v/" + capability).length());
+        if (sourceArtifacts == null || !token.toString().equals(capability) || !suffix.startsWith("/")) {
+            response.setStatus(HttpServletResponse.SC_NOT_FOUND);
+            return;
+        }
+        String resource = suffix.equals("/") ? "index.html" : suffix.substring(1);
+        try (var snapshot = sourceArtifacts.snapshot(token, resource, (file, editable, output) -> {
+            if (editable && resource.endsWith(".html")) {
+                output.write(previewHtml(file, "/v" + suffix));
+            } else {
+                Files.copy(file, output);
+            }
+        })) {
+            if (snapshot == null) {
+                response.setStatus(HttpServletResponse.SC_NOT_FOUND);
+                return;
+            }
+            String type = getContentTypeWithCharset(resource);
+            response.setContentType(type.equals("application/octet-stream")
+                    ? MediaTypeFactory.getMediaType(resource).map(Object::toString).orElse(type)
+                    : type);
             snapshot.send(response);
         }
     }

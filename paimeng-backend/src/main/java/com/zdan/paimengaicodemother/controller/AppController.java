@@ -21,6 +21,12 @@ import com.zdan.paimengaicodemother.model.vo.AppVO;
 import com.zdan.paimengaicodemother.service.AppService;
 import com.zdan.paimengaicodemother.service.ProjectDownloadService;
 import com.zdan.paimengaicodemother.service.UserService;
+import com.zdan.paimengaicodemother.source.state.VersionedAppOperations;
+import com.zdan.paimengaicodemother.source.state.VersionedAppHandlers.AppStatus;
+import com.zdan.paimengaicodemother.source.state.VersionedAppHandlers.Confirmation;
+import com.zdan.paimengaicodemother.source.state.VersionedAppHandlers.ConfirmRequest;
+import com.zdan.paimengaicodemother.source.state.VersionedAppHandlers.Publication;
+import com.zdan.paimengaicodemother.source.state.VersionedAppHandlers.PublishRequest;
 import com.zdan.paimengaicodemother.task.GenerationTaskCoordinator;
 import com.zdan.paimengaicodemother.task.GenerationTaskCoordinator.Cancellation;
 import com.zdan.paimengaicodemother.task.GenerationTaskCoordinator.Submission;
@@ -29,6 +35,7 @@ import com.zdan.paimengaicodemother.task.GenerationTaskCoordinator.Summary;
 import com.zdan.paimengaicodemother.task.TaskEventSubscriptions;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.cache.annotation.Cacheable;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
@@ -38,6 +45,7 @@ import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
 import java.time.LocalDateTime;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 
 /**
@@ -55,6 +63,9 @@ public class AppController {
     private final WorkspaceProperties workspaceProperties;
     private final GenerationTaskCoordinator tasks;
     private final TaskEventSubscriptions subscriptions;
+
+    @Autowired(required = false)
+    private VersionedAppOperations versionedApps;
 
     public AppController(AppService appService,
                          UserService userService,
@@ -94,6 +105,10 @@ public class AppController {
         if (!app.getUserId().equals(loginUser.getId())) {
             throw new BusinessException(ErrorCode.NO_AUTH_ERROR, "无权限下载该应用代码");
         }
+        if (Boolean.TRUE.equals(app.getSourceVersioned())) {
+            requireVersionedOperations().download(appId, loginUser.getId(), response);
+            return;
+        }
 
         // 4. 构建应用代码目录路径（生成目录，非部署目录）
         String codeGenType = app.getCodeGenType();
@@ -112,25 +127,91 @@ public class AppController {
      *
      * @param appDeployRequest 部署请求
      * @param request          请求
-     * @return 部署 URL
+     * @return 部署 URL 或要求确认预览版本的状态
      */
     @PostMapping("/deploy")
-    public BaseResponse<String> deployApp(@RequestBody AppDeployRequest appDeployRequest, HttpServletRequest request) {
+    public BaseResponse<?> deployApp(@RequestBody AppDeployRequest appDeployRequest, HttpServletRequest request) {
         ThrowUtils.throwIf(appDeployRequest == null, ErrorCode.PARAMS_ERROR);
         Long appId = appDeployRequest.getAppId();
         ThrowUtils.throwIf(appId == null || appId <= 0, ErrorCode.PARAMS_ERROR, "应用 ID 不能为空");
         // 获取当前登录用户
         User loginUser = userService.getLoginUser(request);
         // 调用服务部署应用
-        String deployUrl = appService.deployApp(appId, loginUser, request.getServerName());
-        return ResultUtils.success(deployUrl);
+        try {
+            return ResultUtils.success(appService.deployApp(appId, loginUser, request.getServerName()));
+        } catch (BusinessException error) {
+            if (error.getCode() != VersionedAppOperations.CONFIRMATION_REQUIRED_CODE) {
+                throw error;
+            }
+            return new BaseResponse<>(error.getCode(), Map.of("status", "CONFIRMATION_REQUIRED"), error.getMessage());
+        }
+    }
+
+    @GetMapping("/source/status")
+    public BaseResponse<AppStatus> sourceStatus(@RequestParam String appId, HttpServletRequest request) {
+        long id = parseAppId(appId);
+        long userId = userService.getLoginUser(request).getId();
+        App app = appService.getById(id);
+        ThrowUtils.throwIf(app == null, ErrorCode.NOT_FOUND_ERROR);
+        ThrowUtils.throwIf(!app.getUserId().equals(userId), ErrorCode.NO_AUTH_ERROR);
+        if (!Boolean.TRUE.equals(app.getSourceVersioned())) {
+            return ResultUtils.success(new AppStatus(Long.toString(id), false, null, null));
+        }
+        return ResultUtils.success(requireVersionedOperations().status(id, userId));
+    }
+
+    @PostMapping("/deploy/confirm")
+    public BaseResponse<Confirmation> confirmDeployment(@RequestBody ConfirmRequest body, HttpServletRequest request) {
+        ThrowUtils.throwIf(body == null || body.artifactId() == null, ErrorCode.PARAMS_ERROR, "缺少预览产物标识");
+        long id = parseAppId(body.appId());
+        long userId = userService.getLoginUser(request).getId();
+        return ResultUtils.success(requireVersionedOperations().confirm(id, userId, body.artifactId()));
+    }
+
+    @PostMapping("/deploy/publish")
+    public BaseResponse<Publication> publishDeployment(@RequestBody PublishRequest body, HttpServletRequest request) {
+        ThrowUtils.throwIf(body == null || body.confirmationToken() == null || body.confirmationToken().isBlank(),
+                ErrorCode.PARAMS_ERROR, "缺少部署确认凭证");
+        long id = parseAppId(body.appId());
+        long userId = userService.getLoginUser(request).getId();
+        return ResultUtils.success(requireVersionedOperations().publish(
+                id, userId, body.confirmationToken(), request.getServerName()));
+    }
+
+    private static long parseAppId(String appId) {
+        try {
+            long id = Long.parseLong(appId);
+            ThrowUtils.throwIf(id <= 0, ErrorCode.PARAMS_ERROR, "应用 ID 无效");
+            return id;
+        } catch (NumberFormatException error) {
+            throw new BusinessException(ErrorCode.PARAMS_ERROR, "应用 ID 无效");
+        }
+    }
+
+    private VersionedAppOperations requireVersionedOperations() {
+        ThrowUtils.throwIf(versionedApps == null, ErrorCode.OPERATION_ERROR, "版本化源码处理器未配置");
+        return versionedApps;
     }
 
     @PostMapping("/chat/tasks")
     public BaseResponse<Submission> submitTask(@RequestBody SubmitRequest body, HttpServletRequest request) {
         long userId = userService.getLoginUser(request).getId();
-        return ResultUtils.success(tasks.submit(body.appId(), body.message(), body.clientRequestId(), userId,
-                body.imageIds()));
+        return ResultUtils.success(submitGeneration(body, userId));
+    }
+
+    private Submission submitGeneration(SubmitRequest body, long userId) {
+        if (versionedApps != null) {
+            var versioned = versionedApps.submitIfVersioned(body, userId);
+            if (versioned.isPresent()) {
+                return versioned.get();
+            }
+        } else if (appService != null && body.appId() != null) {
+            App app = appService.getById(body.appId());
+            if (app != null && Boolean.TRUE.equals(app.getSourceVersioned())) {
+                throw new BusinessException(ErrorCode.OPERATION_ERROR, "版本化源码生成处理器未配置");
+            }
+        }
+        return tasks.submit(body.appId(), body.message(), body.clientRequestId(), userId, body.imageIds());
     }
 
     @PostMapping("/chat/tasks/{taskId}/cancel")
@@ -176,7 +257,8 @@ public class AppController {
                                     @RequestParam String message,
                                     HttpServletRequest request) {
         User loginUser = userService.getLoginUser(request);
-        Submission submitted = tasks.submit(appId, message, "legacy:" + UUID.randomUUID(), loginUser.getId(), List.of());
+        Submission submitted = submitGeneration(
+                new SubmitRequest(appId, message, "legacy:" + UUID.randomUUID(), List.of()), loginUser.getId());
         return subscriptions.subscribe(submitted.taskId(), loginUser.getId(), loginUser.getCredentialVersion(),
                 null, true);
     }
@@ -189,7 +271,6 @@ public class AppController {
      * @return 应用 id
      */
     @PostMapping("/add")
-    @CutoverWrite
     public BaseResponse<Long> addApp(@RequestBody AppAddRequest appAddRequest, HttpServletRequest request) {
         ThrowUtils.throwIf(appAddRequest == null, ErrorCode.PARAMS_ERROR);
         // 获取当前登录用户
