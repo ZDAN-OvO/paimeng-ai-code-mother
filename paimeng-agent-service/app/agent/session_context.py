@@ -126,7 +126,7 @@ class SessionCompactor:
         items = self._items(previous, records)
         if not self.budget.fits(items):
             raise ContextBudgetError("摘要请求超出上下文预算")
-        turn = ResponsesTurn(max_output_tokens=self.budget.output_tokens)
+        turn = ResponsesTurn()
         async with aclosing(self.model.stream(turn, items, None)) as stream:
             async for _ in stream:
                 pass

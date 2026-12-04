@@ -66,9 +66,11 @@ TOOL_LABELS = {
     "restoreSourceFile": "恢复历史文件",
     "restoreSourceVersion": "恢复历史版本",
     "previewSourceVersion": "构建旧版预览",
+    "buildCurrentDraft": "请求构建当前草稿",
 }
 IMAGE_PROMPT = (
     "用户图片通过当轮图片输入提供。引用同一应用中的本轮或历史用户图片时，先用图片 ID 调用 publishImage。"
+    "续接时可保留同应用草稿中已经预留的完整素材地址，不需要重新签名。"
     "仅将返回的公开素材地址作为单一完整字面量写入图片属性，地址在成功交付后生效。"
     "不要拆分或拼接地址，不要在构建时请求它。不要输出、写入文件或向其他工具提交私有图片地址。"
 )
@@ -410,7 +412,6 @@ class GenerationRunner:
             request_items, conversation.history, conversation.summary_index, conversation.tool_batches,
             conversation.repairs,
         )
-        turn.max_output_tokens = budget.output_tokens
         async with aclosing(self.model.stream(turn, request_items, schemas)) as segments:
             async for text in segments:
                 yield text
@@ -438,7 +439,9 @@ class GenerationRunner:
                     else:
                         yield event
 
-            if not dispatcher.started_site_work and (dispatcher.requested_chat_only or source and source.queried_source):
+            chat_only = (not (source.file_mutation_count or source.build_requested) if source is not None
+                         else not dispatcher.started_site_work and dispatcher.requested_chat_only)
+            if chat_only:
                 progress.chat_only = True
                 break
 
@@ -499,7 +502,7 @@ class GenerationRunner:
             yield GenerationEvent("delta", {"text": fallback})
             return
 
-        unchanged = not progress.chat_only and not vue and files.file_mutation_count == 0
+        unchanged = source is None and not progress.chat_only and not vue and files.file_mutation_count == 0
         if unchanged:
             items.append({"role": "user", "content": "你没有改动文件。请在总结中说明为何现有页面无需修改。"})
         if fallback is None:

@@ -139,6 +139,8 @@ declare namespace API {
     delivery: {
       preview: AppSourcePreview | null
       publication: AppPublication | null
+      legacyPreview?: { url: string; expiresAt: string } | null
+      legacyPublicationUrl?: string | null
     } | null
     draftCommitId?: string | null
     draftDirty?: boolean | null

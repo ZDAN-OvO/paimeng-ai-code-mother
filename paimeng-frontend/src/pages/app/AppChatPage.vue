@@ -198,7 +198,7 @@
               <template v-if="sourceStatus.draftDirty"> · 有未提交改动</template>
             </span>
             <span :title="publishedVersion?.commitId">
-              上线 {{ publishedVersion?.commitId.slice(0, 12) || '尚未发布' }}
+              上线 {{ publishedVersion?.commitId.slice(0, 12) || (deployUrl ? '原发布站点' : '尚未发布') }}
             </span>
           </template>
           <template v-if="sourceStatusError">
@@ -496,6 +496,9 @@
                 返回当前预览
               </button>
             </div>
+            <div v-else-if="migratedPreviewUrl" class="workspace-version-summary preview-version">
+              <span>迁入预览 · 只读</span>
+            </div>
           </template>
           <iframe
             :key="previewKey"
@@ -588,6 +591,7 @@ import {
 import {
   getDeployBaseUrl,
   getDeployUrl,
+  getLegacyDeliveryPreviewUrl,
   getStaticPreviewUrl,
   getVersionedPreviewUrl,
 } from '@/config/env'
@@ -825,8 +829,17 @@ const currentArtifact = computed(() => {
 const latestHistoryPreview = shallowRef<AlternatePreview>()
 const alternatePreview = shallowRef<AlternatePreview>()
 const selectedArtifact = computed(() => alternatePreview.value?.target ?? currentArtifact.value)
+const migratedPreviewUrl = computed(() => {
+  const status = sourceStatus.value
+  const legacy = status?.delivery?.legacyPreview
+  if (!isOwner.value || !status?.versioned || status.delivery?.preview || !legacy) return ''
+  if (!legacy.expiresAt || !previewAvailable(legacy)) return ''
+  return getLegacyDeliveryPreviewUrl(legacy.url, status.appId)
+})
 const previewUrl = computed(() =>
-  versionedApp.value ? selectedArtifact.value?.url ?? '' : legacyPreviewUrl.value,
+  versionedApp.value
+    ? selectedArtifact.value?.url ?? migratedPreviewUrl.value
+    : legacyPreviewUrl.value,
 )
 const previewVersionLabel = computed(() => {
   if (alternatePreview.value?.kind === 'history') return '历史预览 · 只读'
@@ -840,8 +853,11 @@ const previewStatus = computed(() => {
   if (!isOwner.value) return '只读'
   if (alternatePreview.value) return previewVersionLabel.value
   if (latestBuildFailed.value) {
-    return currentArtifact.value ? '最近构建失败，沿用旧预览' : '最近构建失败，暂无可用预览'
+    return currentArtifact.value || migratedPreviewUrl.value
+      ? '最近构建失败，沿用旧预览'
+      : '最近构建失败，暂无可用预览'
   }
+  if (migratedPreviewUrl.value) return '迁入预览 · 只读'
   if (sourceStatus.value?.delivery?.preview?.stale && currentArtifact.value) return '沿用旧预览'
   if (versionedApp.value && sourceStatus.value?.delivery?.preview && !previewUrl.value) {
     return '预览地址不可用'
@@ -858,7 +874,9 @@ const previewKey = ref(0)
 const previewAddress = computed(() => {
   if (!previewUrl.value) return ''
   const url = new URL(previewUrl.value, window.location.origin)
-  return url.host + url.pathname
+  return selectedArtifact.value || previewUrl.value !== migratedPreviewUrl.value
+    ? url.host + url.pathname
+    : url.host
 })
 const phonePreview = ref(false)
 const projectsOpen = ref(true)
@@ -976,7 +994,11 @@ const isAdmin = computed(() => {
   return loginUserStore.loginUser.userRole === 'admin'
 })
 const canEditPreview = computed(
-  () => isOwner.value && previewVisible.value && !alternatePreview.value,
+  () =>
+    isOwner.value &&
+    previewVisible.value &&
+    !alternatePreview.value &&
+    (!versionedApp.value || Boolean(currentArtifact.value)),
 )
 const canDeploy = computed(
   () =>
@@ -1900,7 +1922,9 @@ async function restorePreview(page: ChatPage, taskId?: string, allowLegacy = tru
         if (publicationAtRead === publicationRevision) {
           const publication = status.delivery?.publication
           publishedVersion.value = publication?.status === 'PUBLISHED' ? publication : undefined
-          deployUrl.value = getPublishedVersionUrl(publishedVersion.value?.url)
+          deployUrl.value = getPublishedVersionUrl(
+            publishedVersion.value ? publishedVersion.value.url : status.delivery?.legacyPublicationUrl,
+          )
         }
         return
       }
@@ -1929,7 +1953,13 @@ async function restorePreview(page: ChatPage, taskId?: string, allowLegacy = tru
   }
 }
 
-function refreshPreview() {
+async function refreshPreview() {
+  const page = getCurrentPage()
+  if (page && !selectedArtifact.value && sourceStatus.value?.delivery?.legacyPreview) {
+    const previousUrl = previewUrl.value
+    await restorePreview(page)
+    if (page.signal.aborted || previousUrl !== previewUrl.value) return
+  }
   visualEditor.disconnect()
   previewKey.value++
 }

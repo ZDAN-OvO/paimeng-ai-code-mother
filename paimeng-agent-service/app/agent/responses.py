@@ -33,7 +33,6 @@ class ResponsesTurn:
     call_indexes: dict[str, int] = field(default_factory=dict)
     texts: dict[tuple[int, int], str] = field(default_factory=dict)
     complete: bool = False
-    max_output_tokens: int | None = None
     _received_chars: int = 0
 
     def _count(self, text: str) -> None:
@@ -129,14 +128,10 @@ class ResponsesTurn:
         return ""
 
 
-def request_payload(
-    model_name: str, items: list[dict], tools: list[dict] | None, max_output_tokens: int | None,
-) -> dict:
+def request_payload(model_name: str, items: list[dict], tools: list[dict] | None) -> dict:
     payload = {"model": model_name, "input": items, "stream": True, "store": False}
     if tools:
         payload.update(tools=tools, parallel_tool_calls=True)
-    if max_output_tokens is not None:
-        payload["max_output_tokens"] = max_output_tokens
     return payload
 
 
@@ -156,7 +151,7 @@ class ResponsesModel:
         self, turn: ResponsesTurn, items: list[dict], tools: list[dict] | None
     ) -> AsyncIterator[str]:
         # 使用同一 LangChain 实例的已配置客户端，以读取原始终止事件和完整函数参数。
-        payload = request_payload(self.model_name, items, tools, turn.max_output_tokens)
+        payload = request_payload(self.model_name, items, tools)
         try:
             response = await self.model.root_async_client.responses.create(**payload)
             async with response:

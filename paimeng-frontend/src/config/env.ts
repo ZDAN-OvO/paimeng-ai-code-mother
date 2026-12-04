@@ -76,6 +76,19 @@ export function getStaticPreviewUrl(
   return codeGenType === CodeGenTypeEnum.VUE_PROJECT ? baseUrl + 'dist/index.html' : baseUrl
 }
 
+export function getLegacyDeliveryPreviewUrl(
+  path: unknown,
+  appId: string,
+  pageOrigin = window.location.origin,
+) {
+  const match =
+    typeof path === 'string' &&
+    /^\/api\/static\/legacy\/([1-9][0-9]{0,18})\/[1-9][0-9]{0,11}\.[A-Za-z0-9_-]{43}\/(?![\s\S])/.exec(path)
+  if (!match || match[1] !== appId) return ''
+  const preview = getStaticPreviewBase(pageOrigin)
+  return preview ? preview.origin + path : ''
+}
+
 export function getVersionedPreviewUrl(path: unknown, pageOrigin = window.location.origin) {
   // 产物地址是能力链接，只允许 Java 返回的完整规范路径。
   if (

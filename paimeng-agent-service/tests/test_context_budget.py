@@ -8,7 +8,7 @@ from langchain_openai import ChatOpenAI
 
 from app.agent.context_budget import MESSAGE_OVERHEAD, MIN_IMAGE_TOKENS, OMITTED_RESULT, REQUEST_OVERHEAD
 from app.agent.responses import ResponsesModel
-from app.agent.session_context import SessionCompactor
+from app.agent.session_context import MAX_SUMMARY_OUTPUT, SUMMARY_PROMPT, SessionCompactor
 from app.builder.npm_builder import BuildResult
 from app.db.history_repository import HistorySnapshot, SummaryHistory, SummaryRow, message_cursor
 from app.tools.sensitive_urls import SensitiveURLs
@@ -39,9 +39,13 @@ def check_budgets(requests, maximum=16_000):
             if isinstance(content := item.get("content"), list) for part in content
         )
         encoded = json.dumps(request, ensure_ascii=False, separators=(",", ":"))
+        reserved_output = maximum // 4
+        if request["input"][0]["content"] == SUMMARY_PROMPT:
+            reserved_output = min(MAX_SUMMARY_OUTPUT, reserved_output)
+        assert {"max_input_tokens", "max_output_tokens", "max_tokens", "max_completion_tokens"}.isdisjoint(request)
         assert (
             len(encoded) + len(request["input"]) * MESSAGE_OVERHEAD + REQUEST_OVERHEAD
-            + images * MIN_IMAGE_TOKENS + request["max_output_tokens"] <= maximum
+            + images * MIN_IMAGE_TOKENS + reserved_output <= maximum
         )
 
 

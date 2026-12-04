@@ -193,3 +193,4 @@ def test_route_uses_responses_stream_and_checks_model_output(
     assert payload["model"] == settings.model_name
     assert payload["stream"] is True
     assert payload["store"] is False
+    assert {"max_input_tokens", "max_output_tokens", "max_tokens", "max_completion_tokens"}.isdisjoint(payload)

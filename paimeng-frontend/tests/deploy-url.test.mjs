@@ -98,6 +98,39 @@ test('固定预览只接受规范路径，并使用静态主机而非 API 或发
   }
 })
 
+test('旧交付能力链接仅接受同一应用的规范路径和独立预览主机', () => {
+  const appId = '1900000000000000059'
+  const token = '4102444800.' + 'a'.repeat(43)
+  const path = '/api/static/legacy/' + appId + '/' + token + '/'
+  const api = 'https://api.example.test/api'
+  const env = loadEnv({
+    VITE_STATIC_BASE_URL: 'https://preview.example.test:8443/api/static',
+    VITE_API_BASE_URL: api,
+  })
+  assert.equal(env.getLegacyDeliveryPreviewUrl(path, appId), 'https://preview.example.test:8443' + path)
+  for (const invalid of [
+    'https://preview.example.test' + path,
+    '/api/static/vue_project_' + appId + '/dist/index.html',
+    path.replace(appId, '1'),
+    path.replace(appId, '0' + appId),
+    path.replace('.', '%2e'),
+    path.replace('/legacy/', '/legacy/../legacy/'),
+    path + 'index.html',
+    path + '?x=1',
+    path + '#',
+    path + '\n',
+    path.slice(0, -2),
+    null,
+  ]) {
+    assert.equal(env.getLegacyDeliveryPreviewUrl(invalid, appId), '')
+  }
+  const sharedHost = loadEnv({
+    VITE_STATIC_BASE_URL: 'https://api.example.test:8443/api/static',
+    VITE_API_BASE_URL: api,
+  })
+  assert.equal(sharedHost.getLegacyDeliveryPreviewUrl(path, appId), '')
+})
+
 test('固定预览拒绝带凭据的静态配置和复用平台主机的配置', () => {
   const path = '/api/static/v/0a547327-e3fe-401a-9310-52a38774ad1a/'
   const options = { VITE_API_BASE_URL: 'https://api.example.test/api' }

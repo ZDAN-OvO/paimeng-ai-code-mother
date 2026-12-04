@@ -60,11 +60,12 @@ jobs:
         run: |
           docker exec "$POSTGRES_CONTAINER" createdb -U postgres paimeng_java
           docker exec "$POSTGRES_CONTAINER" createdb -U postgres paimeng_agent
-          for schema in sql/pg/01_init_java_db.sql sql/pg/03_generation_task.sql sql/pg/06_java_image_attachments.sql sql/pg/05_java_task_cancel.sql sql/pg/07_java_user_credential_version.sql sql/pg/08_java_agent_memory.sql sql/pg/10_java_source_history.sql sql/pg/11_java_source_backup.sql sql/pg/12_java_source_generation.sql sql/pg/13_java_source_delivery.sql; do
+          for schema in sql/pg/01_init_java_db.sql sql/pg/03_generation_task.sql sql/pg/06_java_image_attachments.sql sql/pg/05_java_task_cancel.sql sql/pg/07_java_user_credential_version.sql sql/pg/08_java_agent_memory.sql sql/pg/10_java_source_history.sql sql/pg/11_java_source_backup.sql sql/pg/12_java_source_generation.sql sql/pg/13_java_source_delivery.sql sql/pg/14_java_source_migration.sql sql/pg/15_java_source_legacy_preview.sql; do
             if [[ -f "$schema" ]]; then
               docker exec -i "$POSTGRES_CONTAINER" psql -X -U postgres -d paimeng_java -v ON_ERROR_STOP=1 < "$schema"
             fi
           done
+          docker exec "$POSTGRES_CONTAINER" createdb -U postgres -T paimeng_java paimeng_barrier
       - name: Java 测试
         working-directory: paimeng-backend
         run: |
@@ -86,7 +87,10 @@ jobs:
         run: |
           pipx install 'uv==0.12.7'
           export PAIMENG_TEST_PG_DSN="postgresql://${PG_TEST_USERNAME}:${PG_TEST_PASSWORD}@127.0.0.1:5432/paimeng_agent"
+          export PAIMENG_BARRIER_TEST_PG_DSN="postgresql://${PG_TEST_USERNAME}:${PG_TEST_PASSWORD}@127.0.0.1:5432/paimeng_barrier"
+          export PAIMENG_BARRIER_TEST_REDIS_URL="$TASK_REDIS_URL"
           uv run --locked pytest -q -rs --junitxml=pytest-results.xml
+          uv run --locked pytest -q --rootdir=.. --junitxml=barrier-results.xml ../sql/pg/test_write_barrier.py
       - name: 前端测试和生产构建
         working-directory: paimeng-frontend
         run: |
@@ -100,3 +104,4 @@ jobs:
           python scripts/check_required_tests.py scripts/required_test_cases.json
           --java paimeng-backend/target/surefire-reports
           --python paimeng-agent-service/pytest-results.xml
+          --python paimeng-agent-service/barrier-results.xml

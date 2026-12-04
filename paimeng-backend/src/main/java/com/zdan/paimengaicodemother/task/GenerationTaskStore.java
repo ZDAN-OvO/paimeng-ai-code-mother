@@ -29,6 +29,7 @@ import java.util.EnumMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.function.Consumer;
 import java.util.function.Function;
@@ -256,7 +257,7 @@ public class GenerationTaskStore {
             });
         }
 
-        private void withinTransaction(Runnable work) {
+        void withinTransaction(Runnable work) {
             jdbc.execute((ConnectionCallback<Void>) connection -> {
                 connection.setAutoCommit(false);
                 try {
@@ -359,6 +360,55 @@ public class GenerationTaskStore {
                     SET image_asset_reservations = COALESCE(image_asset_reservations, '[]'::jsonb) || CAST(? AS jsonb)
                     WHERE task_id = ?
                     """, encode(List.of(reservation)), task.id());
+        }
+
+        Set<String> versionedImageUrls(GenerationTask task) {
+            return Set.copyOf(jdbc.queryForList("""
+                    SELECT public_url FROM user_image_attachment
+                    WHERE app_id = ? AND user_id = ? AND public_url IS NOT NULL
+                    UNION
+                    SELECT r->>'publicUrl' FROM generation_task t
+                    CROSS JOIN LATERAL jsonb_array_elements(COALESCE(t.image_asset_reservations, '[]'::jsonb)) r
+                    WHERE t.app_id = ? AND t.user_id = ? AND r->>'publicUrl' IS NOT NULL
+                    """, String.class, task.appId(), task.userId(), task.appId(), task.userId()));
+        }
+
+        VersionedImage versionedImage(GenerationTask task, String url) {
+            var images = jdbc.query("""
+                    SELECT a.id, a.object_key, a.public_object_key, a.published_at, reservation.task_id
+                    FROM user_image_attachment a
+                    LEFT JOIN LATERAL (
+                        SELECT t.task_id FROM generation_task t
+                        CROSS JOIN LATERAL jsonb_array_elements(COALESCE(t.image_asset_reservations, '[]'::jsonb)) r
+                        WHERE t.app_id = a.app_id AND t.user_id = a.user_id
+                          AND (t.task_id = ? OR t.status IN ('FAILED', 'CANCELLED', 'SUCCEEDED'))
+                          AND r->>'taskId' = t.task_id::text AND r->>'imageId' = a.id::text
+                          AND r->>'publicUrl' = a.public_url AND r->>'objectKey' = a.public_object_key
+                        ORDER BY t.created_at DESC LIMIT 1
+                    ) reservation ON TRUE
+                    WHERE a.app_id = ? AND a.user_id = ? AND a.public_url = ?
+                      AND (a.published_at IS NOT NULL OR reservation.task_id IS NOT NULL)
+                    FOR UPDATE OF a
+                    """, (row, index) -> {
+                UUID origin = row.getObject("task_id", UUID.class);
+                var asset = new ImageAssetReservation(origin == null ? task.id() : origin, row.getLong("id"),
+                        row.getString("public_object_key"), url);
+                return new VersionedImage(asset, row.getString("object_key"), row.getObject("published_at") != null);
+            }, task.id(), task.appId(), task.userId(), url);
+            return images.size() == 1 ? images.getFirst() : null;
+        }
+
+        void versionedImageManifest(UUID task, List<ImageAssetReservation> manifest) {
+            int updated = jdbc.update("""
+                    UPDATE generation_task SET asset_publish_manifest = CAST(? AS jsonb)
+                    WHERE task_id = ? AND source_repository_id IS NOT NULL AND status = 'COMMITTING'
+                    """, encode(manifest), task);
+            if (updated != 1) {
+                throw new IllegalStateException("无法记录版本化图片交付清单");
+            }
+        }
+
+        record VersionedImage(ImageAssetReservation asset, String privateKey, boolean published) {
         }
 
         void imagePublished(long imageId) {

@@ -87,10 +87,11 @@ class SourceGenerationJournal {
             throw VersionedSources.error(404, "SOURCE_COMMIT_NOT_FOUND");
         }
         return jdbc.query("""
-                SELECT revision,commit_id,task_id FROM generation_source_revision
+                SELECT revision,commit_id,task_id,kind FROM generation_source_revision
                 WHERE app_id=? AND repository_id=? AND revision<?
                 ORDER BY revision DESC LIMIT ?
-                """, (row, index) -> new Revision(row.getLong(1), row.getString(2), row.getObject(3, UUID.class)),
+                """, (row, index) -> new Revision(row.getLong(1), row.getString(2), row.getObject(3, UUID.class),
+                        row.getString(4)),
                 source.appId(), source.repositoryId(), upper, limit);
     }
 
@@ -138,6 +139,6 @@ class SourceGenerationJournal {
     record Operation(String kind, UUID id, String fingerprint, JsonNode intent, JsonNode result, byte[] payload) {
     }
 
-    record Revision(long revision, String commitId, UUID taskId) {
+    record Revision(long revision, String commitId, UUID taskId, String kind) {
     }
 }

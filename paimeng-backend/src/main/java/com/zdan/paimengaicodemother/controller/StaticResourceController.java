@@ -1,6 +1,7 @@
 package com.zdan.paimengaicodemother.controller;
 
 import com.zdan.paimengaicodemother.config.WorkspaceProperties;
+import com.zdan.paimengaicodemother.source.LegacySourceDelivery;
 import com.zdan.paimengaicodemother.source.SourceArtifacts;
 import com.zdan.paimengaicodemother.source.state.SourceWorkspaceStore;
 import com.zdan.paimengaicodemother.task.GenerationTaskStore;
@@ -53,18 +54,21 @@ public class StaticResourceController {
 
     private final SourceWorkspaceStore sourceStates;
     private final SourceArtifacts sourceArtifacts;
+    private final LegacySourceDelivery legacyDelivery;
 
     public StaticResourceController(WorkspaceProperties workspaceProperties, GenerationTaskStore taskStore) {
-        this(workspaceProperties, taskStore, null, null);
+        this(workspaceProperties, taskStore, null, null, null);
     }
 
     @Autowired
     public StaticResourceController(WorkspaceProperties workspaceProperties, GenerationTaskStore taskStore,
-                                    SourceWorkspaceStore sourceStates, SourceArtifacts sourceArtifacts) {
+                                    SourceWorkspaceStore sourceStates, SourceArtifacts sourceArtifacts,
+                                    LegacySourceDelivery legacyDelivery) {
         this.workspaceProperties = workspaceProperties;
         this.taskStore = taskStore;
         this.sourceStates = sourceStates;
         this.sourceArtifacts = sourceArtifacts;
+        this.legacyDelivery = legacyDelivery;
     }
 
     @GetMapping("/" + EDITOR_SCRIPT)
@@ -83,6 +87,7 @@ public class StaticResourceController {
             @PathVariable String deployKey,
             HttpServletRequest request,
             HttpServletResponse response) throws IOException {
+        response.setHeader(HttpHeaders.CACHE_CONTROL, "private, no-store");
         var project = PROJECT_NAME.matcher(deployKey);
         if (!project.matches()) {
             response.setStatus(HttpServletResponse.SC_NOT_FOUND);
@@ -120,9 +125,7 @@ public class StaticResourceController {
     @GetMapping("/v/{capability}/**")
     public void serveVersionedResource(@PathVariable String capability, HttpServletRequest request,
                                        HttpServletResponse response) throws IOException {
-        response.setHeader(HttpHeaders.CACHE_CONTROL, "private, no-store");
-        response.setHeader("Referrer-Policy", "no-referrer");
-        response.setHeader("X-Content-Type-Options", "nosniff");
+        setPreviewHeaders(response);
         UUID token;
         try {
             token = UUID.fromString(capability);
@@ -148,12 +151,50 @@ public class StaticResourceController {
                 response.setStatus(HttpServletResponse.SC_NOT_FOUND);
                 return;
             }
-            String type = getContentTypeWithCharset(resource);
-            response.setContentType(type.equals("application/octet-stream")
-                    ? MediaTypeFactory.getMediaType(resource).map(Object::toString).orElse(type)
-                    : type);
-            snapshot.send(response);
+            sendPreview(resource, snapshot, response);
         }
+    }
+
+    @GetMapping("/legacy/{appId}/{capability}/**")
+    public void serveLegacyResource(@PathVariable String appId, @PathVariable String capability,
+                                    HttpServletRequest request, HttpServletResponse response) throws IOException {
+        setPreviewHeaders(response);
+        long id;
+        try {
+            id = Long.parseLong(appId);
+        } catch (NumberFormatException invalidId) {
+            response.setStatus(HttpServletResponse.SC_NOT_FOUND);
+            return;
+        }
+        String prefix = "/static/legacy/" + appId + "/" + capability + "/";
+        String matched = (String) request.getAttribute(HandlerMapping.PATH_WITHIN_HANDLER_MAPPING_ATTRIBUTE);
+        if (legacyDelivery == null || id <= 0 || !Long.toString(id).equals(appId) || !matched.startsWith(prefix)) {
+            response.setStatus(HttpServletResponse.SC_NOT_FOUND);
+            return;
+        }
+        String resource = matched.length() == prefix.length() ? "index.html" : matched.substring(prefix.length());
+        try (var snapshot = legacyDelivery.preview(id, capability, resource)) {
+            if (snapshot == null) {
+                response.setStatus(HttpServletResponse.SC_NOT_FOUND);
+                return;
+            }
+            sendPreview(resource, snapshot, response);
+        }
+    }
+
+    private void sendPreview(String resource, WorkspaceResponseSnapshot snapshot, HttpServletResponse response)
+            throws IOException {
+        String type = getContentTypeWithCharset(resource);
+        response.setContentType(type.equals("application/octet-stream")
+                ? MediaTypeFactory.getMediaType(resource).map(Object::toString).orElse(type)
+                : type);
+        snapshot.send(response);
+    }
+
+    private static void setPreviewHeaders(HttpServletResponse response) {
+        response.setHeader(HttpHeaders.CACHE_CONTROL, "private, no-store");
+        response.setHeader("Referrer-Policy", "no-referrer");
+        response.setHeader("X-Content-Type-Options", "nosniff");
     }
 
     private WorkspaceResponseSnapshot snapshot(String deployKey, String resourcePath) {

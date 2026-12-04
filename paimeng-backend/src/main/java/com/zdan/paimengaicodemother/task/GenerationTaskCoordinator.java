@@ -29,6 +29,7 @@ import com.zdan.paimengaicodemother.model.entity.User;
 import com.zdan.paimengaicodemother.model.vo.ChatImageVO;
 import com.zdan.paimengaicodemother.service.ChatImageService;
 import com.zdan.paimengaicodemother.source.generation.VersionedBuilds;
+import com.zdan.paimengaicodemother.source.generation.VersionedBuilds.MaterialRejected;
 import com.zdan.paimengaicodemother.source.generation.VersionedSources;
 import com.zdan.paimengaicodemother.source.state.SourceWorkspaceState;
 import com.zdan.paimengaicodemother.source.state.SourceWorkspaceStore;
@@ -39,9 +40,11 @@ import com.zdan.paimengaicodemother.task.TaskEventStreamService.Lease;
 import jakarta.annotation.PreDestroy;
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.net.URI;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.EnumMap;
 import java.util.EnumSet;
 import java.util.LinkedHashMap;
@@ -70,6 +73,7 @@ import org.springframework.stereotype.Service;
 @Service
 public class GenerationTaskCoordinator implements VersionedAppHandlers.Generation {
     private static final String CANCELLED_MESSAGE = "已停止生成";
+    private static final String PUBLIC_IMAGE_PREFIX = "public-assets/";
     private static final Duration CANCEL_WATCH_INTERVAL = Duration.ofMillis(250);
     private static final int MAX_PROCESS_ITEMS = 200;
     private static final int MAX_REPLY_CODE_POINTS = 2000;
@@ -131,6 +135,7 @@ public class GenerationTaskCoordinator implements VersionedAppHandlers.Generatio
     }
 
     public Submission submit(Long appId, String message, String requestId, long userId, List<Long> imageIds) {
+        ThrowUtils.throwIf(sourceStates != null, ErrorCode.OPERATION_ERROR, "应用源码未完成登记，暂不能提交生成");
         return writeBarrier.write("generation.submit:" + appId,
                 () -> submitAdmitted(appId, message, requestId, userId, imageIds, null, null));
     }
@@ -149,8 +154,9 @@ public class GenerationTaskCoordinator implements VersionedAppHandlers.Generatio
 
         Submission submission = store.admission(appId, session -> {
             App app = requireOwner(session.app(appId), userId);
-            if (sourceStates != null && sourceStates.isVersioned(appId) != (requested != null)) {
-                throw new BusinessException(ErrorCode.OPERATION_ERROR, "应用生成方式已变化，请重试");
+            if (requested != null) {
+                ThrowUtils.throwIf(requested.appId() != appId, ErrorCode.NO_AUTH_ERROR, "源码工作区身份无效");
+                sourceStates.requireCurrent(requested);
             }
             GenerationTask existing = session.byRequest(appId, requestId);
             if (existing != null) {
@@ -158,7 +164,9 @@ public class GenerationTaskCoordinator implements VersionedAppHandlers.Generatio
             }
             GenerationTask active = session.active(appId);
             if (active != null) {
-                return submission(active, false, true, "该应用正在生成");
+                String blocked = active.source() == null ? null : sources.blockedCategory(active.id());
+                return submission(active, false, true, blocked == null ? "该应用正在生成"
+                        : "上轮草稿等待核对，请联系管理员恢复后再试");
             }
             boolean first = requestId.equals("init:" + appId);
             if (first) {
@@ -191,8 +199,7 @@ public class GenerationTaskCoordinator implements VersionedAppHandlers.Generatio
             UUID id = UUID.randomUUID();
             SourceWorkspaceState source = null;
             if (requested != null) {
-                ThrowUtils.throwIf(requested.appId() != appId, ErrorCode.NO_AUTH_ERROR, "源码工作区身份无效");
-                source = sourceStates.requireCurrent(requested);
+                source = requested;
                 if (source.status() == SourceWorkspaceState.Status.NEW) {
                     source = sourceStates.initialize(source, ticket);
                 } else if (source.status() == SourceWorkspaceState.Status.RECLAIMED) {
@@ -240,7 +247,7 @@ public class GenerationTaskCoordinator implements VersionedAppHandlers.Generatio
             String key = image.publicObjectKey();
             String url = image.publicUrl();
             if (key == null) {
-                key = "public-assets/" + image.objectKey().substring(image.objectKey().lastIndexOf('/') + 1);
+                key = PUBLIC_IMAGE_PREFIX + image.objectKey().substring(image.objectKey().lastIndexOf('/') + 1);
                 url = cos.publicUrl(key);
             }
             session.reserveImage(task, new ImageAssetReservation(task.id(), imageId, key, url));
@@ -297,8 +304,8 @@ public class GenerationTaskCoordinator implements VersionedAppHandlers.Generatio
                 case "build-status" -> new SourceResponse(sourceBuilds.status(state, task.id(), locked,
                         task.codeGenType(), token, body, ticket));
                 case "build-result" -> new SourceResponse(sourceBuilds.accept(state, task.id(), locked,
-                        task.codeGenType(), token, body, root -> publishImages(session, current, manifest(current, root)),
-                        ticket), null);
+                        task.codeGenType(), token, body, (root, history) -> publishVersionedImages(session, current,
+                                root, history), ticket), null);
                 case "operation" -> new SourceResponse("build".equals(body.path("operation").asText())
                         ? sourceBuilds.operation(task.id(), body) : sources.execute(state, task.id(), locked,
                                 action, body, ticket), null);
@@ -974,9 +981,12 @@ public class GenerationTaskCoordinator implements VersionedAppHandlers.Generatio
                 session.rejectVersioned(task.id(), encode(failed.result()), failed.code(), failed.message());
                 buildId = null;
             }
-            sourceBuilds.finish(task.source(), task.id(), buildId,
-                    root -> publishImages(session, task, manifest(task, root)), ticket);
-            if (buildId != null) {
+            String materialFailure = sourceBuilds.finish(task.source(), task.id(), buildId,
+                    (root, history) -> publishVersionedImages(session, task, root, history), ticket);
+            if (materialFailure != null) {
+                Candidate failed = reject(result, materialFailure, "构建引用的图片未授权或暂不可用，已保留原有预览");
+                session.rejectVersioned(task.id(), encode(failed.result()), failed.code(), failed.message());
+            } else if (buildId != null) {
                 var build = ((ObjectNode) result.buildResult()).deepCopy();
                 var ready = sourceBuilds.validatedCurrent(task.id(), buildId, head);
                 ready.fields().forEachRemaining(entry -> build.set(entry.getKey(), entry.getValue()));
@@ -997,6 +1007,74 @@ public class GenerationTaskCoordinator implements VersionedAppHandlers.Generatio
         } catch (IllegalArgumentException invalid) {
             return null;
         }
+    }
+
+    private void publishVersionedImages(GenerationTaskStore.Session session, GenerationTask task, Path root,
+                                        boolean history) {
+        Set<String> known = session.versionedImageUrls(task);
+        String prefix = publicImageUrl(PUBLIC_IMAGE_PREFIX);
+        URI platform = prefix == null ? null : imageUri(prefix);
+        Set<String> referenced;
+        try {
+            referenced = PublishedImageManifest.referencedUrls(root, url -> known.contains(url)
+                    || prefix != null && url.startsWith(prefix) || platformImageUrl(platform, url));
+        } catch (IOException error) {
+            log.warn("交付图片引用核对失败，taskId={}", task.id(), error);
+            throw new MaterialRejected("IMAGE_ASSET_CHECK_FAILED");
+        }
+        if (referenced.isEmpty()) {
+            return;
+        }
+        session.withinTransaction(() -> {
+            var images = new ArrayList<GenerationTaskStore.Session.VersionedImage>();
+            for (String url : referenced.stream().sorted().toList()) {
+                var image = session.versionedImage(task, url);
+                if (image == null || !image.published() && !url.equals(publicImageUrl(image.asset().objectKey()))) {
+                    throw new MaterialRejected("IMAGE_ASSET_NOT_AUTHORIZED");
+                }
+                images.add(image);
+            }
+            // 所有真实引用先通过授权核对，再复制尚未公开的素材。
+            if (!history) {
+                session.versionedImageManifest(task.id(), images.stream()
+                        .map(GenerationTaskStore.Session.VersionedImage::asset).toList());
+            }
+            for (var image : images) {
+                if (!image.published()) {
+                    try {
+                        cos.copyToPublic(image.privateKey(), image.asset().objectKey());
+                    } catch (BusinessException error) {
+                        throw new MaterialRejected("IMAGE_ASSET_COPY_FAILED");
+                    }
+                    session.imagePublished(image.asset().imageId());
+                }
+            }
+        });
+    }
+
+    private String publicImageUrl(String key) {
+        try {
+            return cos.publicUrl(key);
+        } catch (BusinessException unavailable) {
+            return null;
+        }
+    }
+
+    private static URI imageUri(String url) {
+        try {
+            return URI.create(url);
+        } catch (IllegalArgumentException invalid) {
+            return null;
+        }
+    }
+
+    private static boolean platformImageUrl(URI platform, String url) {
+        if (platform == null || platform.getHost() == null) {
+            return false;
+        }
+        URI candidate = imageUri(url);
+        return candidate != null && platform.getHost().equalsIgnoreCase(candidate.getHost())
+                && candidate.getPath() != null && candidate.normalize().getPath().startsWith(platform.getPath());
     }
 
     private void publishImages(GenerationTaskStore.Session session, GenerationTask task, List<ImageAssetReservation> manifest) {

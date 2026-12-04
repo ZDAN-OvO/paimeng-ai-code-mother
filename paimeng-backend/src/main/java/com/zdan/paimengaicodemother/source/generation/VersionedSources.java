@@ -37,6 +37,7 @@ public class VersionedSources {
     private static final int MAX_LIST = 1000;
     private static final UUID GUARD_ID = new UUID(0, 0);
     private static final UUID SETTLEMENT_ID = new UUID(0, 1);
+    private static final String RECOVERY_CONFLICT = "RECOVERY_CONFLICT";
     private final SourceWorkspaceStore states;
     private final SourceGenerationJournal journal;
     private final SourceContentGuard guard;
@@ -96,7 +97,8 @@ public class VersionedSources {
                     .contains(kind)) {
                 throw error(404, "OPERATION_NOT_FOUND");
             }
-            var result = json.createObjectNode().put("status", entry.result() == null ? "pending" : "succeeded");
+            var result = json.createObjectNode().put("status", entry.result() == null ? "pending"
+                    : entry.result().hasNonNull("errorCode") ? "discarded" : "succeeded");
             if (entry.result() != null) {
                 result.set("result", entry.result());
             }
@@ -143,10 +145,10 @@ public class VersionedSources {
         }
         JsonNode blocked = repairStatus(task);
         String path = requiredText(request, "path");
-        String revision = requiredText(request, "expectedRevision");
-        if (previous == null && (!path.equals(blocked.path("path").asText())
-                || !revision.equals(blocked.path("revision").asText())
-                || !revision.equals(digest(draft(workspace, path))))) {
+        String revision = optionalText(request, "expectedRevision");
+        if (previous == null && (!request.has("expectedRevision") || !path.equals(blocked.path("path").asText())
+                || !Objects.equals(revision, optionalText(blocked, "revision"))
+                || !Objects.equals(revision, digest(draft(workspace, path))))) {
             throw error(409, "SOURCE_REPAIR_TARGET_CHANGED");
         }
         String replacement = optionalText(request, "content");
@@ -166,7 +168,10 @@ public class VersionedSources {
             if (operation.kind().equals("guard")) {
                 continue;
             }
-            if ((path.equals(operation.intent().path("path").asText())
+            boolean superseded = RECOVERY_CONFLICT.equals(blocked.path("category").asText())
+                    && operation.id().toString().equals(blocked.path("operationId").asText())
+                    && path.equals(operation.intent().path("path").asText());
+            if (superseded || (path.equals(operation.intent().path("path").asText())
                     && operation.payload() != null && guard.check(operation.payload()).isPresent())
                     || (operation.intent().has("tree") && Objects.equals(workspace.head(),
                             optionalText(operation.intent(), "parent"))
@@ -245,7 +250,12 @@ public class VersionedSources {
                         .path("commitId").asText()).set("commits", entries);
             }
             var entry = entries.addObject().put("commitId", revision.commitId()).put("revision", revision.revision())
-                    .put("taskId", revision.taskId().toString());
+                    .put("kind", revision.kind());
+            if (revision.taskId() == null) {
+                entry.putNull("taskId");
+            } else {
+                entry.put("taskId", revision.taskId().toString());
+            }
             var info = workspace.commitInfo(revision.commitId());
             byte[] message = info.message().getBytes(StandardCharsets.UTF_8);
             if (guard.check(message).isEmpty()) {
@@ -327,19 +337,31 @@ public class VersionedSources {
     }
 
     private JsonNode applyEdit(UUID task, LockedWorkspace workspace, Operation operation) throws IOException {
+        return applyEdit(task, workspace, operation, false);
+    }
+
+    private JsonNode applyEdit(UUID task, LockedWorkspace workspace, Operation operation, boolean settling)
+            throws IOException {
         var intent = operation.intent();
-        String path = intent.path("path").asText();
+        String path = requiredText(intent, "path");
         String before = optionalText(intent, "before");
         String after = optionalText(intent, "after");
         String observed = digest(draft(workspace, path));
         if (!Objects.equals(observed, before) && !Objects.equals(observed, after)) {
-            throw error(409, "SOURCE_RECOVERY_CONFLICT");
+            blockRecovery(task, operation, path, observed);
         }
-        byte[] payload = operation.payload();
-        if (!Objects.equals(digest(payload), after)) {
-            throw new IOException("源码操作载荷不匹配");
+        boolean applied = Objects.equals(observed, after);
+        if (settling && !applied) {
+            var discarded = json.createObjectNode().put("path", path).put("revision", observed)
+                    .put("changed", false).put("errorCode", "SOURCE_OPERATION_NOT_APPLIED");
+            journal.finish(task, operation, discarded);
+            return discarded;
         }
-        if (!Objects.equals(before, after)) {
+        if (!applied) {
+            byte[] payload = operation.payload();
+            if (!Objects.equals(digest(payload), after)) {
+                throw new IOException("源码操作载荷不匹配");
+            }
             if (after == null) {
                 workspace.delete(path);
                 workspace.pruneEmptyDraftParents(path);
@@ -352,6 +374,12 @@ public class VersionedSources {
                 .put("changed", !Objects.equals(before, after));
         journal.finish(task, operation, result);
         return result;
+    }
+
+    private void blockRecovery(UUID task, Operation operation, String path, String observed) {
+        journal.block(task, GUARD_ID, json.createObjectNode().put("path", path).put("revision", observed)
+                .put("operationId", operation.id().toString()).put("category", RECOVERY_CONFLICT));
+        throw error(409, "SOURCE_RECOVERY_CONFLICT");
     }
 
     public JsonNode freeze(SourceWorkspaceState state, UUID task, LockedWorkspace workspace, String kind, UUID id,
@@ -480,6 +508,11 @@ public class VersionedSources {
     }
 
     public void recover(SourceWorkspaceState state, UUID task, LockedWorkspace workspace, Ticket ticket) throws IOException {
+        recover(state, task, workspace, ticket, false);
+    }
+
+    private void recover(SourceWorkspaceState state, UUID task, LockedWorkspace workspace, Ticket ticket,
+                         boolean settling) throws IOException {
         requireUnblocked(task);
         for (Operation operation : journal.pending(task)) {
             if (operation.result() != null || journal.find(task, operation.kind(), operation.id()).result() != null) {
@@ -487,19 +520,61 @@ public class VersionedSources {
             }
             switch (operation.kind()) {
                 case "write", "modify", "delete", "restore-file", "lockfile", "repair" ->
-                        applyEdit(task, workspace, operation);
+                        applyEdit(task, workspace, operation, settling);
                 case "commit", "freeze", "settlement", "restore-preserve", "restore-commit",
                         "build-freeze", "lockfile-freeze" ->
                         applyCommit(state, task, workspace, operation, ticket);
-                case "restore" -> applyRestore(state, task, workspace, operation, ticket);
+                case "restore" -> {
+                    if (settling) {
+                        reconcileRestore(state, task, workspace, operation, ticket);
+                    } else {
+                        applyRestore(state, task, workspace, operation, ticket);
+                    }
+                }
                 default -> throw error(409, "SOURCE_RECOVERY_CONFLICT");
             }
         }
     }
 
+    private void reconcileRestore(SourceWorkspaceState state, UUID task, LockedWorkspace workspace,
+                                  Operation operation, Ticket ticket) throws IOException {
+        var commit = journal.find(task, "restore-commit", operation.id());
+        if (commit != null) {
+            // 已进入提交阶段，文件树必须与当时核对的结果一致，只补齐提交及日志。
+            if (!workspace.prepareCommit().tree().equals(requiredText(commit.intent(), "tree"))) {
+                throw error(409, "SOURCE_RESTORE_TREE_MISMATCH");
+            }
+            journal.finish(task, operation, commit.result() == null
+                    ? applyCommit(state, task, workspace, commit, ticket) : commit.result());
+            return;
+        }
+        String parent = requiredText(operation.intent(), "parent");
+        String target = requiredText(operation.intent(), "target");
+        if (!parent.equals(workspace.head())) {
+            throw error(409, "SOURCE_RESTORE_RECOVERY_CONFLICT");
+        }
+        var present = new LinkedHashSet<>(workspace.listDraft());
+        var original = new LinkedHashSet<>(workspace.listFiles(parent));
+        var desired = new LinkedHashSet<>(workspace.listFiles(target));
+        var paths = new LinkedHashSet<>(present);
+        paths.addAll(original);
+        paths.addAll(desired);
+        // 只读每棵树实际存在的文件；同一路径在另一棵树里可能是目录。
+        for (String path : paths) {
+            byte[] observed = present.contains(path) ? draft(workspace, path) : null;
+            byte[] before = original.contains(path) ? historical(workspace, parent, path) : null;
+            byte[] after = desired.contains(path) ? historical(workspace, target, path) : null;
+            if (!Arrays.equals(observed, before) && !Arrays.equals(observed, after)) {
+                blockRecovery(task, operation, path, digest(observed));
+            }
+        }
+        journal.finish(task, operation, json.createObjectNode().put("errorCode", "SOURCE_RESTORE_INTERRUPTED")
+                .put("changed", !workspace.prepareCommit().tree().equals(workspace.commitTree(parent))));
+    }
+
     public String settle(SourceWorkspaceState state, UUID task, LockedWorkspace workspace, boolean chatOnly,
                          String outcome, Ticket ticket) throws IOException {
-        recover(state, task, workspace, ticket);
+        recover(state, task, workspace, ticket, true);
         if ((chatOnly && !journal.changed(task)) || (workspace.head() == null && workspace.listDraft().isEmpty())) {
             return workspace.head();
         }

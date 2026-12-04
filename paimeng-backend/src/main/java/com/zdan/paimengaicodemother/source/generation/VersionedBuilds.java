@@ -268,8 +268,8 @@ public class VersionedBuilds {
         return result(build);
     }
 
-    public void finish(SourceWorkspaceState state, UUID task, UUID chosenBuild,
-                       MaterialPublisher materials, Ticket ticket) throws IOException {
+    public String finish(SourceWorkspaceState state, UUID task, UUID chosenBuild,
+                         MaterialPublisher materials, Ticket ticket) throws IOException {
         Build current = null;
         for (Build build : query("WHERE b.task_id=? AND b.status IN ('preparing','running','received')", task)) {
             if (build.id().equals(chosenBuild) && build.status().equals("received") && !build.history()) {
@@ -280,9 +280,7 @@ public class VersionedBuilds {
                 cancel(build);
             }
         }
-        if (current != null) {
-            markReady(state, current, materials, ticket);
-        }
+        return current == null ? null : markReady(state, current, materials, ticket);
     }
 
     public void stopUnsettled(UUID task) {
@@ -357,13 +355,20 @@ public class VersionedBuilds {
         }
     }
 
-    private void markReady(SourceWorkspaceState state, Build build, MaterialPublisher materials, Ticket ticket)
+    private String markReady(SourceWorkspaceState state, Build build, MaterialPublisher materials, Ticket ticket)
             throws IOException {
         Receipt receipt = json.convertValue(build.receipt(), Receipt.class);
         Path candidate = files.candidate(build.id());
-        materials.publish(candidate);
+        try {
+            materials.publish(candidate, build.history());
+        } catch (MaterialRejected rejected) {
+            var result = ((ObjectNode) build.result()).deepCopy().put("errorCode", rejected.getMessage());
+            update(build, "failed", result, build.receipt());
+            return rejected.getMessage();
+        }
         requireReceiver().markReady(artifact(state, build, build.result(), candidate), receipt, ticket);
         update(build, "succeeded", build.result(), build.receipt());
+        return null;
     }
 
     private BuildArtifact artifact(SourceWorkspaceState state, Build build, JsonNode result, Path candidate) {
@@ -531,7 +536,13 @@ public class VersionedBuilds {
 
     @FunctionalInterface
     public interface MaterialPublisher {
-        void publish(Path releaseRoot) throws IOException;
+        void publish(Path releaseRoot, boolean history) throws IOException;
+    }
+
+    public static final class MaterialRejected extends RuntimeException {
+        public MaterialRejected(String code) {
+            super(code);
+        }
     }
 
     private record Build(UUID id, UUID task, UUID operation, String phase, boolean history, String commit,

@@ -38,7 +38,6 @@ import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
 import java.io.File;
@@ -74,9 +73,6 @@ public class AppServiceImpl extends ServiceImpl<AppMapper, App> implements AppSe
     private final DeployProperties deployProperties;
     private final WriteBarrier writeBarrier;
     private final TransactionTemplate transactions;
-
-    @Value("${paimeng.source-history.enabled:false}")
-    private boolean sourceHistoryEnabled;
 
     @Autowired(required = false)
     private VersionedAppOperations versionedApps;
@@ -116,7 +112,7 @@ public class AppServiceImpl extends ServiceImpl<AppMapper, App> implements AppSe
         app.setInitPrompt(initPrompt);
         app.setInitImageIds(imageIds.isEmpty() ? null : imageIds);
         app.setUserId(loginUser.getId());
-        app.setSourceVersioned(sourceHistoryEnabled);
+        app.setSourceVersioned(true);
 
         // 应用名称暂时为 initPrompt 前 12 位
         app.setAppName(initPrompt.substring(0, Math.min(initPrompt.length(), 12)));
@@ -138,11 +134,9 @@ public class AppServiceImpl extends ServiceImpl<AppMapper, App> implements AppSe
                 ThrowUtils.throwIf(getMapper().bindImage(imageId, app.getUserId(), app.getId()) != 1,
                         ErrorCode.NO_AUTH_ERROR, "图片不存在、无权访问或已绑定其他应用");
             }
-            if (Boolean.TRUE.equals(app.getSourceVersioned())) {
-                int inserted = getMapper().insertSourceWorkspace(app.getId(), app.getUserId(),
-                        UUID.randomUUID().toString());
-                ThrowUtils.throwIf(inserted != 1, ErrorCode.OPERATION_ERROR, "版本化源码工作区初始化失败");
-            }
+            int inserted = getMapper().insertSourceWorkspace(app.getId(), app.getUserId(),
+                    UUID.randomUUID().toString());
+            ThrowUtils.throwIf(inserted != 1, ErrorCode.OPERATION_ERROR, "版本化源码工作区初始化失败");
             return app.getId();
         });
         log.info("应用创建成功，ID: {}，类型: {}", appId, selectedCodeGenType);

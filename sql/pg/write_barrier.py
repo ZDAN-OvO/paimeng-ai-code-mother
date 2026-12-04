@@ -7,9 +7,12 @@
 
 import argparse
 from datetime import datetime, timezone
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import re
+import stat
 import sys
 import time
 from uuid import UUID, uuid4
@@ -21,6 +24,77 @@ LUA = (
     Path(__file__).resolve().parents[2]
     / "paimeng-backend/src/main/resources/cutover/write-barrier.lua"
 )
+
+
+# 必须和离线 DDL、迁移入口共用同一个 PostgreSQL 单 bigint 会话锁。
+SOURCE_MIGRATION_ADVISORY_LOCK = 7066246869257125
+STATE_FIELDS = {
+    "mode", "epoch", "sealed_at", "migration_requested", "migration_revision", "migration_lock", "migration_external",
+}
+EVIDENCE_CHECKS = {
+    "target": {"linux_shared_volumes", "fixed_build_proxy", "publishing_proxy", "private_backup_restore",
+               "isolated_scheduler", "least_privilege"},
+    "external-stopped": {"python_writers", "build_containers", "backup_and_cleanup", "other_volume_and_pg_writers"},
+    "reconciled": {"full_reconciliation", "compatible_services", "read_only_routes", "external_writers_still_stopped"},
+    "restored": {"same_boundary_pg_and_volumes", "compatible_services", "read_only_routes",
+                 "external_writers_still_stopped"},
+}
+
+
+def _unique_json(items: list) -> dict:
+    result = {}
+    for name, value in items:
+        if name in result:
+            raise ValueError("证据文件存在重复字段")
+        result[name] = value
+    return result
+
+
+def _evidence_bytes(path: Path, limit: int) -> bytes:
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not 0 < info.st_size <= limit:
+        raise ValueError("证据必须是非空单链接文件")
+    with path.open("rb") as source:
+        data = source.read(limit + 1)
+    if not data.strip() or len(data) > limit:
+        raise ValueError("证据为空或超过大小限制")
+    return data
+
+
+def verify_evidence(path: Path, kind: str, epoch: str | None = None) -> str:
+    # 证据由操作者在受限目录生成。程序核对批次、逐项结果和原件哈希；不把声明当成自动探测。
+    data = _evidence_bytes(path, 32 * 1024)
+    value = json.loads(data, object_pairs_hook=_unique_json)
+    expected = {"kind", "operator", "checks"} | ({"epoch"} if epoch is not None else set())
+    if (not isinstance(value, dict) or set(value) != expected or value.get("kind") != kind
+            or value.get("epoch") != epoch or not isinstance(value.get("operator"), str)
+            or not value["operator"].strip()):
+        raise ValueError("证据类型、批次或操作者不符")
+    checks = value["checks"]
+    if not isinstance(checks, dict) or set(checks) != EVIDENCE_CHECKS[kind]:
+        raise ValueError("证据检查项不全")
+    for check in checks.values():
+        if (not isinstance(check, dict) or set(check) != {"result", "artifact", "sha256"}
+                or check["result"] != "passed" or not isinstance(check["artifact"], str)
+                or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}", check["artifact"])
+                or check["artifact"] == path.name):
+            raise ValueError("检查未通过，或证据原件不是同目录文件")
+        artifact = _evidence_bytes(path.with_name(check["artifact"]), 16 * 1024 * 1024)
+        if sha256(artifact).hexdigest() != check["sha256"]:
+            raise ValueError("证据原件哈希不符")
+    return sha256(data).hexdigest()
+
+
+def resume_source_migration(call, epoch: str, kind: str, evidence: str) -> str:
+    with psycopg.connect(os.environ["WRITE_BARRIER_PG_DSN"], connect_timeout=5, autocommit=True) as connection:
+        connection.execute("SET statement_timeout = '5s'")
+        acquired = connection.execute(
+            "SELECT pg_try_advisory_lock(%s::bigint)", (SOURCE_MIGRATION_ADVISORY_LOCK,),
+        ).fetchone()[0]
+        if not acquired:
+            return "migration-executor-busy"
+        # 数据库连接保持到 Redis 原子放行结束；不在执行过程中解锁。
+        return call("resume-source-migration", epoch, kind, evidence)
 
 
 def show(value: dict) -> None:
@@ -94,7 +168,8 @@ def pending_in_postgres(dsn: str) -> dict:
         return pending
 
 
-def await_seal(client, key: str, call, epoch: str, timeout: float, interval: float) -> int:
+def await_seal(client, key: str, call, epoch: str, timeout: float, interval: float,
+               external_evidence: str | None = None) -> int:
     dsn = os.environ["WRITE_BARRIER_PG_DSN"]
     deadline = time.monotonic() + timeout
     last_report = None
@@ -102,14 +177,30 @@ def await_seal(client, key: str, call, epoch: str, timeout: float, interval: flo
         state = client.hgetall(key)
         if state.get("epoch") != epoch or state.get("mode") not in {"closed", "sealed"}:
             raise ValueError("Redis 屏障没有停写，或停写批次已改变")
-        if state["mode"] == "sealed":
+        migration = state.get("migration_requested") == epoch
+        if migration and not external_evidence:
+            raise ValueError("源码迁移需提供目标验收及外部停写证据")
+        if not migration and (external_evidence or any(name.startswith("migration_") for name in state)):
+            raise ValueError("操作与停写批次类型不符")
+        if migration:
+            seal = ("seal-source-migration", epoch, state.get("migration_revision", ""), external_evidence)
+        else:
+            seal = ("seal", epoch)
+
+        def report_seal(stamp: str) -> int:
+            if not stamp or re.fullmatch(r"[0-9]+\.[0-9]{6}", stamp) is None:
+                raise ValueError(f"封闭屏障失败：{stamp}")
             show({
-                "result": "java_drained",
+                "result": "source_migration_sealed" if migration else "java_drained",
                 "epoch": epoch,
-                "sealed_at_utc": datetime.fromtimestamp(float(state["sealed_at"]), timezone.utc),
+                "sealed_at_utc": datetime.fromtimestamp(float(stamp), timezone.utc),
+                **({"evidence_sha256": external_evidence} if migration else {}),
             })
             return 0
-        entries = {name: value for name, value in state.items() if name not in {"mode", "epoch"}}
+
+        if state["mode"] == "sealed":
+            return report_seal(call(*seal) if migration else state["sealed_at"])
+        entries = {name: value for name, value in state.items() if name not in STATE_FIELDS}
         if any(name.startswith("failed:") for name in entries):
             show({"result": "unresolved_failures", "epoch": epoch, "redis": entries})
             return 1
@@ -117,16 +208,9 @@ def await_seal(client, key: str, call, epoch: str, timeout: float, interval: flo
         if not entries:
             pending = pending_in_postgres(dsn)
             if not any(pending.values()) and time.monotonic() < deadline:
-                result = call("seal", epoch)
-                if result not in {"busy", "wrong-epoch", "wrong-mode", "missing"}:
-                    show({
-                        "result": "java_drained",
-                        "epoch": epoch,
-                        "sealed_at_utc": datetime.fromtimestamp(float(result), timezone.utc),
-                    })
-                    return 0
+                result = call(*seal)
                 if result != "busy":
-                    raise ValueError(f"封闭屏障失败 {result}")
+                    return report_seal(result)
         report = {"epoch": epoch, "redis": entries, "postgres_pending": pending}
         if report != last_report:
             show({"result": "draining", **report})
@@ -148,14 +232,23 @@ def main() -> int:
         ),
     )
     actions = parser.add_subparsers(dest="action", required=True)
-    for name in ("init", "status", "pause"):
+    for name in ("init", "status"):
         actions.add_parser(name)
+    actions.add_parser("pause").add_argument("--source-migration", action="store_true")
+    actions.add_parser("verify-rollout").add_argument("evidence", type=Path)
+    resume = actions.add_parser("resume-source-migration")
+    resume.add_argument("epoch", type=UUID, help="迁移停写批次")
+    resume.add_argument("--outcome", required=True, choices=("reconciled", "restored"))
+    resume.add_argument("--evidence", required=True, type=Path)
+    resume.add_argument("--rollout-evidence", type=Path, help="核账后放行必填；恢复旧快照时不使用")
     for name in ("await", "resume", "abort", "resolve-failed", "resolve-stopped"):
         action = actions.add_parser(name)
         action.add_argument("epoch", type=UUID, help="pause 输出的停写批次")
         if name == "await":
             action.add_argument("--timeout", type=float, default=60, help="最长等待秒数")
             action.add_argument("--interval", type=float, default=0.5, help="状态检查间隔秒数")
+            action.add_argument("--external-evidence", type=Path, help="迁移外部停写证明")
+            action.add_argument("--rollout-evidence", type=Path, help="目标平台验收证明")
         if name.startswith("resolve-"):
             action.add_argument("ticket", type=UUID, help="Redis 登记号")
             action.add_argument("--evidence", required=True, help="修复、重试或实例确已退出的证据")
@@ -166,6 +259,9 @@ def main() -> int:
     key = f"{namespace}:writes"
 
     try:
+        if args.action == "verify-rollout":
+            show({"result": "ok", "evidence_sha256": verify_evidence(args.evidence, "target")})
+            return 0
         with redis.Redis.from_url(
             os.environ["TASK_REDIS_URL"], decode_responses=True,
             socket_timeout=5, socket_connect_timeout=5,
@@ -185,13 +281,31 @@ def main() -> int:
             if args.action == "await":
                 if not (0 < args.timeout < float("inf") and 0 < args.interval < float("inf")):
                     parser.error("等待秒数和检查间隔必须是有限正数")
-                return await_seal(client, key, call, str(args.epoch), args.timeout, args.interval)
+                evidence = None
+                if args.external_evidence or args.rollout_evidence:
+                    if not (args.external_evidence and args.rollout_evidence):
+                        parser.error("源码迁移须同时提供目标验收及外部停写证据")
+                    target = verify_evidence(args.rollout_evidence, "target")
+                    external = verify_evidence(args.external_evidence, "external-stopped", str(args.epoch))
+                    evidence = sha256(f"{target}:{external}".encode()).hexdigest()
+                return await_seal(client, key, call, str(args.epoch), args.timeout, args.interval, evidence)
             if args.action == "pause":
-                result = call("pause", uuid4())
-                if result == "missing":
-                    raise ValueError("屏障尚未初始化")
+                result = call("pause-source-migration" if args.source_migration else "pause", uuid4())
+                if result in {"missing", "wrong-mode", "migration-locked", "volatile"}:
+                    show({"result": result})
+                    return 1
                 show({"epoch": result, "result": "admission_closed"})
                 return 0
+            if args.action == "resume-source-migration":
+                if (args.outcome == "reconciled") != bool(args.rollout_evidence):
+                    parser.error("仅核账放行需要目标验收证据")
+                evidence = verify_evidence(args.evidence, args.outcome, str(args.epoch))
+                if args.rollout_evidence:
+                    target = verify_evidence(args.rollout_evidence, "target")
+                    evidence = sha256(f"{target}:{evidence}".encode()).hexdigest()
+                result = resume_source_migration(call, str(args.epoch), args.outcome, evidence)
+                show({"result": result, "epoch": args.epoch, "outcome": args.outcome, "evidence_sha256": evidence})
+                return 0 if result == "ok" else 1
             if args.action == "init":
                 result = call("init", uuid4())
             elif args.action.startswith("resolve-"):

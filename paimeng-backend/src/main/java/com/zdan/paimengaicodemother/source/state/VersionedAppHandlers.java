@@ -47,7 +47,16 @@ public final class VersionedAppHandlers {
         }
     }
 
-    public record DeliveryState(Preview preview, Publication publication) {
+    public record DeliveryState(Preview preview, Publication publication,
+                                @JsonInclude(JsonInclude.Include.NON_NULL) LegacyPreview legacyPreview,
+                                @JsonInclude(JsonInclude.Include.NON_NULL) String legacyPublicationUrl) {
+        public DeliveryState(Preview preview, Publication publication) {
+            this(preview, publication, null, null);
+        }
+    }
+
+    /** 旧预览没有固定构建产物标识，因此不能直接用于发布确认。 */
+    public record LegacyPreview(String url, Instant expiresAt) {
     }
 
     public record Preview(UUID artifactId, String commitId, String url, Instant expiresAt, boolean stale) {
@@ -78,6 +87,9 @@ public final class VersionedAppHandlers {
                          DeliveryState delivery) {
             this(appId, versioned, workspaceStatus, delivery, null, null, null);
         }
+    }
+
+    public record RevokeLegacyPreviewRequest(String appId) {
     }
 
     public record ConfirmRequest(String appId, UUID artifactId) {

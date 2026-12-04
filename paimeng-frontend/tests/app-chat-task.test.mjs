@@ -1799,6 +1799,78 @@ test('失败时说明暂无可用预览或旧预览的来源，不请求可变�
   assert.equal(tab.requests.find(({ url }) => url === '/app/source/status').params.appId, appId)
 })
 
+test('迁入应用继续显示只读旧预览和原发布网站，固定预览与正式发布分别切换', async (t) => {
+  const oldPath = '/api/static/legacy/' + appId + '/4102444800.' + 'a'.repeat(43) + '/'
+  const oldPublished = 'https://delivery.test/oldKey/'
+  const fixed = fixedPreview('3')
+  let delivery = {
+    preview: null,
+    publication: null,
+    legacyPreview: { url: oldPath, expiresAt: '2100-01-01T00:00:00Z' },
+    legacyPublicationUrl: oldPublished,
+  }
+  const tab = mountChat(t, {
+    app: () => ({ sourceVersioned: true, deployKey: 'oldKey' }),
+    history: () => oldHistory,
+    active: () => null,
+    sourceStatus: (id) => versionStatus(id, null, {
+      delivery,
+      latestBuild: { status: 'failed' },
+    }),
+  })
+  await flush()
+  assert.equal(tab.state.previewUrl, 'http://preview.test' + oldPath)
+  assert.equal(tab.state.previewStatus, '最近构建失败，沿用旧预览')
+  assert.equal(tab.state.selectedArtifact, undefined)
+  assert.equal(tab.state.canEditPreview, false)
+  assert.equal(tab.state.canDeploy, false)
+  assert.equal(tab.state.deployUrl, 'https://publish.test/oldKey')
+  assert.equal(tab.state.publishedVersion, undefined)
+  await tab.state.deployApp()
+  assert.equal(tab.requests.some(({ url }) => url === '/app/deploy/confirm'), false)
+  assert.deepEqual(tab.previewRequests, [])
+
+  const renewedPath = oldPath.replace('a'.repeat(43), 'b'.repeat(43))
+  delivery = { ...delivery, legacyPreview: { ...delivery.legacyPreview, url: renewedPath } }
+  await tab.state.refreshPreview()
+  assert.equal(tab.state.previewUrl, 'http://preview.test' + renewedPath)
+
+  delivery = { ...delivery, preview: fixed }
+  tab.state.retrySourceStatus()
+  await flush()
+  assert.equal(tab.state.previewUrl, fixedUrl(fixed))
+  assert.equal(tab.state.canEditPreview, true)
+  assert.equal(tab.state.canDeploy, true)
+  assert.equal(tab.state.deployUrl, 'https://publish.test/oldKey')
+
+  delivery = {
+    preview: fixed,
+    publication: { ...fixed, status: 'PUBLISHED', url: oldPublished },
+  }
+  tab.state.retrySourceStatus()
+  await flush()
+  assert.equal(tab.state.publishedVersion.commitId, fixed.commitId)
+  assert.equal(tab.state.deployUrl, 'https://publish.test/oldKey')
+  assert.match(readFileSync(new URL('../src/pages/app/AppChatPage.vue', import.meta.url), 'utf8'),
+    /<a :href="deployUrl"[^>]+>打开发布网站<\/a/)
+})
+
+test('迁入预览要求服务端返回未来有效期，不探测可猜路径', async (t) => {
+  const oldPath = '/api/static/legacy/' + appId + '/1.' + 'a'.repeat(43) + '/'
+  const tab = mountChat(t, {
+    app: () => ({ sourceVersioned: true }),
+    history: () => oldHistory,
+    active: () => null,
+    sourceStatus: (id) => versionStatus(id, null, {
+      delivery: { legacyPreview: { url: oldPath, expiresAt: '1970-01-01T00:00:01Z' } },
+    }),
+  })
+  await flush()
+  assert.equal(tab.state.previewUrl, '')
+  assert.equal(tab.state.canDeploy, false)
+  assert.deepEqual(tab.previewRequests, [])
+})
+
 test('历史预览只读并独立于当前交付，返回后编辑连接可重新建立', async (t) => {
   const initial = fixedPreview('1')
   const updated = fixedPreview('2')

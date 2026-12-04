@@ -13,6 +13,7 @@ import pytest
 
 from app.builder import fixed_npm, npm_builder
 from app.builder.fixed_build import FixedBuilds
+from app.builder.prepare_legacy_vue import prepare_legacy_vue
 from app.main import create_app
 from app.tools.source_client import SourceClient
 
@@ -142,6 +143,45 @@ async def _done(registry, request):
     await asyncio.wait_for(asyncio.shield(entry.driver), 45)
     assert entry.reported
     return entry.result
+
+
+async def test_legacy_vue_offline_precheck_uses_real_fixed_build_and_preserves_source(settings, tmp_path, proxy):
+    _, source, _ = _source(tmp_path, "prepare", str(uuid4()))
+    (source / "empty").mkdir()
+    script = source / "build.cjs"
+    script.write_bytes(script.read_bytes() + b"\nassert.equal(fs.existsSync('empty'), false);\n")
+    for name in ("node_modules", "dist", ".cache", ".vite"):
+        (source / name).mkdir()
+        (source / name / "old").write_bytes(b"ignored-generated-file")
+    original = {path.relative_to(source).as_posix(): path.read_bytes() for path in source.rglob("*") if path.is_file()}
+    output = tmp_path / "123"
+    manifest = await prepare_legacy_vue("123", source, output, settings)
+    assert {path.name for path in output.iterdir()} == {"manifest.json", "package-lock.json"}
+    assert json.loads((output / "manifest.json").read_text(encoding="utf-8")) == manifest
+    lock = (output / "package-lock.json").read_bytes()
+    digest = hashlib.sha256(lock).hexdigest()
+    assert manifest == {
+        "version": 1, "appId": "123", "image": npm_builder.NODE_IMAGE, "lockSha256": digest,
+        "sourceFiles": {name: hashlib.sha256(original[name]).hexdigest() for name in ("package.json", "build.cjs")},
+        "buildInputFiles": {**manifest["sourceFiles"], "package-lock.json": digest},
+        "buildArtifactFiles": {"index.html": hashlib.sha256(b"<p>build passed</p>").hexdigest()},
+    }
+    assert json.loads(lock)["packages"]["node_modules/fixture"]["resolved"].startswith("https://registry.npmjs.org/")
+    assert {path.relative_to(source).as_posix(): path.read_bytes() for path in source.rglob("*") if path.is_file()} == original
+
+    # 已有受信锁也需实构建，原始字节和其指纹保持独立。
+    (source / "package-lock.json").write_bytes(lock + b"\n")
+    another = await prepare_legacy_vue("456", source, tmp_path / "456", settings)
+    assert another["sourceFiles"]["package-lock.json"] == hashlib.sha256(lock + b"\n").hexdigest()
+    assert another["buildInputFiles"]["package-lock.json"] == digest
+    assert (source / "package-lock.json").read_bytes() == lock + b"\n"
+    assert another["buildArtifactFiles"] == manifest["buildArtifactFiles"]
+
+    # 旧锁若包含未授权的 registry，不得删锁后用新依赖掩盖问题。
+    (source / "package-lock.json").write_bytes(lock.replace(b"https://registry.npmjs.org/", b"https://outside.invalid/"))
+    with pytest.raises(fixed_npm.FixedBuildError, match="NPM_SOURCE_NOT_ALLOWED"):
+        await prepare_legacy_vue("789", source, tmp_path / "789", settings)
+    assert not (tmp_path / "789").exists()
 
 
 async def test_fixed_vue_uses_real_proxy_offline_scripts_and_build_id_cancel(settings, tmp_path, proxy, monkeypatch):

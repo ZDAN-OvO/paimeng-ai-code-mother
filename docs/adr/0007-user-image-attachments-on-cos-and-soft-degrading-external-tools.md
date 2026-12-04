@@ -18,7 +18,7 @@ Agent 的外部信息获取拆分为三项只读工具，对三种生成模式�
 
 | 服务 | 配置 | 用途 |
 | --- | --- | --- |
-| Python | `SEARXNG_BASE_URL` | 默认使用 `http://127.0.0.1:8888`。留空可关闭联网搜索。 |
+| Python | `SEARXNG_BASE_URL` | 默认使用 `http://127.0.0.1:8080`。留空可关闭联网搜索。 |
 | Python | `PEXELS_API_KEY` | 使用已有 Pexels Key。留空可关闭图库搜索。 |
 | Python | `JAVA_BACKEND_BASE_URL` | 指向 Python 可访问的 Java API，包含 `/api`。Java 和 Python 使用同一内部 API 令牌。 |
 | Java、Python | `COS_PRIVATE_CLIENT_BUCKET` | 同一私有桶名称。Java 上传、回签和复制，Python 识别并屏蔽私有地址。 |

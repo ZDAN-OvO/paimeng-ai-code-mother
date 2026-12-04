@@ -46,6 +46,15 @@ public final class SourceWorkspace {
         T run(LockedWorkspace workspace) throws IOException;
     }
 
+    public static void validateImportPath(String name) {
+        SourcePaths.relative(name);
+    }
+
+    @FunctionalInterface
+    public interface ImportCheckpoint {
+        void check() throws IOException;
+    }
+
     /**
      * 只在同步回调内使用 LockedWorkspace。会在工作区不存在时同样获取锁。
      * 锁文件在生命周期内保持同一 inode，应用回收和删除不得移动或清理它。
@@ -140,6 +149,94 @@ public final class SourceWorkspace {
                 return;
             }
             installCandidate(repositoryId, null, null);
+        }
+
+        /** 离线迁移专用：完整候选落盘后才交换目录，不覆盖既有仓库。 */
+        public String initializeImported(UUID repositoryId, Instant importedAt, Map<String, byte[]> files,
+                                         ImportCheckpoint afterRepository, ImportCheckpoint beforeInstall)
+                throws IOException {
+            requireLock();
+            Objects.requireNonNull(repositoryId);
+            if (exists()) {
+                String head = verifyInitialImport(repositoryId, importedAt, files);
+                // 如果上次在原子安装后、目录同步前中止，先重做同步再允许登记。
+                SourcePaths.syncDirectory(app);
+                return head;
+            }
+            SourcePaths.directories(app);
+            Path candidate = app.resolve(".migration-candidate-" + repositoryId);
+            // 仅接管此持久意图自己的候选；进程被杀后不残留第二份仓库。
+            if (SourcePaths.exists(candidate)) {
+                SourcePaths.directory(candidate);
+                deleteTemporaryTree(candidate);
+            }
+            SourcePaths.directories(candidate);
+            try {
+                ManagedGit git = new ManagedGit(candidate);
+                git.initialize();
+                afterRepository.check();
+                Path draft = candidate.resolve("draft");
+                for (var entry : files.entrySet()) {
+                    Path file = draft.resolve(SourcePaths.relative(entry.getKey()));
+                    SourcePaths.directories(file.getParent());
+                    SourcePaths.write(file, entry.getValue());
+                }
+                String head = files.isEmpty() ? null : git.commitInitialImport(git.prepareCommit(),
+                        importMessage(repositoryId), importedAt);
+                SourcePaths.write(candidate.resolve("repository-id"), repositoryId.toString()
+                        .getBytes(StandardCharsets.UTF_8));
+                SourcePaths.syncDirectories(candidate);
+                beforeInstall.check();
+                Files.move(candidate, active, ATOMIC_MOVE);
+                SourcePaths.syncDirectory(app);
+                return head;
+            } finally {
+                deleteTemporaryTree(candidate);
+            }
+        }
+
+        /** 不接受无关引用、额外草稿或同一仓库中不是预期首个导入的提交。 */
+        public String verifyInitialImport(UUID repositoryId, Instant importedAt, Map<String, byte[]> files)
+                throws IOException {
+            requireRepository(repositoryId);
+            ManagedGit git = git();
+            String head = git.head();
+            if (!git.refs("refs/").equals(head == null ? Map.of() : Map.of(ManagedGit.MAIN, head))
+                    || files.isEmpty() != (head == null) || !git.draftMatches(head)
+                    || !files.keySet().equals(new java.util.HashSet<>(listDraft()))) {
+                throw new IOException("源码卷与迁移意图的文件或引用不一致");
+            }
+            // 普通草稿列举本来会忽略产物；迁移重放不允许受管目录内混入任何此类文件。
+            Path draft = draft();
+            try (var paths = Files.walk(draft)) {
+                for (Path path : (Iterable<Path>) paths.skip(1)::iterator) {
+                    try {
+                        SourcePaths.relative(draft.relativize(path).toString().replace(java.io.File.separatorChar, '/'));
+                    } catch (IllegalArgumentException invalid) {
+                        throw new IOException("源码卷含不属于迁移意图的路径");
+                    }
+                    if (!Files.isDirectory(path, NOFOLLOW_LINKS)) {
+                        SourcePaths.singleFile(path);
+                    }
+                }
+            }
+            for (var entry : files.entrySet()) {
+                if (!java.util.Arrays.equals(read(entry.getKey(), entry.getValue().length), entry.getValue())) {
+                    throw new IOException("源码卷与迁移意图的文件字节不一致");
+                }
+            }
+            if (head != null) {
+                var info = git.commitInfo(head);
+                if (!info.parents().isEmpty() || importedAt.getEpochSecond() != info.committedAt().getEpochSecond()
+                        || !importMessage(repositoryId).equals(info.message().strip())) {
+                    throw new IOException("源码卷首个提交不属于迁移意图");
+                }
+            }
+            return head;
+        }
+
+        private String importMessage(UUID repositoryId) {
+            return "导入旧应用源码：" + repositoryId;
         }
 
         public UUID repositoryId() throws IOException {

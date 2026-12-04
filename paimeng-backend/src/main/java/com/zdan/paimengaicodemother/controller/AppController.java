@@ -27,6 +27,7 @@ import com.zdan.paimengaicodemother.source.state.VersionedAppHandlers.Confirmati
 import com.zdan.paimengaicodemother.source.state.VersionedAppHandlers.ConfirmRequest;
 import com.zdan.paimengaicodemother.source.state.VersionedAppHandlers.Publication;
 import com.zdan.paimengaicodemother.source.state.VersionedAppHandlers.PublishRequest;
+import com.zdan.paimengaicodemother.source.state.VersionedAppHandlers.RevokeLegacyPreviewRequest;
 import com.zdan.paimengaicodemother.task.GenerationTaskCoordinator;
 import com.zdan.paimengaicodemother.task.GenerationTaskCoordinator.Cancellation;
 import com.zdan.paimengaicodemother.task.GenerationTaskCoordinator.Submission;
@@ -37,6 +38,7 @@ import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.cache.annotation.Cacheable;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
@@ -148,7 +150,9 @@ public class AppController {
     }
 
     @GetMapping("/source/status")
-    public BaseResponse<AppStatus> sourceStatus(@RequestParam String appId, HttpServletRequest request) {
+    public BaseResponse<AppStatus> sourceStatus(@RequestParam String appId, HttpServletRequest request,
+                                                HttpServletResponse response) {
+        response.setHeader(HttpHeaders.CACHE_CONTROL, "private, no-store");
         long id = parseAppId(appId);
         long userId = userService.getLoginUser(request).getId();
         App app = appService.getById(id);
@@ -158,6 +162,15 @@ public class AppController {
             return ResultUtils.success(new AppStatus(Long.toString(id), false, null, null));
         }
         return ResultUtils.success(requireVersionedOperations().status(id, userId));
+    }
+
+    @PostMapping("/source/legacy-preview/revoke")
+    public BaseResponse<Boolean> revokeLegacyPreview(@RequestBody RevokeLegacyPreviewRequest body,
+                                                     HttpServletRequest request) {
+        ThrowUtils.throwIf(body == null, ErrorCode.PARAMS_ERROR);
+        long id = parseAppId(body.appId());
+        long ownerId = userService.getLoginUser(request).getId();
+        return ResultUtils.success(requireVersionedOperations().revokeLegacyPreview(id, ownerId));
     }
 
     @PostMapping("/deploy/confirm")
@@ -200,18 +213,9 @@ public class AppController {
     }
 
     private Submission submitGeneration(SubmitRequest body, long userId) {
-        if (versionedApps != null) {
-            var versioned = versionedApps.submitIfVersioned(body, userId);
-            if (versioned.isPresent()) {
-                return versioned.get();
-            }
-        } else if (appService != null && body.appId() != null) {
-            App app = appService.getById(body.appId());
-            if (app != null && Boolean.TRUE.equals(app.getSourceVersioned())) {
-                throw new BusinessException(ErrorCode.OPERATION_ERROR, "版本化源码生成处理器未配置");
-            }
-        }
-        return tasks.submit(body.appId(), body.message(), body.clientRequestId(), userId, body.imageIds());
+        ThrowUtils.throwIf(body == null || body.appId() == null || body.appId() <= 0,
+                ErrorCode.PARAMS_ERROR, "应用 ID 无效");
+        return requireVersionedOperations().submit(body, userId);
     }
 
     @PostMapping("/chat/tasks/{taskId}/cancel")

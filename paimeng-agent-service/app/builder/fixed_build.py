@@ -206,6 +206,10 @@ def _collect(request: BuildRequest, result: Path, release: Path, private_bucket:
             raise FixedBuildError("NPM_LOCKFILE_INVALID")
         shutil.copyfile(result, release / "package-lock.json")
         return
+    collect_build_artifact(result, release, request.codeGenType, private_bucket)
+
+
+def collect_build_artifact(result: Path, release: Path, codegen: CodeGenType, private_bucket: str | None) -> None:
     if not result.is_dir():
         raise FixedBuildError("BUILD_OUTPUT_INVALID")
     _plain_tree(result)
@@ -216,7 +220,7 @@ def _collect(request: BuildRequest, result: Path, release: Path, private_bucket:
     while folders:
         source_dir, release_dir, depth = folders.pop()
         for path in source_dir.iterdir():
-            if path.name == ".gitignore" and request.codeGenType != "vue_project":
+            if path.name == ".gitignore" and codegen != "vue_project":
                 continue
             if path.name.startswith(".") or "\\" in path.name or any(ord(char) < 32 or 127 <= ord(char) <= 159 for char in path.name):
                 raise FixedBuildError("BUILD_OUTPUT_INVALID")
@@ -233,7 +237,7 @@ def _collect(request: BuildRequest, result: Path, release: Path, private_bucket:
             if files > MAX_ARTIFACT_FILES or size > MAX_ARTIFACT_FILE_BYTES or total_bytes > MAX_ARTIFACT_BYTES:
                 raise FixedBuildError("BUILD_OUTPUT_TOO_LARGE")
             shutil.copyfile(path, target)
-    mode = "html" if request.codeGenType == "vue_project" else request.codeGenType
+    mode = "html" if codegen == "vue_project" else codegen
     validate_static(release, mode, private_bucket)
 
 
