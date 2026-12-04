@@ -1,0 +1,4 @@
+# 依赖安装完成后再启动 Agent；文档任务可在创建时跳过 Setup。
+setupAgentStartupPolicy: wait-for-setup
+scripts:
+  setup: node scripts/orca-worktree-setup.mjs

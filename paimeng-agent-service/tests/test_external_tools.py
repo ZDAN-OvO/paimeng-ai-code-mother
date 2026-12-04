@@ -83,7 +83,7 @@ def test_empty_settings_disable_providers(settings, monkeypatch):
     monkeypatch.delenv("PEXELS_API_KEY", raising=False)
     values = settings.model_dump(exclude={"searxng_base_url", "pexels_api_key"})
     defaults = Settings(_env_file=None, **values)
-    assert defaults.searxng_base_url == "http://127.0.0.1:8888"
+    assert defaults.searxng_base_url == "http://127.0.0.1:8080"
     assert defaults.pexels_api_key is None
 
     monkeypatch.setenv("SEARXNG_BASE_URL", "")
@@ -121,7 +121,7 @@ async def test_search_web_limits_and_trims_results(settings, requested, expected
             ],
         ]})
 
-    result = await _tools(settings, handler, searxng_base_url="http://127.0.0.1:8888/").call(
+    result = await _tools(settings, handler, searxng_base_url="http://127.0.0.1:8080/").call(
         "searchWeb", json.dumps({"query": " coffee ", "maxResults": requested}),
     )
     assert not result.is_error

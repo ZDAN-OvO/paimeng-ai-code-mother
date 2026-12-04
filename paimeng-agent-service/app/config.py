@@ -32,7 +32,7 @@ class Settings(BaseSettings):
     internal_api_token: SecretStr
     java_backend_base_url: str = Field(default="http://localhost:8123/api", min_length=1)
     cos_private_client_bucket: str | None = None
-    searxng_base_url: str | None = "http://127.0.0.1:8888"
+    searxng_base_url: str | None = "http://127.0.0.1:8080"
     pexels_api_key: SecretStr | None = None
     external_tool_timeout_seconds: float = Field(default=10.0, gt=0, allow_inf_nan=False)
     web_fetch_max_bytes: int = Field(default=2_000_000, gt=0, le=2_000_000)
