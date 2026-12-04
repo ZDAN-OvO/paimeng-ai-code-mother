@@ -7,13 +7,13 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
 from time import monotonic
+from typing import Protocol
 from urllib.parse import urlsplit
 from uuid import UUID
 
 from app.builder.npm_builder import (
     BUILD_CONTAINER_PREFIX, BUILD_TIMEOUT, INSTALL_TIMEOUT, _docker_output, _run_container,
 )
-from app.config import Settings
 from app.tools.workspace_tools import scan_workspace
 
 REGISTRY = "https://registry.npmjs.org"
@@ -35,6 +35,17 @@ class FixedBuildError(Exception):
         self.code = code
 
 
+class NpmProxySettings(Protocol):
+    @property
+    def paimeng_npm_build_network(self) -> str | None: ...
+
+    @property
+    def paimeng_npm_proxy_container(self) -> str | None: ...
+
+    @property
+    def paimeng_npm_proxy_url(self) -> str | None: ...
+
+
 @dataclass(frozen=True)
 class NpmProxy:
     network: str
@@ -42,7 +53,7 @@ class NpmProxy:
     host_entry: str
 
     @classmethod
-    async def discover(cls, settings: Settings) -> "NpmProxy":
+    async def discover(cls, settings: NpmProxySettings) -> "NpmProxy":
         network = settings.paimeng_npm_build_network or ""
         container = settings.paimeng_npm_proxy_container or ""
         origin = (settings.paimeng_npm_proxy_url or "").rstrip("/")
@@ -186,8 +197,14 @@ def _rewrite_lockfile(lockfile: Path, proxy: NpmProxy, target: str) -> None:
     lockfile.write_text(json.dumps(lock, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="")
 
 
+async def normalize_lockfile(lockfile: Path, settings: NpmProxySettings) -> None:
+    # 独立预验证必须保留旧锁的依赖约束。异常旧锁不能靠重新解析版本来隐藏。
+    proxy = await NpmProxy.discover(settings)
+    _rewrite_lockfile(lockfile, proxy, REGISTRY)
+
+
 async def build_vue(
-    workspace: Path, build_id: UUID, phase: str, lockfile_hash: str | None, settings: Settings,
+    workspace: Path, build_id: UUID, phase: str, lockfile_hash: str | None, settings: NpmProxySettings,
     mark_container_use: Callable[[], Awaitable[None]],
 ) -> Path:
     npmrc = _check_manifest(workspace)

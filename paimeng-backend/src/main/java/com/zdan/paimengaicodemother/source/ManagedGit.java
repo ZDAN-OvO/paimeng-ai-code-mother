@@ -106,6 +106,18 @@ final class ManagedGit {
     }
 
     String commit(SourceWorkspace.PreparedCommit prepared, String message, boolean allowEmpty) throws IOException {
+        return commit(prepared, message, allowEmpty, null);
+    }
+
+    String commitInitialImport(SourceWorkspace.PreparedCommit prepared, String message, Instant importedAt) throws IOException {
+        if (prepared.parent() != null) {
+            throw new IOException("导入提交不能包含父提交");
+        }
+        return commit(prepared, message, false, Objects.requireNonNull(importedAt));
+    }
+
+    private String commit(SourceWorkspace.PreparedCommit prepared, String message, boolean allowEmpty,
+                          Instant timestamp) throws IOException {
         String parent = head();
         if (!Objects.equals(parent, prepared.parent())) {
             throw new IOException("受管 Git 分支已变化");
@@ -124,7 +136,8 @@ final class ManagedGit {
             if (parent != null) {
                 arguments.addAll(List.of("-p", parent));
             }
-            String commit = objectId(run(input, null, null, arguments.toArray(String[]::new)).strip());
+            String commit = objectId(runCommand(input, null, null, 0, timestamp,
+                    arguments.toArray(String[]::new)).output().strip());
             syncObjectDirectories();
             output("update-ref", MAIN, commit, parent == null ? NO_PARENT : parent);
             syncRefDirectories();
@@ -452,6 +465,11 @@ final class ManagedGit {
 
     private CommandResult runCommand(Path stdin, Path stdout, Path index, int allowedFailure, String... arguments)
             throws IOException {
+        return runCommand(stdin, stdout, index, allowedFailure, null, arguments);
+    }
+
+    private CommandResult runCommand(Path stdin, Path stdout, Path index, int allowedFailure, Instant timestamp,
+                                     String... arguments) throws IOException {
         Path captured = stdout == null ? Files.createTempFile(scratch, "stdout-", ".tmp") : stdout;
         try {
             List<String> command = new ArrayList<>(List.of(gitExecutable(), "--no-pager", "--no-replace-objects",
@@ -475,6 +493,11 @@ final class ManagedGit {
                     "GIT_AUTHOR_NAME", "Paimeng", "GIT_AUTHOR_EMAIL", "source@paimeng.invalid",
                     "GIT_COMMITTER_NAME", "Paimeng", "GIT_COMMITTER_EMAIL", "source@paimeng.invalid",
                     "LC_ALL", "C.UTF-8"));
+            if (timestamp != null) {
+                String date = "@" + timestamp.getEpochSecond() + " +0000";
+                environment.put("GIT_AUTHOR_DATE", date);
+                environment.put("GIT_COMMITTER_DATE", date);
+            }
             if (index != null) {
                 environment.put("GIT_INDEX_FILE", index.toString());
             }

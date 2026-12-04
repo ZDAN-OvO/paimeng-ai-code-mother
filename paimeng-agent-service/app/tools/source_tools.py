@@ -15,9 +15,16 @@ from app.tools.workspace_tools import (
 
 CommitId = Annotated[str, StringConstraints(pattern=r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")]
 TREE_MUTATIONS = frozenset({"restoreSourceFile", "restoreSourceVersion"})
+_BUILD_CURRENT_SCHEMA = {
+    "type": "function", "name": "buildCurrentDraft",
+    "description": "仅在用户明确要求继续或重试构建当前草稿时使用，不需要修改文件",
+    "parameters": _Arguments.model_json_schema(),
+}
 SOURCE_PROMPT = (
     "当前应用的文件工具由服务端保存当前草稿。sourceLog、sourceDiff、sourceShow 可查提交和任务出处，"
-    "也可用 readFile、readDir 查看当前草稿。仅查阅历史、预览旧版或回答问题时调用 exit 并设 chatOnly=true；"
+    "也可用 readFile、readDir 查看当前草稿。用户明确要求继续或重试构建当前草稿时，先核对草稿，"
+    "调用 buildCurrentDraft，再调用 exit；无需写入或伪造修改。仅查询草稿、查阅历史、预览旧版或回答问题时，"
+    "不要调用 buildCurrentDraft，调用 exit 并设 chatOnly=true；"
     "不要修改或提交当前草稿。previewSourceVersion 只构建选中的旧提交。仅在用户允许重试时使用当前构建环境。"
     "旧版构建缺少可用锁文件时，说明需要用户确认是否从旧版派生修复；不要擅自恢复或修改。"
     "一般续改以当前草稿为起点；涉及基于旧版修改或恢复时先确认起点和影响，得到明确确认后再执行。"
@@ -84,20 +91,22 @@ class SourceTools:
         self.mode = mode
         self.urls = urls
         self.file_mutation_count = 0
-        self.queried_source = False
+        self.build_requested = False
         self.last_preview: dict | None = None
         self.restored: dict | None = None
         self._revisions: dict[str, str | int] = {}
 
     def schemas(self) -> list[dict]:
         files = [schema for schema in TOOL_SCHEMAS if self.mode != "html" or schema["name"] in HTML_TOOLS]
-        return [*files, *_HISTORY_SCHEMAS]
+        return [*files, *_HISTORY_SCHEMAS, _BUILD_CURRENT_SCHEMA]
 
     async def call(self, name: str, raw_arguments: str) -> ToolResult:
         self.last_preview = None
-        if name in {"readFile", "readDir"} or name in _HISTORY_TOOLS and name not in TREE_MUTATIONS:
-            self.queried_source = True
         try:
+            if name == "buildCurrentDraft":
+                _Arguments.model_validate_json(raw_arguments)
+                self.build_requested = True
+                return ToolResult("已登记当前草稿构建，结束工具操作后执行。", "准备构建当前草稿")
             if name in _HISTORY_TOOLS:
                 return await self._history(name, raw_arguments)
             if name not in TOOL_ARGUMENTS or self.mode == "html" and name not in HTML_TOOLS:
@@ -162,8 +171,9 @@ class SourceTools:
             self._revisions[path] = revision
         else:
             self._revisions.pop(path, None)
-        self.file_mutation_count += 1
-        self.restored = None
+        if result["changed"]:
+            self.file_mutation_count += 1
+            self.restored = None
 
     def _result(self, result: dict, message: str, *, is_error: bool = False) -> ToolResult:
         output = json.dumps(self.urls.redact_json(result), ensure_ascii=False, separators=(",", ":"))

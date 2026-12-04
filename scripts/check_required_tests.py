@@ -33,13 +33,13 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("manifest", type=Path, help="按语言保存 classname#name 的 JSON 清单")
     parser.add_argument("--java", required=True, type=Path, help="Java Surefire 报告目录")
-    parser.add_argument("--python", required=True, type=Path, help="Python JUnit XML 报告")
+    parser.add_argument("--python", required=True, type=Path, action="append", help="Python JUnit XML 报告，可重复指定")
     args = parser.parse_args()
 
     try:
         required = json.loads(args.manifest.read_text(encoding="utf-8"))
         errors = check("java", sorted(args.java.glob("TEST-*.xml")), required["java"])
-        errors.extend(check("python", [args.python], required["python"]))
+        errors.extend(check("python", args.python, required["python"]))
     except (OSError, ValueError, KeyError, TypeError, ET.ParseError) as exc:
         print(f"无法核对测试报告 {exc}", file=sys.stderr)
         return 1

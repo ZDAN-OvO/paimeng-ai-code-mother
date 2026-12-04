@@ -96,6 +96,8 @@ class SourceClient:
                 if exc.status in (401, 403, 410):
                     raise SourceOutcomeUnknown("源码操作结果未确认，任务授权已失效") from None
             else:
+                if recorded.get("status") == "discarded":
+                    raise SourceError("源码操作已终止，未继续执行", status=409)
                 if isinstance(result := recorded.get("result"), dict) and (
                     action != "restore" or isinstance(result.get("buildId"), str)
                 ):

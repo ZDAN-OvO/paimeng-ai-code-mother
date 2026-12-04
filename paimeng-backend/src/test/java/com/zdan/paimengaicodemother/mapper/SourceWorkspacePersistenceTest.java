@@ -23,10 +23,10 @@ import org.springframework.boot.test.context.ConfigDataApplicationContextInitial
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.context.ContextConfiguration;
+import org.springframework.test.context.TestPropertySource;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.context.junit.jupiter.SpringJUnitConfig;
 import org.springframework.test.util.AopTestUtils;
-import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -49,6 +49,7 @@ import static org.mockito.Mockito.when;
 @ContextConfiguration(classes = PostgresRepositoryTest.RepositoryConfiguration.class,
         initializers = ConfigDataApplicationContextInitializer.class)
 @ActiveProfiles("test")
+@TestPropertySource(properties = "paimeng.source-history.enabled=false")
 @Transactional
 @MockitoBean(types = {ScreenshotService.class, WorkspaceProperties.class, GenerationTaskCoordinator.class,
         GenerationTaskStore.class, WriteBarrier.class})
@@ -69,41 +70,37 @@ class SourceWorkspacePersistenceTest {
     private PythonAgentClient agent;
 
     @Test
-    void createsIndependentRepositoryIdentitiesAndKeepsThemAfterDisablingNewApps() {
+    void createsIndependentRepositoriesDespiteLegacyFalseAndLeavesExistingAppUnmigrated() {
         jdbc.update("INSERT INTO app(id, \"userId\") VALUES (?, ?)", LEGACY_APP_ID, OWNER_ID);
         var states = new SourceWorkspaceStore(jdbc.getDataSource(), properties);
         assertThat(apps.getById(LEGACY_APP_ID).getSourceVersioned()).isFalse();
         assertThat(states.findVersioned(LEGACY_APP_ID)).isEmpty();
-        assertThat(apps.getById(createApp()).getSourceVersioned()).isFalse();
 
-        setCreationFlag(true);
-        long first;
-        long second;
-        try {
-            first = createApp();
-            second = createApp();
-        } finally {
-            setCreationFlag(false);
-        }
-        SourceWorkspaceState state = states.requireLive(first);
-        assertThat(state.appId()).isEqualTo(first);
-        assertThat(state.ownerId()).isEqualTo(OWNER_ID);
-        assertThat(state.generation()).isEqualTo(1);
-        assertThat(state.status()).isEqualTo(Status.NEW);
-        assertThat(state.repositoryId()).isNotEqualTo(states.requireLive(second).repositoryId());
+        long first = createApp();
+        SourceWorkspaceState firstState = states.requireLive(first);
+        long second = createApp();
+        SourceWorkspaceState secondState = states.requireLive(second);
+
+        assertThat(first).isNotEqualTo(second);
+        assertThat(firstState.appId()).isEqualTo(first);
+        assertThat(secondState.appId()).isEqualTo(second);
+        assertThat(firstState.ownerId()).isEqualTo(OWNER_ID);
+        assertThat(secondState.ownerId()).isEqualTo(OWNER_ID);
+        assertThat(firstState.generation()).isEqualTo(1);
+        assertThat(secondState.generation()).isEqualTo(1);
+        assertThat(firstState.status()).isEqualTo(Status.NEW);
+        assertThat(secondState.status()).isEqualTo(Status.NEW);
+        assertThat(firstState.repositoryId()).isNotEqualTo(secondState.repositoryId());
+        assertThat(states.requireLive(first)).isEqualTo(firstState);
         assertThat(apps.getById(first).getSourceVersioned()).isTrue();
-        assertThat(states.findVersioned(createApp())).isEmpty();
+        assertThat(apps.getById(second).getSourceVersioned()).isTrue();
+        assertThat(apps.getById(LEGACY_APP_ID).getSourceVersioned()).isFalse();
+        assertThat(states.findVersioned(LEGACY_APP_ID)).isEmpty();
     }
 
     @Test
     void rejectsStaleGenerationsAndPreservesIdentityThroughoutReclaimRestore() {
-        setCreationFlag(true);
-        long id;
-        try {
-            id = createApp();
-        } finally {
-            setCreationFlag(false);
-        }
+        long id = createApp();
         var states = new SourceWorkspaceStore(jdbc.getDataSource(), properties);
         var ticket = mock(WriteBarrier.Ticket.class);
         var newState = states.requireLive(id);
@@ -157,17 +154,10 @@ class SourceWorkspacePersistenceTest {
     @Test
     @Transactional(propagation = Propagation.NOT_SUPPORTED)
     void deletionRegistersOneDurableIntentUnderTheSharedAdmissionLock() {
-        setCreationFlag(true);
-        long id;
-        try {
-            id = createApp();
-        } finally {
-            setCreationFlag(false);
-        }
+        long id = createApp();
         var states = new SourceWorkspaceStore(dataSource, properties);
         var ticket = mock(WriteBarrier.Ticket.class);
         var taskId = UUID.randomUUID();
-        var before = states.requireLive(id);
         try (var workspace = mockConstruction(SourceWorkspace.class, (instance, context) ->
                 when(instance.withLock(eq(Long.toString(id)), any())).thenAnswer(invocation -> {
                     assertThat(jdbc.queryForObject(
@@ -175,6 +165,7 @@ class SourceWorkspacePersistenceTest {
                             Boolean.class, "admission:" + id)).isFalse();
                     return invocation.<SourceWorkspace.LockedOperation<Object>>getArgument(1).run(null);
                 }))) {
+            var before = states.requireLive(id);
             jdbc.update("""
                     INSERT INTO generation_task(task_id, app_id, user_id, client_request_id, code_gen_type, message,
                         status, staging_path, current_path, backup_path)
@@ -203,10 +194,5 @@ class SourceWorkspacePersistenceTest {
         var request = new AppAddRequest();
         request.setInitPrompt("合成源码应用");
         return apps.createApp(request, User.builder().id(OWNER_ID).build());
-    }
-
-    private void setCreationFlag(boolean enabled) {
-        AppService target = AopTestUtils.getUltimateTargetObject(apps);
-        ReflectionTestUtils.setField(target, "sourceHistoryEnabled", enabled);
     }
 }

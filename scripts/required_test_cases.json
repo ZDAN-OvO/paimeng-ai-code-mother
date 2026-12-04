@@ -18,12 +18,33 @@
     "com.zdan.paimengaicodemother.source.backup.SourceBackupFaultTest#retriesDefinitivelyRejectedPutWithoutAnOutstandingAttempt",
     "com.zdan.paimengaicodemother.source.backup.SourceBackupFaultTest#settlesAbsentUnknownPutWithEvidenceButRefusesAnExistingObject",
     "com.zdan.paimengaicodemother.source.SourcePublicationTest#confirmationKeepsItsFixedPreviewReadableUntilConfirmationExpires",
-    "com.zdan.paimengaicodemother.source.generation.VersionedGenerationFlowTest#volumeLossCancelsOnlyBuildsWithExactFencedTerminationProofInRecoveryTransaction"
+    "com.zdan.paimengaicodemother.source.generation.VersionedGenerationFlowTest#volumeLossCancelsOnlyBuildsWithExactFencedTerminationProofInRecoveryTransaction",
+    "com.zdan.paimengaicodemother.source.SourceMigrationWriteBarrierTest#sealedMigrationDeniesOrdinaryResumeAbortAndWritingUntilExplicitRelease",
+    "com.zdan.paimengaicodemother.source.SourceMigrationWriteBarrierTest#migrationSealAndAbortHaveNoWriteWindow",
+    "com.zdan.paimengaicodemother.controller.VersionedAppApiTest#legacyAppCannotSubmitThroughEitherPublicGenerationRoute",
+    "com.zdan.paimengaicodemother.source.migration.LegacySourceMigrationTest#importsSuccessfulLegacyDeliveryWithoutTaskRevision",
+    "com.zdan.paimengaicodemother.source.migration.LegacySourceMigrationTest#replaysRepositoryCreationAndCandidateWithIdenticalCommit",
+    "com.zdan.paimengaicodemother.source.migration.LegacySourceMigrationTest#replaysCommittedWorkspaceAndRollsBackAllRegistrationRows",
+    "com.zdan.paimengaicodemother.source.migration.LegacySourceMigrationTest#refusesLinkedPathAndDoesNotFlipVersionFlag",
+    "com.zdan.paimengaicodemother.source.migration.LegacySourceMigrationTest#refusesSuccessfulMissingSourceAndUnsettledTask",
+    "com.zdan.paimengaicodemother.source.migration.LegacySourceMigrationTest#leavesEmptyAndFailedWithoutHistorySkipsVersionedAndDisablesDeletedSite",
+    "com.zdan.paimengaicodemother.source.migration.LegacySourceMigrationTest#requiresMatchingVueEvidenceAndKeepsOriginalVueDeliveryUntouched",
+    "com.zdan.paimengaicodemother.source.migration.LegacySourceMigrationTest#exclusiveMigrationLockAndBatchChecksProtectBothDdlFiles",
+    "com.zdan.paimengaicodemother.source.LegacySourceDeliveryDatabaseTest#databaseRevocationAndFirstReadyBuildFenceLegacyReadsButKeepThePriorPublicUrl",
+    "com.zdan.paimengaicodemother.source.LegacySourceDeliveryDatabaseTest#rejectsSymlinksAndTombstoneImmediatelyKeepsTheExistingDeploymentDisablePath",
+    "com.zdan.paimengaicodemother.source.generation.VersionedGenerationFlowTest#nextRoundReadsFiveAcknowledgedFilesAndBuildsWithoutWritingAfterFailure",
+    "com.zdan.paimengaicodemother.source.generation.VersionedGenerationFlowTest#interruptedTaskReconcilesIntentAgainstDiskAndNextTaskReadsOnlyPersistedFiles(boolean)[1]",
+    "com.zdan.paimengaicodemother.source.generation.VersionedGenerationFlowTest#interruptedTaskReconcilesIntentAgainstDiskAndNextTaskReadsOnlyPersistedFiles(boolean)[2]",
+    "com.zdan.paimengaicodemother.source.generation.VersionedGenerationFlowTest#mismatchedRecoveryHashBlocksNextTaskUntilExplicitRepair",
+    "com.zdan.paimengaicodemother.source.generation.VersionedGenerationFlowTest#resumedBuildPublishesOnlyReferencedAuthorizedImagesAndReusesAlreadyPublicAddress"
   ],
   "python": [
     "tests.integration.test_history_postgres_redis#test_database_transaction_fronts_atomic_redis_append",
     "tests.integration.test_npm_container#test_npm_lifecycle_and_build_only_see_task_files_and_safe_env",
     "tests.integration.test_npm_container#test_cancel_recovers_a_real_container_after_builder_process_is_killed",
-    "tests.integration.test_fixed_npm_container#test_fixed_vue_uses_real_proxy_offline_scripts_and_build_id_cancel"
+    "tests.integration.test_fixed_npm_container#test_fixed_vue_uses_real_proxy_offline_scripts_and_build_id_cancel",
+    "tests.integration.test_fixed_npm_container#test_legacy_vue_offline_precheck_uses_real_fixed_build_and_preserves_source",
+    "sql.pg.test_write_barrier.SourceMigrationBarrierCliTest#test_executor_killed_before_or_after_isolated_ddl_cannot_open_business_writes",
+    "sql.pg.test_write_barrier.SourceMigrationBarrierCliTest#test_migration_resume_requires_real_pg_executor_lock_and_evidence"
   ]
 }

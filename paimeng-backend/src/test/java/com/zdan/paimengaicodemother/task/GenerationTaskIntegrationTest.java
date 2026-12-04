@@ -41,6 +41,8 @@ import com.zdan.paimengaicodemother.service.impl.ChatHistoryServiceImpl;
 import com.zdan.paimengaicodemother.model.entity.App;
 import com.zdan.paimengaicodemother.service.ProjectDownloadService;
 import com.zdan.paimengaicodemother.service.UserService;
+import com.zdan.paimengaicodemother.source.state.VersionedAppOperations;
+import com.zdan.paimengaicodemother.task.GenerationTaskCoordinator.SubmitRequest;
 import io.lettuce.core.RedisURI;
 import java.io.IOException;
 import java.io.Serializable;
@@ -91,6 +93,7 @@ import org.springframework.http.converter.json.MappingJackson2HttpMessageConvert
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.mock.web.MockMultipartFile;
+import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.MvcResult;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
@@ -343,8 +346,8 @@ class GenerationTaskIntegrationTest {
             var uploads = new AspectJProxyFactory(new ChatImageController(imageService, users));
             uploads.addAspect(aspect);
             var coordinator = coordinator(rate.getProxy());
-            var mvc = MockMvcBuilders.standaloneSetup(new AppController(mock(AppService.class), users,
-                            mock(ProjectDownloadService.class), workspace, coordinator, null), uploads.getProxy())
+            var mvc = MockMvcBuilders.standaloneSetup(legacyTaskController(mock(AppService.class), users,
+                            coordinator, null), uploads.getProxy())
                     .setControllerAdvice(new GlobalExceptionHandler()).build();
             var submission = submit(mvc, app, "generation");
             assertThat(submission.path("code").asInt()).isZero();
@@ -1148,8 +1151,7 @@ class GenerationTaskIntegrationTest {
             return User.builder().id(user).credentialVersion(version).build();
         });
         var subscriptions = new TaskEventSubscriptions(coordinator, store, events, mapper, users);
-        var mvc = MockMvcBuilders.standaloneSetup(new AppController(null, users, null, workspace, coordinator,
-                        subscriptions))
+        var mvc = MockMvcBuilders.standaloneSetup(legacyTaskController(null, users, coordinator, subscriptions))
                 .setControllerAdvice(new GlobalExceptionHandler())
                 .setMessageConverters(new StringHttpMessageConverter(StandardCharsets.UTF_8)).build();
         try (var callers = Executors.newVirtualThreadPerTaskExecutor()) {
@@ -1235,8 +1237,7 @@ class GenerationTaskIntegrationTest {
             try {
                 var apps = mock(AppService.class);
                 when(apps.getById(app)).thenReturn(App.builder().id(app).userId(user).build());
-                MockMvc mvc = MockMvcBuilders.standaloneSetup(new AppController(apps, users,
-                                mock(ProjectDownloadService.class), workspace, coordinator, subscriptions),
+                MockMvc mvc = MockMvcBuilders.standaloneSetup(legacyTaskController(apps, users, coordinator, subscriptions),
                                 new ChatHistoryController(new ChatHistoryServiceImpl(apps, agent), users))
                         .setControllerAdvice(new GlobalExceptionHandler())
                         .setMessageConverters(new MappingJackson2HttpMessageConverter(mapper)).build();
@@ -2301,14 +2302,29 @@ class GenerationTaskIntegrationTest {
                 id, user);
     }
 
+    private AppController legacyTaskController(AppService apps, UserService users, GenerationTaskCoordinator engine,
+                                               TaskEventSubscriptions subscriptions) {
+        var controller = new AppController(apps, users, mock(ProjectDownloadService.class), workspace, engine,
+                subscriptions);
+        // 只替换提交边界：鉴权和 SSE 仍走真实控制器，任务准入和执行仍走旧引擎。
+        var operations = mock(VersionedAppOperations.class);
+        when(operations.submit(any(SubmitRequest.class), anyLong())).thenAnswer(call -> {
+            SubmitRequest request = call.getArgument(0);
+            long ownerId = call.getArgument(1);
+            return engine.submit(request.appId(), request.message(), request.clientRequestId(), ownerId,
+                    request.imageIds());
+        });
+        ReflectionTestUtils.setField(controller, "versionedApps", operations);
+        return controller;
+    }
+
     private MockMvc cancellationMvc(GenerationTaskCoordinator engine, AtomicReference<User> actor,
                                     TaskEventSubscriptions subscriptions) {
         var users = mock(UserService.class);
         when(users.getLoginUser(any())).thenAnswer(call -> actor.get());
         var apps = mock(AppService.class);
         when(apps.getById(app)).thenReturn(App.builder().id(app).userId(user).build());
-        var controller = new AppController(apps, users, mock(ProjectDownloadService.class), workspace, engine,
-                subscriptions);
+        var controller = legacyTaskController(apps, users, engine, subscriptions);
         var proxy = new AspectJProxyFactory(controller);
         proxy.addAspect(new WriteAdmissionAspect(writeBarrier));
         return MockMvcBuilders.standaloneSetup(proxy.getProxy(), new ChatHistoryController(

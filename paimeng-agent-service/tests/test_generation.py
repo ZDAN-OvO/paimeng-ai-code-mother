@@ -498,6 +498,109 @@ def test_versioned_generation_retries_original_write_and_never_writes_staging(ge
     assert "sourceContext" in str(requests[0]["input"]) and "41" in str(requests[0]["input"])
 
 
+def test_versioned_next_run_reads_five_acknowledged_files_after_incomplete_and_builds_without_writing(generation):
+    client, history, turns, requests, start = generation
+    workspace, first = start("multi_file")
+    workspace.rmdir()
+    first.update(workspaceGeneration=7, executionToken="first-token")
+    expected = {
+        "index.html": '<link rel="stylesheet" href="style.css"><script src="app.js"></script><p>continuity</p>',
+        "style.css": "p { color: blue; }",
+        "app.js": 'document.title = "Draft";',
+        "notes.txt": "first round",
+        "about.html": "<p>about</p>",
+    }
+    stored = {}
+    seen = {first["taskId"]: []}
+    tokens = {first["taskId"]: first["executionToken"]}
+    commit = "a" * 40
+    build = {"buildId": str(uuid4()), "commitId": commit, "status": "succeeded"}
+
+    def java(inbound):
+        task, action = inbound.url.path.rsplit("/", 2)[-2:]
+        assert inbound.headers["X-Task-Execution-Token"] == tokens[task]
+        body = json.loads(inbound.content)
+        assert body.pop("workspaceGeneration") == 7
+        seen[task].append(action)
+        if action == "write":
+            assert task == first["taskId"]
+            assert UUID(body["operationId"]).version == 4
+            stored[body["path"]] = body["content"]
+            return httpx.Response(200, json={"revision": body["path"], "changed": True})
+        assert task != first["taskId"]
+        if action == "read":
+            return httpx.Response(200, json={"content": stored[body["path"]], "revision": body["path"]})
+        if action == "freeze":
+            assert stored == expected
+            return httpx.Response(200, json={"commitId": commit, "changed": False})
+        assert action == "build" and body["commitId"] == commit
+        return httpx.Response(200, json=build)
+
+    client.app.state.generation.source_client.transport = httpx.MockTransport(java)
+    writes = [event for index, (path, content) in enumerate(expected.items())
+              for event in _call(index, f"write-{index}", "writeFile", {"relativeFilePath": path, "content": content})]
+    turns.extend([[*writes, _finish()], [_text("未完成的回复"), _finish("incomplete")]])
+    events = _events(client.post(RUN_URL, json=first, headers=HEADERS))
+    assert events[-1][0] == "failed" and events[-1][1]["code"] == "MODEL_ERROR"
+    assert seen[first["taskId"]] == ["write"] * 5
+    assert stored == expected and not workspace.exists()
+
+    workspace, second = start("multi_file", "读取这五个文件，然后继续构建当前草稿，不改文件")
+    workspace.rmdir()
+    second.update(workspaceGeneration=7, executionToken="second-token", sourceContext={"draftCommitId": commit})
+    seen[second["taskId"]] = []
+    tokens[second["taskId"]] = second["executionToken"]
+    reads = [event for index, path in enumerate(expected)
+             for event in _call(index, f"read-{index}", "readFile", {"relativeFilePath": path})]
+    turns.extend([
+        [*reads, _finish()],
+        [*_call(0, "build", "buildCurrentDraft", {}), *_call(1, "exit", "exit", {}), _finish()],
+        [_text("已从保留的草稿完成构建。"), _finish()],
+    ])
+    events = _events(client.post(RUN_URL, json=second, headers=HEADERS))
+    assert events[-1][0] == "completed" and "chatOnly" not in events[-1][1]
+    assert events[-1][1]["buildResult"]["buildId"] == build["buildId"]
+    assert seen[second["taskId"]] == ["read"] * 5 + ["freeze", "build"]
+    outputs = [item["output"] for item in requests[-2]["input"] if item.get("type") == "function_call_output"]
+    assert outputs == list(expected.values())
+    assert stored == expected and not workspace.exists()
+    history.commit_generation_result.assert_not_called()
+
+
+@pytest.mark.parametrize("tool", [None, "readFile", "writeFile", "buildCurrentDraft"])
+def test_versioned_chat_or_noop_without_valid_build_intent_does_not_build(generation, tool):
+    client, _, turns, _, start = generation
+    workspace, request = start("html", "查询页面内容")
+    workspace.rmdir()
+    request["workspaceGeneration"] = 1
+    seen = []
+
+    def java(inbound):
+        action = inbound.url.path.rsplit("/", 1)[-1]
+        seen.append(action)
+        if action == "read":
+            return httpx.Response(200, json={"content": "<p>same</p>", "revision": "same"})
+        if action == "write":
+            return httpx.Response(200, json={"changed": False, "revision": "same"})
+        raise AssertionError(f"无构建意图的任务触发了 {action}")
+
+    client.app.state.generation.source_client.transport = httpx.MockTransport(java)
+    if tool is None:
+        turns.append([_text("这是页面的概况。"), _finish()])
+    else:
+        arguments = {"relativeFilePath": "index.html"}
+        if tool == "writeFile":
+            arguments["content"] = "<p>same</p>"
+        turns.extend([
+            [*_call(0, "tool", tool, arguments), *_call(1, "exit", "exit", {}), _finish()],
+            [_text("已核对页面。"), _finish()],
+        ])
+    events = _events(client.post(RUN_URL, json=request, headers=HEADERS))
+    assert seen == {"readFile": ["read"], "writeFile": ["write"]}.get(tool, [])
+    assert events[-1][0] == "completed" and events[-1][1]["chatOnly"] is True
+    assert events[-1][1]["buildResult"] is None
+
+
 @pytest.mark.parametrize("preview_outcome", [None, "succeeded", "failed"])
 def test_versioned_history_never_builds_draft(generation, preview_outcome):
     client, _, turns, requests, start = generation

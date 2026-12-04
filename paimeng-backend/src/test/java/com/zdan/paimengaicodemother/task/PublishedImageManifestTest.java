@@ -43,6 +43,22 @@ class PublishedImageManifestTest {
     }
 
     @Test
+    void findsUnknownPlatformReferencesWithoutTreatingExternalImagesOrCommentsAsPlatformAssets() throws Exception {
+        Files.writeString(root.resolve("index.html"), """
+                <img src="%1$snew.png"><img src="https://other.example.invalid/public-assets/external.png">
+                <!-- <img src="%1$scomment.png"> -->
+                """.formatted(PREFIX));
+        Files.writeString(root.resolve("app.js"), """
+                function v(e,t=null,s=null,n=0) {
+                  return {__v_%2$s:!0,type:e,props:t,shapeFlag:1,patchFlag:n,children:s};
+                }
+                v("img",{src:"%1$sunknown-in-vue.png"});
+                """.formatted(PREFIX, "isVNode"));
+        assertThat(PublishedImageManifest.referencedUrls(root, url -> url.startsWith(PREFIX)))
+                .containsExactlyInAnyOrder(PREFIX + "new.png", PREFIX + "unknown-in-vue.png");
+    }
+
+    @Test
     void recognizesMinifiedVueImageNodesAndHoistedProps() throws Exception {
         Files.writeString(root.resolve("app.js"), """
                 function v(e,t=null,s=null,n=0) {

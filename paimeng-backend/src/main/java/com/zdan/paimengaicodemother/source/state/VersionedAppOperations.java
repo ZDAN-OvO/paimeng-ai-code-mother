@@ -5,6 +5,7 @@ import com.zdan.paimengaicodemother.cutover.WriteBarrier;
 import com.zdan.paimengaicodemother.cutover.WriteBarrier.Ticket;
 import com.zdan.paimengaicodemother.exception.BusinessException;
 import com.zdan.paimengaicodemother.exception.ErrorCode;
+import com.zdan.paimengaicodemother.source.LegacySourceDelivery;
 import com.zdan.paimengaicodemother.source.guard.SourceContentGuard;
 import com.zdan.paimengaicodemother.source.state.SourceWorkspaceState.Status;
 import com.zdan.paimengaicodemother.source.state.VersionedAppHandlers.AppStatus;
@@ -24,12 +25,12 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Comparator;
 import java.util.Objects;
-import java.util.Optional;
 import java.util.UUID;
 import java.util.function.Function;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
 @Component
@@ -46,11 +47,20 @@ public class VersionedAppOperations {
     private final ObjectProvider<Deletion> deletion;
     private final ObjectProvider<Delivery> delivery;
     private final SourceContentGuard sourceGuard;
+    private final LegacySourceDelivery legacyDelivery;
 
     public VersionedAppOperations(SourceWorkspaceStore states, DeployProperties deployProperties, WriteBarrier barrier,
                                   ObjectProvider<Generation> generation, ObjectProvider<Restore> restore,
                                   ObjectProvider<Deletion> deletion, ObjectProvider<Delivery> delivery,
                                   SourceContentGuard sourceGuard) {
+        this(states, deployProperties, barrier, generation, restore, deletion, delivery, sourceGuard, null);
+    }
+
+    @Autowired
+    public VersionedAppOperations(SourceWorkspaceStore states, DeployProperties deployProperties, WriteBarrier barrier,
+                                  ObjectProvider<Generation> generation, ObjectProvider<Restore> restore,
+                                  ObjectProvider<Deletion> deletion, ObjectProvider<Delivery> delivery,
+                                  SourceContentGuard sourceGuard, LegacySourceDelivery legacyDelivery) {
         this.states = states;
         this.deployProperties = deployProperties;
         this.barrier = barrier;
@@ -59,17 +69,15 @@ public class VersionedAppOperations {
         this.deletion = deletion;
         this.delivery = delivery;
         this.sourceGuard = sourceGuard;
+        this.legacyDelivery = legacyDelivery;
     }
 
-    public Optional<Submission> submitIfVersioned(SubmitRequest request, long ownerId) {
-        Long appId = request.appId();
-        if (appId == null || appId <= 0 || !states.isVersioned(appId)) {
-            return Optional.empty();
-        }
+    public Submission submit(SubmitRequest request, long ownerId) {
+        long appId = request.appId();
         SourceWorkspaceState state = ownedWorkspace(appId, ownerId);
         Generation handler = requireHandler(generation, "版本化源码生成");
-        return Optional.of(write("app.source-generation", appId,
-                ticket -> Objects.requireNonNull(handler.submit(state, request, ticket))));
+        return write("app.source-generation", appId,
+                ticket -> Objects.requireNonNull(handler.submit(state, request, ticket)));
     }
 
     public boolean deleteIfVersioned(long appId) {
@@ -95,6 +103,13 @@ public class VersionedAppOperations {
 
     public void download(long appId, long ownerId, HttpServletResponse response) {
         SourceWorkspaceState state = ownedWorkspace(appId, ownerId);
+        try {
+            if (legacyDelivery != null && legacyDelivery.download(state, response)) {
+                return;
+            }
+        } catch (IOException error) {
+            throw new UncheckedIOException("下载旧交付代码失败", error);
+        }
         if (state.status() == Status.NEW) {
             throw new BusinessException(ErrorCode.NOT_FOUND_ERROR, "应用代码不存在，请先生成代码");
         }
@@ -148,9 +163,19 @@ public class VersionedAppOperations {
         SourceWorkspaceState workspace = ownedWorkspace(appId, ownerId);
         Delivery handler = requireHandler(delivery, "版本化产物");
         var draft = handler.draftStatus(workspace);
-        return new AppStatus(Long.toString(appId), true, workspace.status(), handler.status(workspace),
+        var fixed = handler.status(workspace);
+        var delivered = legacyDelivery == null || fixed == null ? fixed : legacyDelivery.status(workspace, fixed);
+        return new AppStatus(Long.toString(appId), true, workspace.status(), delivered,
                 draft == null ? null : draft.commitId(), draft == null ? null : draft.dirty(),
                 draft == null ? null : draft.latestBuild());
+    }
+
+    public boolean revokeLegacyPreview(long appId, long ownerId) {
+        SourceWorkspaceState workspace = ownedWorkspace(appId, ownerId);
+        if (legacyDelivery == null) {
+            throw new BusinessException(ErrorCode.OPERATION_ERROR, "旧交付处理器未配置");
+        }
+        return write("app.source-revoke-legacy-preview", appId, ticket -> legacyDelivery.revoke(workspace, ticket));
     }
 
     public Confirmation confirm(long appId, long ownerId, UUID artifactId) {
@@ -172,7 +197,7 @@ public class VersionedAppOperations {
 
     private SourceWorkspaceState ownedWorkspace(long appId, long ownerId) {
         SourceWorkspaceState workspace = states.findVersioned(appId)
-                .orElseThrow(() -> new BusinessException(ErrorCode.NOT_FOUND_ERROR, "应用没有版本化源码"));
+                .orElseThrow(() -> new BusinessException(ErrorCode.NOT_FOUND_ERROR, "应用不存在或尚未完成源码迁移"));
         if (workspace.ownerId() != ownerId) {
             throw new BusinessException(ErrorCode.NO_AUTH_ERROR);
         }

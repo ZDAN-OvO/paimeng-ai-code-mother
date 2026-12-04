@@ -121,6 +121,22 @@ class VersionedAppApiTest {
     }
 
     @Test
+    void legacyAppCannotSubmitThroughEitherPublicGenerationRoute() throws Exception {
+        when(states.findVersioned(APP_ID)).thenReturn(Optional.empty());
+        when(states.isVersioned(APP_ID)).thenReturn(false);
+        mvc.perform(post("/app/chat/tasks").contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"appId\":42,\"message\":\"fixture\",\"clientRequestId\":\"one\"}"))
+                .andExpect(jsonPath("$.code").value(40400))
+                .andExpect(jsonPath("$.message").value("应用不存在或尚未完成源码迁移"));
+        var stream = mvc.perform(get("/app/chat/gen/code").param("appId", "42").param("message", "fixture"))
+                .andReturn().getResponse();
+        assertThat(stream.getContentType()).startsWith(MediaType.TEXT_EVENT_STREAM_VALUE);
+        assertThat(stream.getContentAsString()).contains("event: business-error", "\"code\":40400",
+                "应用不存在或尚未完成源码迁移");
+        verifyNoInteractions(tasks, delivered, barrier);
+    }
+
+    @Test
     void confirmationAndPublicationPassTheAuthorizedTargetAndWriteTickets() throws Exception {
         var delivery = mock(Delivery.class);
         handlers.registerSingleton("delivery", delivery);

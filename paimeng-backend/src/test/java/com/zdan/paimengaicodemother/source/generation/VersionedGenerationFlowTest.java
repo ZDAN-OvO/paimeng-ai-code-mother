@@ -14,6 +14,7 @@ import com.zdan.paimengaicodemother.config.ChatImageProperties;
 import com.zdan.paimengaicodemother.config.WorkspaceProperties;
 import com.zdan.paimengaicodemother.cutover.WriteBarrier;
 import com.zdan.paimengaicodemother.exception.BusinessException;
+import com.zdan.paimengaicodemother.exception.ErrorCode;
 import com.zdan.paimengaicodemother.manager.CosManager;
 import com.zdan.paimengaicodemother.model.entity.User;
 import com.zdan.paimengaicodemother.source.SourceArtifacts;
@@ -35,6 +36,7 @@ import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.time.Duration;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
@@ -43,6 +45,7 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -51,6 +54,8 @@ import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.junit.jupiter.api.condition.EnabledOnOs;
 import org.junit.jupiter.api.condition.OS;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.aop.support.AopUtils;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.context.annotation.AnnotationConfigApplicationContext;
@@ -69,7 +74,9 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.awaitility.Awaitility.await;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
@@ -83,7 +90,9 @@ class VersionedGenerationFlowTest {
     private final ObjectMapper json = new ObjectMapper();
     private final PythonAgentClient agent = mock(PythonAgentClient.class);
     private final WorkspaceStagingManager staging = mock(WorkspaceStagingManager.class);
+    private static final String PUBLIC_IMAGES = "https://platform.example.invalid/";
     private final VersionedArtifactReceiver receiver = mock(VersionedArtifactReceiver.class);
+    private final CosManager cos = mock(CosManager.class);
     private final String prefix = "versioned-test:" + UUID.randomUUID() + ":";
     private CompletableFuture<Void> work;
     @TempDir Path root;
@@ -95,6 +104,7 @@ class VersionedGenerationFlowTest {
     private SourceArtifacts artifacts;
     private WriteBarrier barrier;
     private LettuceConnectionFactory redisFactory;
+    private StringRedisTemplate redisTemplate;
     private HikariDataSource database;
     private GenerationTaskCoordinator coordinator;
 
@@ -132,14 +142,14 @@ class VersionedGenerationFlowTest {
         redisConfig.setDatabase(2);
         redisFactory = new LettuceConnectionFactory(redisConfig);
         redisFactory.afterPropertiesSet();
-        var template = new StringRedisTemplate(redisFactory);
-        barrier = new WriteBarrier(template, prefix + "barrier");
-        assertThat(template.execute(RedisScript.of(new ClassPathResource("cutover/write-barrier.lua"), String.class),
+        redisTemplate = new StringRedisTemplate(redisFactory);
+        barrier = new WriteBarrier(redisTemplate, prefix + "barrier");
+        assertThat(redisTemplate.execute(RedisScript.of(new ClassPathResource("cutover/write-barrier.lua"), String.class),
                 List.of(prefix + "barrier:writes"), "init", UUID.randomUUID().toString())).isEqualTo("ok");
-        var events = new TaskEventStreamService(template, json, prefix, Duration.ofSeconds(8));
+        var events = new TaskEventStreamService(redisTemplate, json, prefix, Duration.ofSeconds(8));
         coordinator = new GenerationTaskCoordinator(new GenerationTaskStore(database), events, staging,
-                mock(GenerationRateLimitService.class), agent, json, barrier, mock(CosManager.class),
-                states, sources, builds, provider(null));
+                mock(GenerationRateLimitService.class), agent, json, barrier, cos, states, sources, builds, provider(null));
+        when(cos.publicUrl(anyString())).thenAnswer(call -> PUBLIC_IMAGES + call.getArgument(0));
         when(agent.memoryMode()).thenReturn(AgentMemory.Mode.LEGACY);
         when(agent.cancelGeneration(any())).thenReturn(PythonAgentClient.CancelStatus.STOPPED);
         when(agent.cancelSourceBuild(any())).thenReturn(PythonAgentClient.CancelStatus.STOPPED);
@@ -214,6 +224,145 @@ class VersionedGenerationFlowTest {
                 WHERE app_id=? AND repository_id=? AND revision=1
                 """, app, active.repositoryId())).containsEntry("phase", "QUEUED").containsEntry("commit_id", head);
         verifyNoInteractions(staging);
+    }
+
+    @Test
+    void nextRoundReadsFiveAcknowledgedFilesAndBuildsWithoutWritingAfterFailure() throws Exception {
+        fixedStaticBuilds();
+        UUID baseline = successfulBaseline();
+        String oldKey = "oldsite" + UUID.randomUUID().toString().substring(0, 8);
+        jdbc.update("UPDATE app SET \"deployKey\"=?, \"deployedTime\"=clock_timestamp() WHERE id=?", oldKey, app);
+        var deployment = jdbc.queryForMap("SELECT \"deployKey\", \"deployedTime\" FROM app WHERE id=?", app);
+        var firstRequest = new AtomicReference<GenerationRequest>();
+        var expected = Map.of("index.html", "<p>saved draft</p>", "style.css", "p { color: blue; }",
+                "app.js", "document.title = 'saved';", "notes.txt", "draft", "about.html", "<p>about</p>");
+        run((request, events) -> {
+            firstRequest.set(request);
+            for (var file : expected.entrySet()) {
+                var saved = call(request, "write", operation().put("path", file.getKey()).put("content", file.getValue()));
+                assertThat(saved.path("revision").asText()).isEqualTo(hash(file.getValue()));
+            }
+            events.accept(new GenerationEvent("failed", json.createObjectNode().put("code", "MODEL_ERROR")));
+        });
+        UUID first = submit("model-incomplete").taskId();
+        awaitTerminal(first, "FAILED");
+        assertThat(currentArtifact()).isEqualTo(baseline);
+        String failedHead = sources.locked(states.requireLive(app), workspace -> workspace.head());
+        assertThat(failedHead).isNotEqualTo(baselineCommit(baseline));
+
+        run((request, events) -> {
+            assertThat(request.executionToken()).isNotEqualTo(firstRequest.get().executionToken());
+            assertThat(request.sourceContext().path("draftCommitId").asText()).isEqualTo(failedHead);
+            for (var file : expected.entrySet()) {
+                var persisted = call(request, "read", json.createObjectNode().put("path", file.getKey()));
+                assertThat(persisted.path("content").asText()).isEqualTo(file.getValue());
+                assertThat(persisted.path("revision").asText()).isEqualTo(hash(file.getValue()));
+            }
+            assertThatThrownBy(() -> call(firstRequest.get(), "write", operation().put("path", "index.html")
+                    .put("content", "late"))).isInstanceOf(BusinessException.class);
+            assertThatThrownBy(() -> coordinator.signImages(app, UUID.fromString(request.taskId()),
+                    firstRequest.get().executionToken(), List.of())).isInstanceOf(BusinessException.class);
+            var frozen = call(request, "freeze", operation());
+            assertThat(frozen.path("changed").asBoolean()).isFalse();
+            assertThat(frozen.path("commitId").asText()).isEqualTo(failedHead);
+            completeBuild(request, events);
+        });
+        UUID next = submit("continue-without-write").taskId();
+        awaitTerminal(next, "SUCCEEDED");
+        assertThat(submit("continue-without-write").reused()).isTrue();
+        UUID preview = currentArtifact();
+        assertThat(preview).isNotEqualTo(baseline);
+        assertThat(baselineCommit(preview)).isEqualTo(failedHead);
+        assertThat(jdbc.queryForObject("SELECT ready FROM app_source_artifact WHERE artifact_id=?", Boolean.class,
+                baseline)).isTrue();
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM generation_source_operation WHERE task_id=? AND kind='write'",
+                Long.class, next)).isZero();
+        assertThat(jdbc.queryForMap("SELECT \"deployKey\", \"deployedTime\" FROM app WHERE id=?", app)).isEqualTo(deployment);
+        verifyNoInteractions(staging);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void interruptedTaskReconcilesIntentAgainstDiskAndNextTaskReadsOnlyPersistedFiles(boolean fileWasWritten)
+            throws Exception {
+        var operationId = new AtomicReference<UUID>();
+        var crashedRequest = new AtomicReference<GenerationRequest>();
+        var expectedExit = new AssertionError("synthetic process exit");
+        var workerExit = new CompletableFuture<Throwable>();
+        run((request, events) -> {
+            crashedRequest.set(request);
+            call(request, "write", operation().put("path", "index.html").put("content", "<p>kept</p>"));
+            operationId.set(pendingWrite(request, "later.txt", null, "target", fileWasWritten ? "target" : null));
+            // 在任务线程上收集预期的崩溃，避免 Awaitility 将它误当作意外的后台异常。
+            Thread.currentThread().setUncaughtExceptionHandler((thread, failure) -> workerExit.complete(failure));
+            throw expectedExit;
+        });
+        UUID interrupted = submit("interrupted").taskId();
+        assertThatThrownBy(() -> work.get(30, TimeUnit.SECONDS)).hasRootCauseMessage("synthetic process exit");
+        assertThat(workerExit.get(30, TimeUnit.SECONDS)).isSameAs(expectedExit);
+        releaseDeadExecution(interrupted);
+        work = CompletableFuture.completedFuture(null);
+        ReflectionTestUtils.invokeMethod(coordinator, "runOrRecover", interrupted, app);
+        awaitTerminal(interrupted, "FAILED");
+        var recorded = journal.find(interrupted, "write", operationId.get());
+        assertThat(recorded.payload()).isNull();
+        assertThat(recorded.result().path("changed").asBoolean()).isEqualTo(fileWasWritten);
+        assertThat(recorded.result().path("errorCode").asText()).isEqualTo(fileWasWritten ? "" : "SOURCE_OPERATION_NOT_APPLIED");
+        assertThat(jdbc.queryForObject("SELECT failure_code FROM generation_task WHERE task_id=?", String.class,
+                interrupted)).isEqualTo("GENERATION_INTERRUPTED");
+        run((request, events) -> {
+            assertThat(call(request, "read", json.createObjectNode().put("path", "index.html")).path("content").asText())
+                    .isEqualTo("<p>kept</p>");
+            ObjectNode later = json.createObjectNode().put("path", "later.txt");
+            if (fileWasWritten) {
+                assertThat(call(request, "read", later).path("content").asText()).isEqualTo("target");
+            } else {
+                assertThatThrownBy(() -> call(request, "read", later)).hasMessage("SOURCE_FILE_NOT_FOUND");
+            }
+            assertThatThrownBy(() -> call(crashedRequest.get(), "read", later)).isInstanceOf(BusinessException.class);
+            events.accept(new GenerationEvent("completed", json.createObjectNode().put("chatOnly", true)));
+        });
+        awaitTerminal(submit("after-interruption").taskId(), "SUCCEEDED");
+        verifyNoInteractions(staging, receiver);
+    }
+
+    @Test
+    void mismatchedRecoveryHashBlocksNextTaskUntilExplicitRepair() throws Exception {
+        var pending = new AtomicReference<UUID>();
+        run((request, events) -> {
+            call(request, "write", operation().put("path", "index.html").put("content", "before"));
+            pending.set(pendingWrite(request, "index.html", hash("before"), "target", "unexpected"));
+            events.accept(new GenerationEvent("failed", json.createObjectNode().put("code", "MODEL_ERROR")));
+        });
+        UUID blocked = submit("conflicting-draft").taskId();
+        await().atMost(Duration.ofSeconds(15)).untilAsserted(() ->
+                assertThat(sources.blockedCategory(blocked)).isEqualTo("RECOVERY_CONFLICT"));
+        assertThat(submit("cannot-overwrite").conflict()).isTrue();
+        assertThat(coordinator.sourceRepairStatus(app, blocked).path("revision").asText()).isEqualTo(hash("unexpected"));
+        assertThat(journal.find(blocked, "write", pending.get()).result()).isNull();
+        releaseDeadExecution(blocked);
+        coordinator.repairSource(app, blocked, operation().put("path", "index.html")
+                .put("expectedRevision", hash("unexpected")).put("content", "before"));
+        awaitTerminal(blocked, "FAILED");
+        assertThat(journal.find(blocked, "write", pending.get()).result().path("errorCode").asText())
+                .isEqualTo("SOURCE_OPERATION_REPAIRED");
+        verifyNoInteractions(staging, receiver);
+    }
+
+    @Test
+    void activeExecutionRetryRemainsIdempotentWithSameOperationId() throws Exception {
+        run((request, events) -> {
+            UUID pending = pendingWrite(request, "index.html", null, "target", null);
+            var write = json.createObjectNode().put("operationId", pending.toString()).put("path", "index.html")
+                    .put("content", "target");
+            var initial = call(request, "write", write);
+            assertThat(initial.path("changed").asBoolean()).isTrue();
+            assertThat(call(request, "write", write)).isEqualTo(initial);
+            assertThat(call(request, "read", json.createObjectNode().put("path", "index.html")).path("revision").asText())
+                    .isEqualTo(hash("target"));
+            events.accept(new GenerationEvent("failed", json.createObjectNode().put("code", "MODEL_ERROR")));
+        });
+        awaitTerminal(submit("live-retry").taskId(), "FAILED");
     }
 
     @Test
@@ -601,6 +750,178 @@ class VersionedGenerationFlowTest {
             assertThat(workspace.head()).isEqualTo(build.commitId());
             return null;
         });
+    }
+
+    @Test
+    void resumedBuildPublishesOnlyReferencedAuthorizedImagesAndReusesAlreadyPublicAddress() throws Exception {
+        fixedStaticBuilds();
+        long pending = app;
+        long unused = app + 2;
+        String key = fixtureImage(pending, OWNER, app);
+        String unusedKey = fixtureImage(unused, OWNER, app);
+        String url = PUBLIC_IMAGES + "public-assets/" + key.substring(key.lastIndexOf('/') + 1);
+        run((request, events) -> {
+            assertThat(coordinator.reserveImage(app, UUID.fromString(request.taskId()), pending, request.executionToken()))
+                    .isEqualTo(url);
+            coordinator.reserveImage(app, UUID.fromString(request.taskId()), unused, request.executionToken());
+            call(request, "write", operation().put("path", "index.html").put("content", "<img src='" + url + "'>"
+                    + "<img src='https://external.example.invalid/public-assets/external.png'>"));
+            events.accept(new GenerationEvent("failed", json.createObjectNode().put("code", "MODEL_ERROR")));
+        });
+        UUID previous = submit("reserve-before-failure").taskId();
+        awaitTerminal(previous, "FAILED");
+        verify(cos, never()).copyToPublic(anyString(), anyString());
+        run((request, events) -> {
+            assertThatThrownBy(() -> coordinator.signImages(app, UUID.fromString(request.taskId()), request.executionToken(),
+                    List.of(pending))).isInstanceOf(BusinessException.class);
+            completeBuild(request, events);
+        });
+        UUID next = submit("reuse-reservation").taskId();
+        awaitTerminal(next, "SUCCEEDED");
+        verify(cos).copyToPublic(key, url.substring(PUBLIC_IMAGES.length()));
+        verify(cos, never()).copyToPublic(org.mockito.ArgumentMatchers.eq(unusedKey), anyString());
+        assertThat(jdbc.queryForObject("""
+                SELECT asset_publish_manifest->0->>'taskId' FROM generation_task WHERE task_id=?
+                """, String.class, next)).isEqualTo(previous.toString());
+        jdbc.update("UPDATE generation_task SET image_asset_reservations=NULL WHERE task_id=?", previous);
+        run(this::completeBuild);
+        awaitTerminal(submit("reuse-published-address").taskId(), "SUCCEEDED");
+        verify(cos).copyToPublic(key, url.substring(PUBLIC_IMAGES.length()));
+        verify(cos, never()).signPrivate(anyString());
+        verifyNoInteractions(staging);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"cross-app", "wrong-owner", "revoked", "unknown", "copy-failed"})
+    void badImageInResumedOutputDoesNotReplaceTheLastGoodPreview(String scenario) throws Exception {
+        fixedStaticBuilds();
+        UUID baseline = successfulBaseline();
+        long image = app;
+        String privateKey = switch (scenario) {
+            case "cross-app" -> fixtureImage(image, OWNER, app + 1);
+            case "wrong-owner" -> fixtureImage(image, OWNER + 1, app);
+            case "unknown" -> "chat-attachments/fixture/unknown.png";
+            default -> fixtureImage(image, OWNER, app);
+        };
+        String key = "public-assets/" + privateKey.substring(privateKey.lastIndexOf('/') + 1);
+        String url = PUBLIC_IMAGES + key;
+        if (List.of("cross-app", "wrong-owner").contains(scenario)) {
+            jdbc.update("UPDATE user_image_attachment SET public_object_key=?,public_url=?,published_at=clock_timestamp() WHERE id=?",
+                    key, url, image);
+        }
+        run((request, events) -> {
+            if (List.of("revoked", "copy-failed").contains(scenario)) {
+                coordinator.reserveImage(app, UUID.fromString(request.taskId()), image, request.executionToken());
+            }
+            call(request, "write", operation().put("path", "index.html").put("content", "<img src='" + url + "'>"));
+            events.accept(new GenerationEvent("failed", json.createObjectNode().put("code", "MODEL_ERROR")));
+        });
+        UUID first = submit("failed-reservation").taskId();
+        awaitTerminal(first, "FAILED");
+        if (scenario.equals("revoked")) {
+            jdbc.update("UPDATE generation_task SET image_asset_reservations=NULL WHERE task_id=?", first);
+        } else if (scenario.equals("copy-failed")) {
+            doAnswer(call -> { throw new BusinessException(ErrorCode.OPERATION_ERROR); })
+                    .when(cos).copyToPublic(privateKey, key);
+        }
+        assertThat(currentArtifact()).isEqualTo(baseline);
+        run(this::completeBuild);
+        UUID next = submit("blocked-material").taskId();
+        awaitTerminal(next, "FAILED");
+        assertThat(currentArtifact()).isEqualTo(baseline);
+        assertThat(jdbc.queryForObject("SELECT failure_code FROM generation_task WHERE task_id=?", String.class, next))
+                .isEqualTo(scenario.equals("copy-failed") ? "IMAGE_ASSET_COPY_FAILED" : "IMAGE_ASSET_NOT_AUTHORIZED");
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM app_source_artifact WHERE app_id=? AND ready", Long.class, app))
+                .isEqualTo(1L);
+        if (scenario.equals("copy-failed")) {
+            verify(cos).copyToPublic(privateKey, key);
+        } else {
+            verify(cos, never()).copyToPublic(anyString(), anyString());
+        }
+        verifyNoInteractions(staging);
+    }
+
+    private String fixtureImage(long id, long owner, long appId) {
+        String key = "chat-attachments/fixture/" + UUID.randomUUID() + ".png";
+        jdbc.update("""
+                INSERT INTO user_image_attachment(id,user_id,app_id,object_key,mime_type,size_bytes,width,height)
+                VALUES (?,?,?,?,'image/png',1,1,1)
+                """, id, owner, appId, key);
+        return key;
+    }
+
+    private void fixedStaticBuilds() throws Exception {
+        when(receiver.receive(any(), any())).thenAnswer(call -> artifacts.receive(call.getArgument(0), call.getArgument(1)));
+        doAnswer(call -> {
+            artifacts.markReady(call.getArgument(0), call.getArgument(1), call.getArgument(2));
+            return null;
+        }).when(receiver).markReady(any(), any(), any());
+        doAnswer(call -> {
+            SourceBuildRequest request = call.getArgument(0);
+            Path directory = root.resolve("source_builds").resolve(request.directoryId().toString());
+            Files.copy(directory.resolve("input/index.html"), directory.resolve("output/index.html"));
+            var callback = json.createObjectNode().put("workspaceGeneration", request.workspaceGeneration())
+                    .put("buildId", request.buildId().toString()).put("commitId", request.commitId())
+                    .put("inputHash", request.inputHash()).put("status", "succeeded");
+            callback.putObject("environment").put("staticValidatorVersion", "1");
+            coordinator.sourceOperation(app, request.taskId(), request.executionToken(), "build-result", callback);
+            return null;
+        }).when(agent).launchSourceBuild(any());
+    }
+
+    private void completeBuild(GenerationRequest request, Consumer<GenerationEvent> events) {
+        var launched = call(request, "build", operation());
+        var done = call(request, "build-status", json.createObjectNode().put("buildId", launched.path("buildId").asText()));
+        assertThat(done.path("status").asText()).isEqualTo("succeeded");
+        var completed = json.createObjectNode();
+        completed.putObject("buildResult").put("success", true).put("buildId", done.path("buildId").asText());
+        events.accept(new GenerationEvent("completed", completed));
+    }
+
+    private UUID successfulBaseline() throws Exception {
+        run((request, events) -> {
+            call(request, "write", operation().put("path", "index.html").put("content", "<p>last good</p>"));
+            completeBuild(request, events);
+        });
+        awaitTerminal(submit("previous-success").taskId(), "SUCCEEDED");
+        return currentArtifact();
+    }
+
+    private UUID currentArtifact() {
+        return jdbc.queryForObject("""
+                SELECT artifact_id FROM app_source_artifact WHERE app_id=? AND ready AND NOT history
+                ORDER BY revision DESC,created_at DESC LIMIT 1
+                """, UUID.class, app);
+    }
+
+    private String baselineCommit(UUID artifact) {
+        return jdbc.queryForObject("SELECT commit_id FROM app_source_artifact WHERE artifact_id=?", String.class, artifact);
+    }
+
+    private void releaseDeadExecution(UUID task) {
+        var working = (Set<?>) ReflectionTestUtils.getField(coordinator, "working");
+        await().atMost(Duration.ofSeconds(15)).until(() -> !working.contains(task));
+        redisTemplate.delete(prefix + "lease:" + app);
+    }
+
+    private UUID pendingWrite(GenerationRequest request, String path, String before, String desired, String observed) {
+        UUID task = UUID.fromString(request.taskId());
+        UUID id = UUID.randomUUID();
+        var mutation = json.createObjectNode().put("operationId", id.toString()).put("path", path)
+                .put("content", desired).put("workspaceGeneration", request.workspaceGeneration());
+        sources.locked(states.requireLive(app), workspace -> {
+            journal.begin(task, "write", id, VersionedSources.fingerprint(mutation), json.createObjectNode()
+                    .put("path", path).put("before", before).put("after", hash(desired)), desired.getBytes(StandardCharsets.UTF_8));
+            if (observed != null) {
+                workspace.write(path, observed.getBytes(StandardCharsets.UTF_8));
+            }
+            return null;
+        });
+        return id;
+    }
+
+    private static String hash(String content) {
+        return VersionedSources.digest(content.getBytes(StandardCharsets.UTF_8));
     }
 
     private void simulateSavedFileBeforeJournalAcknowledgement(GenerationRequest request, String before) {
