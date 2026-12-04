@@ -553,14 +553,18 @@ public class VersionedSources {
         if (!parent.equals(workspace.head())) {
             throw error(409, "SOURCE_RESTORE_RECOVERY_CONFLICT");
         }
-        var paths = new LinkedHashSet<>(workspace.listDraft());
-        paths.addAll(workspace.listFiles(parent));
-        paths.addAll(workspace.listFiles(target));
-        // 中断的整版恢复只保全能核对的实际文件；不继续替换尚未处理的文件。
+        var present = new LinkedHashSet<>(workspace.listDraft());
+        var original = new LinkedHashSet<>(workspace.listFiles(parent));
+        var desired = new LinkedHashSet<>(workspace.listFiles(target));
+        var paths = new LinkedHashSet<>(present);
+        paths.addAll(original);
+        paths.addAll(desired);
+        // 只读每棵树实际存在的文件；同一路径在另一棵树里可能是目录。
         for (String path : paths) {
-            byte[] observed = draft(workspace, path);
-            if (!Arrays.equals(observed, historical(workspace, parent, path))
-                    && !Arrays.equals(observed, historical(workspace, target, path))) {
+            byte[] observed = present.contains(path) ? draft(workspace, path) : null;
+            byte[] before = original.contains(path) ? historical(workspace, parent, path) : null;
+            byte[] after = desired.contains(path) ? historical(workspace, target, path) : null;
+            if (!Arrays.equals(observed, before) && !Arrays.equals(observed, after)) {
                 blockRecovery(task, operation, path, digest(observed));
             }
         }

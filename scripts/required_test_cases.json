@@ -35,6 +35,10 @@
     "com.zdan.paimengaicodemother.source.generation.VersionedGenerationFlowTest#nextRoundReadsFiveAcknowledgedFilesAndBuildsWithoutWritingAfterFailure",
     "com.zdan.paimengaicodemother.source.generation.VersionedGenerationFlowTest#interruptedTaskReconcilesIntentAgainstDiskAndNextTaskReadsOnlyPersistedFiles(boolean)[1]",
     "com.zdan.paimengaicodemother.source.generation.VersionedGenerationFlowTest#interruptedTaskReconcilesIntentAgainstDiskAndNextTaskReadsOnlyPersistedFiles(boolean)[2]",
+    "com.zdan.paimengaicodemother.source.generation.VersionedGenerationFlowTest#interruptedRestoreKeepsActualFilesWhenFileAndDirectorySwap(boolean, boolean)[1]",
+    "com.zdan.paimengaicodemother.source.generation.VersionedGenerationFlowTest#interruptedRestoreKeepsActualFilesWhenFileAndDirectorySwap(boolean, boolean)[2]",
+    "com.zdan.paimengaicodemother.source.generation.VersionedGenerationFlowTest#interruptedRestoreKeepsActualFilesWhenFileAndDirectorySwap(boolean, boolean)[3]",
+    "com.zdan.paimengaicodemother.source.generation.VersionedGenerationFlowTest#interruptedRestoreKeepsActualFilesWhenFileAndDirectorySwap(boolean, boolean)[4]",
     "com.zdan.paimengaicodemother.source.generation.VersionedGenerationFlowTest#mismatchedRecoveryHashBlocksNextTaskUntilExplicitRepair",
     "com.zdan.paimengaicodemother.source.generation.VersionedGenerationFlowTest#resumedBuildPublishesOnlyReferencedAuthorizedImagesAndReusesAlreadyPublicAddress"
   ],

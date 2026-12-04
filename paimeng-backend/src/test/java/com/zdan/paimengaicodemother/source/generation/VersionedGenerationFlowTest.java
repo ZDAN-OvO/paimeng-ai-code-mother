@@ -55,6 +55,7 @@ import org.junit.jupiter.api.condition.EnabledOnOs;
 import org.junit.jupiter.api.condition.OS;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.aop.support.AopUtils;
 import org.springframework.beans.factory.ObjectProvider;
@@ -323,6 +324,65 @@ class VersionedGenerationFlowTest {
             events.accept(new GenerationEvent("completed", json.createObjectNode().put("chatOnly", true)));
         });
         awaitTerminal(submit("after-interruption").taskId(), "SUCCEEDED");
+        verifyNoInteractions(staging, receiver);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"false,false", "false,true", "true,false", "true,true"})
+    void interruptedRestoreKeepsActualFilesWhenFileAndDirectorySwap(boolean parentIsDirectory, boolean replaced)
+            throws Exception {
+        String parentPath = parentIsDirectory ? "assets/logo.svg" : "assets";
+        String targetPath = parentIsDirectory ? "assets" : "assets/logo.svg";
+        var target = new AtomicReference<String>();
+        var operationId = new AtomicReference<UUID>();
+        var expectedExit = new AssertionError("restore worker stopped");
+        var workerExit = new CompletableFuture<Throwable>();
+        run((request, events) -> {
+            call(request, "write", operation().put("path", targetPath).put("content", "target"));
+            target.set(call(request, "freeze", operation()).path("commitId").asText());
+            sources.locked(states.requireLive(app), workspace -> {
+                workspace.delete(targetPath);
+                workspace.pruneEmptyDraftParents(targetPath);
+                workspace.write(parentPath, "parent".getBytes(StandardCharsets.UTF_8));
+                return null;
+            });
+            var parent = call(request, "freeze", operation()).path("commitId").asText();
+            var restore = operation().put("commitId", target.get()).put("workspaceGeneration", request.workspaceGeneration());
+            operationId.set(UUID.fromString(restore.path("operationId").asText()));
+            sources.locked(states.requireLive(app), workspace -> {
+                journal.begin(UUID.fromString(request.taskId()), "restore", operationId.get(),
+                        VersionedSources.fingerprint(restore),
+                        json.createObjectNode().put("parent", parent).put("target", target.get()), null);
+                if (replaced) {
+                    workspace.delete(parentPath);
+                    workspace.pruneEmptyDraftParents(parentPath);
+                    workspace.write(targetPath, "target".getBytes(StandardCharsets.UTF_8));
+                }
+                return null;
+            });
+            Thread.currentThread().setUncaughtExceptionHandler((thread, failure) -> workerExit.complete(failure));
+            throw expectedExit;
+        });
+        UUID interrupted = submit("interrupted-restore").taskId();
+        assertThatThrownBy(() -> work.get(30, TimeUnit.SECONDS)).hasRootCauseMessage("restore worker stopped");
+        assertThat(workerExit.get(30, TimeUnit.SECONDS)).isSameAs(expectedExit);
+        releaseDeadExecution(interrupted);
+        work = CompletableFuture.completedFuture(null);
+        ReflectionTestUtils.invokeMethod(coordinator, "runOrRecover", interrupted, app);
+        awaitTerminal(interrupted, "FAILED");
+        var result = journal.find(interrupted, "restore", operationId.get()).result();
+        assertThat(result.path("errorCode").asText()).isEqualTo("SOURCE_RESTORE_INTERRUPTED");
+        assertThat(result.path("changed").asBoolean()).isEqualTo(replaced);
+
+        String savedPath = replaced ? targetPath : parentPath;
+        var savedFiles = sources.locked(states.requireLive(app), workspace -> workspace.listDraft());
+        assertThat(savedFiles).containsExactly(savedPath);
+        run((request, events) -> {
+            var saved = call(request, "read", json.createObjectNode().put("path", savedPath));
+            assertThat(saved.path("content").asText()).isEqualTo(replaced ? "target" : "parent");
+            events.accept(new GenerationEvent("completed", json.createObjectNode().put("chatOnly", true)));
+        });
+        awaitTerminal(submit("after-interrupted-restore").taskId(), "SUCCEEDED");
         verifyNoInteractions(staging, receiver);
     }
 
