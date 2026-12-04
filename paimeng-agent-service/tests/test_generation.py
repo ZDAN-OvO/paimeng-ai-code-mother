@@ -89,6 +89,7 @@ def generation(settings, tmp_path, monkeypatch, make_message, request):
         assert request.url.path == "/v1/responses"
         body = json.loads(request.content)
         assert body["stream"] is True and body["store"] is False
+        assert {"max_input_tokens", "max_output_tokens", "max_tokens", "max_completion_tokens"}.isdisjoint(body)
         requests.append(body)
         events = turns.pop(0)
         if isinstance(events, httpx.Response):
@@ -124,6 +125,27 @@ def generation(settings, tmp_path, monkeypatch, make_message, request):
             return workspace, request
 
         yield client, history, turns, requests, start
+
+
+@pytest.mark.parametrize("mode", ["html", "multi_file", "vue_project"])
+def test_generation_leaves_token_limits_to_gateway(generation, monkeypatch, mode):
+    client, _, turns, requests, start = generation
+    workspace, request = start(mode)
+    content = "<html><body>" + "页面内容" * 2_000 + "</body></html>"
+    summary = "页面已完成。" * 1_000
+    monkeypatch.setattr("app.agent.runner.NpmBuilder.build", AsyncMock(return_value=BuildResult(True, "build")))
+    turns.extend([
+        [*_call(0, "write", "writeFile", {"relativeFilePath": "index.html", "content": content}),
+         *_call(1, "exit", "exit", {}), _finish()],
+        [_text(summary), _finish()],
+    ])
+
+    events = _events(client.post(RUN_URL, json=request, headers=HEADERS))
+
+    assert events[-1][0] == "completed"
+    assert events[-1][1]["content"] == summary
+    assert (workspace / "index.html").read_text(encoding="utf-8") == content
+    assert len(requests) == 2
 
 
 @pytest.mark.parametrize("mode", ["html", "multi_file", "vue_project"])

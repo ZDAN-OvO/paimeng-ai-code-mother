@@ -33,7 +33,8 @@ class RequestBudget:
     ):
         self.model = model
         self.output_tokens = output_tokens
-        payload = request_payload(getattr(model, "model_name", ""), [], tools, output_tokens)
+        # 输出预留只用于本地上下文裁剪，不作为模型请求的输入或输出上限。
+        payload = request_payload(getattr(model, "model_name", ""), [], tools)
         self.input_tokens = context_tokens - output_tokens - image_tokens - REQUEST_OVERHEAD - self.tokens(payload)
 
     def tokens(self, value: object) -> int:

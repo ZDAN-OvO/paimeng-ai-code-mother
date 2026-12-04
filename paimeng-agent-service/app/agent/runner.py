@@ -410,7 +410,6 @@ class GenerationRunner:
             request_items, conversation.history, conversation.summary_index, conversation.tool_batches,
             conversation.repairs,
         )
-        turn.max_output_tokens = budget.output_tokens
         async with aclosing(self.model.stream(turn, request_items, schemas)) as segments:
             async for text in segments:
                 yield text
