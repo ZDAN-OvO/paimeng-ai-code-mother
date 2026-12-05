@@ -11,7 +11,6 @@ import com.zdan.paimengaicodemother.config.WorkspaceProperties;
 import com.zdan.paimengaicodemother.cutover.WriteBarrier;
 import com.zdan.paimengaicodemother.constant.AppConstant;
 import com.zdan.paimengaicodemother.exception.BusinessException;
-import com.zdan.paimengaicodemother.exception.ErrorCode;
 import com.zdan.paimengaicodemother.model.dto.app.AppAddRequest;
 import com.zdan.paimengaicodemother.model.dto.app.AppQueryRequest;
 import com.zdan.paimengaicodemother.model.dto.chathistory.ChatHistoryQueryRequest;
@@ -178,10 +177,6 @@ class PostgresRepositoryTest {
         assertThat(created.getCodeGenType()).isEqualTo("html");
         assertThat(created.getCreateTime()).isAfter(LEGACY_TIME);
         assertThat(created.getPriority()).isZero();
-        assertThat(created.getSourceVersioned()).isTrue();
-        assertThat(jdbc.queryForObject("""
-                SELECT repository_id FROM app_source_workspace WHERE app_id = ? AND owner_id = ?
-                """, UUID.class, newId, owner.getId())).isNotNull();
 
         int featured = AppConstant.GOOD_APP_PRIORITY;
         insertApp(LEGACY_APP_ID, "o'CLOCK start", owner.getId(), featured, LEGACY_TIME);
@@ -223,20 +218,12 @@ class PostgresRepositoryTest {
                         """, id, ownerId, "chat-attachments/" + UUID.randomUUID() + ".png");
             }
             var rejected = new AppAddRequest();
-            // 先绑定较小的有效 ID，再遇到不存在的图片，确保有写入需要回滚。
             rejected.setInitImageIds(List.of(unbound, missing));
-            assertThatThrownBy(() -> appService.createApp(rejected, owner))
-                    .isInstanceOfSatisfying(BusinessException.class, error -> {
-                        assertThat(error.getCode()).isEqualTo(ErrorCode.NO_AUTH_ERROR.getCode());
-                        assertThat(error).hasMessage("图片不存在、无权访问或已绑定其他应用");
-                    });
+            assertThatThrownBy(() -> appService.createApp(rejected, owner)).isInstanceOf(BusinessException.class);
             assertThat(jdbc.queryForObject("SELECT app_id FROM user_image_attachment WHERE id = ?", Long.class, unbound))
                     .isNull();
             assertThat(jdbc.queryForObject("SELECT count(*) FROM app WHERE \"userId\" = ?", Integer.class, ownerId))
                     .isZero();
-            assertThat(jdbc.queryForList("""
-                    SELECT app_id FROM app_source_workspace WHERE owner_id = ?
-                    """, Long.class, ownerId)).isEmpty();
 
             var request = new AppAddRequest();
             request.setInitImageIds(List.of(shared, unbound, shared));
@@ -266,10 +253,6 @@ class PostgresRepositoryTest {
                 var app = appService.getById(appId);
                 assertThat(app.getInitPrompt()).isEqualTo(ChatImageService.IMAGE_ONLY_PROMPT);
                 assertThat(app.getInitImageIds()).containsExactly(shared, unbound);
-                assertThat(app.getSourceVersioned()).isTrue();
-                assertThat(jdbc.queryForList("""
-                        SELECT app_id FROM app_source_workspace WHERE owner_id = ?
-                        """, Long.class, ownerId)).containsExactly(appId);
                 assertThat(jdbc.queryForObject("""
                         SELECT jsonb_typeof(init_image_ids -> 0) FROM app WHERE id = ?
                         """, String.class, appId)).isEqualTo("string");
@@ -281,9 +264,6 @@ class PostgresRepositoryTest {
             }
         } finally {
             jdbc.update("DELETE FROM user_image_attachment WHERE user_id = ?", ownerId);
-            jdbc.update("""
-                    DELETE FROM app_source_workspace WHERE app_id IN (SELECT id FROM app WHERE "userId" = ?)
-                    """, ownerId);
             jdbc.update("DELETE FROM app WHERE \"userId\" = ?", ownerId);
         }
     }

@@ -25,13 +25,6 @@ const toolActions: Record<string, { label: string; group: string }> = {
   searchImages: { label: '查找配图', group: 'images' },
   publishImage: { label: '准备图片素材', group: 'publish' },
   agentMemory: { label: '处理长期记忆', group: 'memory' },
-  sourceLog: { label: '查看源码版本历史', group: 'source-history' },
-  sourceDiff: { label: '比较源码版本', group: 'source-history' },
-  sourceShow: { label: '查看历史文件内容', group: 'source-history' },
-  previewSourceVersion: { label: '构建历史预览', group: 'history-preview' },
-  sourceCommit: { label: '保存源码版本', group: 'source-commit' },
-  restoreSourceFile: { label: '恢复历史文件', group: 'restore-source' },
-  restoreSourceVersion: { label: '恢复源码版本', group: 'restore-source' },
   exit: { label: '完成操作', group: 'finish' },
 }
 const groupLabels: Record<string, (count: number) => string> = {
@@ -42,10 +35,6 @@ const groupLabels: Record<string, (count: number) => string> = {
   images: (count) => '查找 ' + count + ' 次配图',
   publish: (count) => '准备 ' + count + ' 项图片素材',
   memory: (count) => '处理 ' + count + ' 项长期记忆',
-  'source-history': (count) => '查阅 ' + count + ' 项源码历史',
-  'history-preview': (count) => '构建 ' + count + ' 次历史预览',
-  'source-commit': (count) => '保存 ' + count + ' 次源码版本',
-  'restore-source': (count) => '恢复 ' + count + ' 项历史内容',
   finish: (count) => '完成 ' + count + ' 项操作',
 }
 

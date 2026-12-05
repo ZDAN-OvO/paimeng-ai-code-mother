@@ -69,12 +69,6 @@ public class App implements Serializable {
     private String codeGenType;
 
     /**
-     * 是否使用版本化源码工作区。该标记跟随应用持久化，开关关闭后仍按标记分流。
-     */
-    @Column("source_versioned")
-    private Boolean sourceVersioned;
-
-    /**
      * 部署标识
      */
     @Column("deployKey")

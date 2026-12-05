@@ -9,7 +9,6 @@ import java.net.URI;
 import java.net.UnknownHostException;
 import java.util.Arrays;
 import java.util.Locale;
-import java.util.UUID;
 import java.util.regex.Pattern;
 
 @Component
@@ -57,10 +56,6 @@ public class DeployProperties {
 
     public String getDeployUrl(String deployKey) {
         return baseUrl + "/" + deployKey + "/";
-    }
-
-    public String getReleaseUrl(String deployKey, UUID release) {
-        return baseUrl + "/_paimeng-release/" + deployKey + "/" + release + "/";
     }
 
     private static String normalizeHost(String host) {

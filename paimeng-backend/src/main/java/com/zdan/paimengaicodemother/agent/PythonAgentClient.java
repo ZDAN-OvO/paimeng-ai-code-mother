@@ -24,7 +24,6 @@ import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.List;
 import java.util.Map;
-import java.util.UUID;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
@@ -140,19 +139,6 @@ public class PythonAgentClient {
         };
     }
 
-    public void launchSourceBuild(SourceBuildRequest body) {
-        json("generation/builds", "POST", versionedBody(body, body.workspaceGeneration()), Void.class);
-    }
-
-    public CancelStatus cancelSourceBuild(UUID buildId) {
-        var request = request("generation/builds/" + buildId + "/cancel", CANCEL_TIMEOUT);
-        return switch (exchange(withBody(request, "POST", null), JsonNode.class).path("status").asText()) {
-            case "stopped" -> CancelStatus.STOPPED;
-            case "pending" -> CancelStatus.PENDING;
-            default -> throw new AgentException("Python 返回未知构建取消状态", null);
-        };
-    }
-
     public void generate(GenerationRequest body, Consumer<GenerationEvent> consumer) {
         try (var run = new ActiveRun()) {
             generate(body, run, consumer);
@@ -161,9 +147,8 @@ public class PythonAgentClient {
 
     public void generate(GenerationRequest body, ActiveRun run, Consumer<GenerationEvent> consumer) {
         var request = request("generation/runs", REQUEST_TIMEOUT).header("Accept", "text/event-stream");
-        Object requestBody = body.workspaceGeneration() == null ? body : versionedBody(body, body.workspaceGeneration());
         try {
-            var pending = run.start(http, withBody(request, "POST", requestBody));
+            var pending = run.start(http, withBody(request, "POST", body));
             var response = pending.get();
             requireSuccess(response.statusCode(), null);
             try (var lines = new BufferedReader(new InputStreamReader(response.body(), StandardCharsets.UTF_8))) {
@@ -176,12 +161,6 @@ public class PythonAgentClient {
             Thread.currentThread().interrupt();
             throw new AgentException("读取生成事件被中断", error);
         }
-    }
-
-    private ObjectNode versionedBody(Object body, long generation) {
-        ObjectNode json = mapper.valueToTree(body);
-        // Python 要求围栏代次为整数，应用和用户 ID 仍沿用字符串协议。
-        return json.put("workspaceGeneration", generation);
     }
 
     public enum CancelStatus {
@@ -373,12 +352,7 @@ public class PythonAgentClient {
     @JsonInclude(JsonInclude.Include.NON_EMPTY)
     public record GenerationRequest(String appId, String userId, String taskId, String codeGenType, String message,
                                     List<ChatImageVO> attachments, String executionToken,
-                                    AgentMemory.Snapshot memory, Long workspaceGeneration, JsonNode sourceContext) {
-        public GenerationRequest(String appId, String userId, String taskId, String codeGenType, String message,
-                                 List<ChatImageVO> attachments, String executionToken, AgentMemory.Snapshot memory) {
-            this(appId, userId, taskId, codeGenType, message, attachments, executionToken, memory, null, null);
-        }
-
+                                    AgentMemory.Snapshot memory) {
         public GenerationRequest(String appId, String userId, String taskId, String codeGenType, String message,
                                  List<ChatImageVO> attachments, String executionToken) {
             this(appId, userId, taskId, codeGenType, message, attachments, executionToken, null);
@@ -387,12 +361,6 @@ public class PythonAgentClient {
         public GenerationRequest(String appId, String userId, String taskId, String codeGenType, String message) {
             this(appId, userId, taskId, codeGenType, message, List.of(), null, null);
         }
-    }
-
-    @JsonInclude(JsonInclude.Include.NON_NULL)
-    public record SourceBuildRequest(String appId, UUID taskId, UUID buildId, String commitId, String codeGenType,
-                                     String phase, UUID directoryId, String executionToken, long workspaceGeneration,
-                                     String inputHash, String lockfileSha256, JsonNode environment) {
     }
 
     public record GenerationEvent(String type, JsonNode data) {

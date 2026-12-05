@@ -14,7 +14,6 @@ import com.zdan.paimengaicodemother.mapper.UserImageAttachmentMapper;
 import com.zdan.paimengaicodemother.model.entity.App;
 import com.zdan.paimengaicodemother.model.entity.UserImageAttachment;
 import com.zdan.paimengaicodemother.model.vo.ChatImageVO;
-import com.zdan.paimengaicodemother.source.state.SourceWorkspaceState;
 import com.zdan.paimengaicodemother.task.AgentMemoryRepository.Outcome;
 import com.zdan.paimengaicodemother.utils.LongListJsonbTypeHandler;
 import java.nio.file.Path;
@@ -29,7 +28,6 @@ import java.util.EnumMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.UUID;
 import java.util.function.Consumer;
 import java.util.function.Function;
@@ -74,10 +72,6 @@ public class GenerationTaskStore {
 
     <T> T lockDelivery(long appId, Function<Session, T> work) {
         return locked(DELIVERY + appId, true, work);
-    }
-
-    public <T> T withVersionedDelivery(long appId, Supplier<T> work) {
-        return lockDelivery(appId, session -> work.get());
     }
 
     void ownDelivery(long appId, Consumer<Session> work) {
@@ -257,7 +251,7 @@ public class GenerationTaskStore {
             });
         }
 
-        void withinTransaction(Runnable work) {
+        private void withinTransaction(Runnable work) {
             jdbc.execute((ConnectionCallback<Void>) connection -> {
                 connection.setAutoCommit(false);
                 try {
@@ -280,16 +274,6 @@ public class GenerationTaskStore {
         }
 
         private void insertTask(GenerationTask task, List<ChatImageVO> attachments, Mode mode) {
-            if (task.source() != null) {
-                jdbc.update("""
-                        INSERT INTO generation_task (task_id, app_id, user_id, client_request_id, code_gen_type,
-                            message, status, image_attachments, memory_mode, source_repository_id, source_generation)
-                        VALUES (?, ?, ?, ?, ?, ?, 'RUNNING', CAST(? AS jsonb), ?, ?, ?)
-                        """, task.id(), task.appId(), task.userId(), task.clientRequestId(), task.codeGenType(),
-                        task.message(), attachments.isEmpty() ? null : encode(attachments), mode.wireValue(),
-                        task.source().repositoryId(), task.source().generation());
-                return;
-            }
             jdbc.update("""
                     INSERT INTO generation_task (task_id, app_id, user_id, client_request_id, code_gen_type,
                         message, status, staging_path, current_path, backup_path, image_attachments, memory_mode)
@@ -362,91 +346,12 @@ public class GenerationTaskStore {
                     """, encode(List.of(reservation)), task.id());
         }
 
-        Set<String> versionedImageUrls(GenerationTask task) {
-            return Set.copyOf(jdbc.queryForList("""
-                    SELECT public_url FROM user_image_attachment
-                    WHERE app_id = ? AND user_id = ? AND public_url IS NOT NULL
-                    UNION
-                    SELECT r->>'publicUrl' FROM generation_task t
-                    CROSS JOIN LATERAL jsonb_array_elements(COALESCE(t.image_asset_reservations, '[]'::jsonb)) r
-                    WHERE t.app_id = ? AND t.user_id = ? AND r->>'publicUrl' IS NOT NULL
-                    """, String.class, task.appId(), task.userId(), task.appId(), task.userId()));
-        }
-
-        VersionedImage versionedImage(GenerationTask task, String url) {
-            var images = jdbc.query("""
-                    SELECT a.id, a.object_key, a.public_object_key, a.published_at, reservation.task_id
-                    FROM user_image_attachment a
-                    LEFT JOIN LATERAL (
-                        SELECT t.task_id FROM generation_task t
-                        CROSS JOIN LATERAL jsonb_array_elements(COALESCE(t.image_asset_reservations, '[]'::jsonb)) r
-                        WHERE t.app_id = a.app_id AND t.user_id = a.user_id
-                          AND (t.task_id = ? OR t.status IN ('FAILED', 'CANCELLED', 'SUCCEEDED'))
-                          AND r->>'taskId' = t.task_id::text AND r->>'imageId' = a.id::text
-                          AND r->>'publicUrl' = a.public_url AND r->>'objectKey' = a.public_object_key
-                        ORDER BY t.created_at DESC LIMIT 1
-                    ) reservation ON TRUE
-                    WHERE a.app_id = ? AND a.user_id = ? AND a.public_url = ?
-                      AND (a.published_at IS NOT NULL OR reservation.task_id IS NOT NULL)
-                    FOR UPDATE OF a
-                    """, (row, index) -> {
-                UUID origin = row.getObject("task_id", UUID.class);
-                var asset = new ImageAssetReservation(origin == null ? task.id() : origin, row.getLong("id"),
-                        row.getString("public_object_key"), url);
-                return new VersionedImage(asset, row.getString("object_key"), row.getObject("published_at") != null);
-            }, task.id(), task.appId(), task.userId(), url);
-            return images.size() == 1 ? images.getFirst() : null;
-        }
-
-        void versionedImageManifest(UUID task, List<ImageAssetReservation> manifest) {
-            int updated = jdbc.update("""
-                    UPDATE generation_task SET asset_publish_manifest = CAST(? AS jsonb)
-                    WHERE task_id = ? AND source_repository_id IS NOT NULL AND status = 'COMMITTING'
-                    """, encode(manifest), task);
-            if (updated != 1) {
-                throw new IllegalStateException("无法记录版本化图片交付清单");
-            }
-        }
-
-        record VersionedImage(ImageAssetReservation asset, String privateKey, boolean published) {
-        }
-
         void imagePublished(long imageId) {
             UserImageAttachmentMapper.published(jdbc, imageId);
         }
 
         void start(UUID id) {
             jdbc.update("UPDATE generation_task SET started_at = clock_timestamp() WHERE task_id = ?", id);
-        }
-
-        void sourceSettled(UUID id) {
-            if (jdbc.update("""
-                    UPDATE generation_task SET source_settled = TRUE
-                    WHERE task_id = ? AND source_repository_id IS NOT NULL
-                    """, id) != 1) {
-                throw new IllegalStateException("无法结算生成源码");
-            }
-        }
-
-        void rejectVersioned(UUID id, String payload, String code, String message) {
-            if (jdbc.update("""
-                    UPDATE generation_task SET commit_payload=CAST(? AS jsonb), failure_code=?, failure_message=?,
-                        memory_changes=NULL
-                    WHERE task_id=? AND source_repository_id IS NOT NULL AND status='COMMITTING'
-                      AND NOT source_settled AND NOT result_committed
-                    """, payload, code, message, id) != 1) {
-                throw new IllegalStateException("无法记录版本化生成失败");
-            }
-        }
-
-        void updateVersionedResult(UUID id, String payload) {
-            if (jdbc.update("""
-                    UPDATE generation_task SET commit_payload=CAST(? AS jsonb)
-                    WHERE task_id=? AND source_repository_id IS NOT NULL AND status='COMMITTING'
-                      AND NOT source_settled AND NOT result_committed
-                    """, payload, id) != 1) {
-                throw new IllegalStateException("无法记录已接收的版本化产物");
-            }
         }
 
         Instant startedAt(UUID id) {
@@ -566,24 +471,19 @@ public class GenerationTaskStore {
     private static GenerationTask mapTask(ResultSet row) throws SQLException {
         var phase = row.getString("workspace_phase");
         var cancelRequestedAt = row.getObject("cancel_requested_at", LocalDateTime.class);
-        String staging = row.getString("staging_path");
-        var source = staging == null ? new SourceWorkspaceState(row.getLong("app_id"), row.getLong("user_id"),
-                row.getObject("source_repository_id", UUID.class), row.getLong("source_generation"),
-                SourceWorkspaceState.Status.ACTIVE, null) : null;
         return new GenerationTask(row.getObject("task_id", UUID.class), row.getLong("app_id"), row.getLong("user_id"),
                 row.getString("client_request_id"), row.getString("code_gen_type"), row.getString("message"),
                 GenerationTask.Status.valueOf(row.getString("status")),
                 phase == null ? null : GenerationTask.Phase.valueOf(phase), row.getString("commit_payload"),
-                row.getString("failure_code"), row.getString("failure_message"), staging == null ? null :
-                new WorkspaceStagingManager.Paths(Path.of(staging), Path.of(row.getString("current_path")),
-                        Path.of(row.getString("backup_path"))), row.getObject("had_current", Boolean.class),
+                row.getString("failure_code"), row.getString("failure_message"), new WorkspaceStagingManager.Paths(
+                Path.of(row.getString("staging_path")), Path.of(row.getString("current_path")),
+                Path.of(row.getString("backup_path"))), row.getObject("had_current", Boolean.class),
                 row.getTimestamp("started_at") != null, row.getBoolean("result_committed"),
                 cancelRequestedAt == null ? null : cancelRequestedAt.toInstant(ZoneOffset.UTC),
                 decode(row.getString("image_attachments"), IMAGES),
                 decode(row.getString("image_asset_reservations"), ASSETS),
                 decode(row.getString("asset_publish_manifest"), ASSETS),
                 Mode.fromWire(row.getString("memory_mode")), decode(row.getString("memory_stages"), MEMORY_STAGES),
-                row.getString("memory_outcomes") != null, row.getBoolean("chat_only"), source,
-                source != null && row.getBoolean("source_settled"));
+                row.getString("memory_outcomes") != null, row.getBoolean("chat_only"));
     }
 }

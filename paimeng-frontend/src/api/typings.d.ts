@@ -25,7 +25,6 @@ declare namespace API {
     resultCommitted: boolean
     streamAvailable: boolean
     startedAt?: string
-    historyPreview?: SourceHistoryPreview
   }
 
   type ChatTaskResponse<T> = {
@@ -98,59 +97,7 @@ declare namespace API {
     message?: string
     content?: string | null
     processRecord?: AgentProcessRecord | null
-    chatOnly?: boolean
     buildResult?: Record<string, unknown> | null
-  }
-
-  type SourceHistoryPreview = {
-    buildId: string
-    artifactId: string
-    commitId: string
-    previewUrl: string
-    expiresAt?: string
-  }
-
-  type AppSourcePreview = {
-    artifactId: string
-    commitId: string
-    url: string
-    expiresAt: string | null
-    stale: boolean
-  }
-
-  type AppDeploymentConfirmation = {
-    artifactId: string
-    commitId: string
-    token: string
-    expiresAt: string
-  }
-
-  type AppPublication = {
-    artifactId: string
-    commitId: string
-    url: string | null
-    status: 'PUBLISHED' | 'BACKUP_PENDING' | 'BACKUP_UNVERIFIED' | 'CONFIRMATION_EXPIRED'
-  }
-
-  type AppSourceStatus = {
-    appId: string
-    versioned: boolean
-    workspaceStatus: 'NEW' | 'ACTIVE' | 'RECLAIMED' | 'DELETING' | null
-    delivery: {
-      preview: AppSourcePreview | null
-      publication: AppPublication | null
-      legacyPreview?: { url: string; expiresAt: string } | null
-      legacyPublicationUrl?: string | null
-    } | null
-    draftCommitId?: string | null
-    draftDirty?: boolean | null
-    latestBuild?: {
-      buildId: string
-      commitId: string
-      status: 'preparing' | 'running' | 'received' | 'succeeded' | 'failed' | 'cancelled'
-      artifactId?: string | null
-      errorCode?: string | null
-    } | null
   }
 
   type CancelChatTaskResult = {
@@ -211,7 +158,6 @@ declare namespace API {
     cover?: string
     initPrompt?: string
     codeGenType?: string
-    sourceVersioned?: boolean
     deployKey?: string
     deployedTime?: string
     priority?: number
