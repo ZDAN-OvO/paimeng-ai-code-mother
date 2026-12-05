@@ -21,16 +21,10 @@ const readComponent = (filename) => {
 const pageCode = readComponent('pages/app/AppChatPage.vue')
 const homeCode = readComponent('pages/HomePage.vue')
 const taskApiCode = readTypeScript('api/appTaskController.ts')
-const sourceApiCode = readTypeScript('api/appSourceController.ts')
 const historyApiCode = readTypeScript('api/chatHistoryController.ts')
 const editorCode = readTypeScript('utils/visualEditor.ts')
 const attachmentsCode = readTypeScript('composables/useImageAttachments.ts')
 const processCode = readTypeScript('utils/processFold.ts')
-const deploymentCode = readTypeScript('composables/useVersionedDeployment.ts')
-const envCode = transpile(
-  readFileSync(new URL('../src/config/env.ts', import.meta.url), 'utf8')
-    .replaceAll('import.meta.env', 'environment'),
-)
 
 const appId = '1900000000000000059'
 const time = '2026-11-25T21:32:01'
@@ -78,7 +72,6 @@ function mountChat(t, server) {
     replaceState(state) { browserHistory.state = state },
   }
   const requests = []
-  const previewRequests = []
   const request = async (url, config = {}) => {
     requests.push({ url, ...config })
     if (url === '/app/chat/tasks/active') {
@@ -89,15 +82,6 @@ function mountChat(t, server) {
       const result = await server.submit(config.data)
       return result?.data ? result : response(result)
     }
-    if (url === '/app/source/status') {
-      const current = config.params.appId
-      const status = await (server.sourceStatus
-        ? server.sourceStatus(current, config)
-        : { appId: current, versioned: false, workspaceStatus: null, delivery: null })
-      return status?.data ? status : response(status)
-    }
-    if (url === '/app/deploy/confirm') return server.confirmDeploy(config.data, config)
-    if (url === '/app/deploy/publish') return server.publishDeploy(config.data, config)
     if (/\/tasks\/[^/]+\/cancel$/.test(url)) {
       return server.cancel(url.split('/').at(-2), config)
     }
@@ -111,30 +95,14 @@ function mountChat(t, server) {
   request.get = (url, config) => request(url, { ...config, method: 'GET' })
   request.post = (url, data, config) => request(url, { ...config, method: 'POST', data })
   request.defaults = { baseURL: 'http://test/api/' }
-  const location = { origin: 'http://chat.test', href: 'http://chat.test/' }
   const env = {
-    ...evaluate(envCode, {
-      '@/utils/codeGenTypes.ts': { CodeGenTypeEnum: { VUE_PROJECT: 'vue_project' } },
-    }, {
-      window: { location },
-      environment: { VITE_STATIC_BASE_URL: 'http://preview.test/api/static' },
-    }),
     API_BASE_URL: request.defaults.baseURL,
     getDeployBaseUrl: () => server.deployBase?.() ?? 'https://publish.test',
     getDeployUrl: (key) => `https://publish.test/${key}`,
     getStaticPreviewUrl: (type, id) => `http://preview.test/api/static/${type}_${id}/`,
   }
   const taskApi = evaluate(taskApiCode, { '@/request': { default: request }, '@/config/env': env })
-  const sourceApi = evaluate(sourceApiCode, { '@/request': { default: request } })
   const historyApi = evaluate(historyApiCode, { '@/request': { default: request } })
-  const clock = {
-    setTimeout(callback, delay) {
-      const id = Symbol()
-      timers.set(id, { callback, delay })
-      return id
-    },
-    clearTimeout: (id) => timers.delete(id),
-  }
 
   class FakeEventSource extends EventTarget {
     static CONNECTING = 0
@@ -188,19 +156,14 @@ function mountChat(t, server) {
       },
       '@/api/chatHistoryController': historyApi,
       '@/api/appTaskController': taskApi,
-      '@/api/appSourceController': sourceApi,
       '@/request': { default: request },
       '@/components/AppDetailModal.vue': {},
-      '@/components/DeployConfirmationModal.vue': {},
       '@/components/ChatHistoryMessages.vue': {},
       '@/components/ImageAttachmentStrip.vue': {},
       '@/components/WorkspacePreview.vue': {},
       '@/composables/useImageAttachments': evaluate(attachmentsCode, {
         '@/api/appTaskController': taskApi,
       }),
-      '@/composables/useVersionedDeployment': evaluate(deploymentCode, {
-        '@/api/appSourceController': sourceApi,
-      }, clock),
       '@/utils/processFold': evaluate(processCode, {}),
       '@/config/env': env,
       '@/utils/codeGenTypes': { CodeGenTypeEnum: { HTML: 'html' } },
@@ -214,7 +177,6 @@ function mountChat(t, server) {
     {
       EventSource: FakeEventSource,
       fetch: async (url, options) => {
-        previewRequests.push(url)
         assert.match(url, /\/api\/static\//)
         assert.equal(options.credentials, 'omit')
         assert.ok(options.signal instanceof AbortSignal)
@@ -225,12 +187,16 @@ function mountChat(t, server) {
         })
       },
       window: {
-        location,
         addEventListener() {},
         removeEventListener() {},
         history: browserHistory,
       },
-      ...clock,
+      setTimeout: (callback, delay) => {
+        const id = Symbol()
+        timers.set(id, { callback, delay })
+        return id
+      },
+      clearTimeout: (id) => timers.delete(id),
     },
   ).default
   component.render = () => null
@@ -250,7 +216,6 @@ function mountChat(t, server) {
     state,
     streams,
     requests,
-    previewRequests,
     notices,
     unmount,
     pendingTimers: () => [...timers.values()].map(({ delay }) => delay),
@@ -286,7 +251,6 @@ test('两个首发交接并发进入，使用稳定请求 ID 并回放同一任�
     '/app/chat/tasks/active',
     `/chatHistory/app/${appId}`,
     '/app/chat/tasks/active',
-    '/app/source/status',
     '/app/chat/tasks',
   ]
   assert.deepEqual(
@@ -1740,444 +1704,4 @@ test('暂存后断线错过取消终态，回源读取已保存的记忆丢弃�
   assert.equal(tab.state.isGenerating, false)
   assert.deepEqual(tab.text(), ['创建网站', '旧预览已交付', requestRow.message, content])
   assert.equal(tab.state.messages.at(-1).process.entries[0].step.summary, '个人偏好变更已丢弃')
-})
-
-const fixedPreview = (variant) => ({
-  artifactId: `12345678-0000-4000-8000-00000000000${variant}`,
-  commitId: variant.repeat(40),
-  url: `/api/static/v/01234567-0000-4000-8000-00000000000${variant}/`,
-  expiresAt: null,
-  stale: false,
-})
-const historyPreview = (variant) => {
-  const { artifactId, commitId, url } = fixedPreview(variant)
-  return {
-    buildId: `abcdef00-0000-4000-8000-00000000000${variant}`,
-    artifactId,
-    commitId,
-    previewUrl: url,
-  }
-}
-const fixedUrl = ({ url }) => 'http://preview.test' + url
-const versionStatus = (id, preview, extra = {}) => ({
-  appId: id,
-  versioned: true,
-  workspaceStatus: 'ACTIVE',
-  delivery: { preview, publication: null },
-  ...extra,
-})
-
-test('失败时说明暂无可用预览或旧预览的来源，不请求可变的旧目录', async (t) => {
-  const draft = fixedPreview('2')
-  const prior = fixedPreview('1')
-  const failed = {
-    draftCommitId: draft.commitId,
-    draftDirty: true,
-    latestBuild: { buildId: draft.artifactId, commitId: draft.commitId, status: 'failed' },
-  }
-  let preview = null
-  const tab = mountChat(t, {
-    app: () => ({ sourceVersioned: true }),
-    active: () => null,
-    history: () => oldHistory,
-    sourceStatus: (id) => versionStatus(id, preview, failed),
-  })
-  await flush()
-  assert.equal(tab.state.previewStatus, '最近构建失败，暂无可用预览')
-  assert.equal(tab.state.canDeploy, false)
-  assert.equal(tab.state.sourceStatus.draftDirty, true)
-
-  preview = { ...prior, stale: true }
-  tab.state.retrySourceStatus()
-  await flush()
-  assert.equal(tab.state.previewStatus, '最近构建失败，沿用旧预览')
-  assert.equal(tab.state.selectedArtifact.commitId, prior.commitId)
-  assert.equal(tab.state.sourceStatus.draftCommitId, draft.commitId)
-  assert.equal(tab.state.previewUrl, fixedUrl(prior))
-  assert.equal(tab.state.canEditPreview, true)
-  assert.deepEqual(tab.previewRequests, [])
-  assert.equal(tab.requests.find(({ url }) => url === '/app/source/status').params.appId, appId)
-})
-
-test('迁入应用继续显示只读旧预览和原发布网站，固定预览与正式发布分别切换', async (t) => {
-  const oldPath = '/api/static/legacy/' + appId + '/4102444800.' + 'a'.repeat(43) + '/'
-  const oldPublished = 'https://delivery.test/oldKey/'
-  const fixed = fixedPreview('3')
-  let delivery = {
-    preview: null,
-    publication: null,
-    legacyPreview: { url: oldPath, expiresAt: '2100-01-01T00:00:00Z' },
-    legacyPublicationUrl: oldPublished,
-  }
-  const tab = mountChat(t, {
-    app: () => ({ sourceVersioned: true, deployKey: 'oldKey' }),
-    history: () => oldHistory,
-    active: () => null,
-    sourceStatus: (id) => versionStatus(id, null, {
-      delivery,
-      latestBuild: { status: 'failed' },
-    }),
-  })
-  await flush()
-  assert.equal(tab.state.previewUrl, 'http://preview.test' + oldPath)
-  assert.equal(tab.state.previewStatus, '最近构建失败，沿用旧预览')
-  assert.equal(tab.state.selectedArtifact, undefined)
-  assert.equal(tab.state.canEditPreview, false)
-  assert.equal(tab.state.canDeploy, false)
-  assert.equal(tab.state.deployUrl, 'https://publish.test/oldKey')
-  assert.equal(tab.state.publishedVersion, undefined)
-  await tab.state.deployApp()
-  assert.equal(tab.requests.some(({ url }) => url === '/app/deploy/confirm'), false)
-  assert.deepEqual(tab.previewRequests, [])
-
-  const renewedPath = oldPath.replace('a'.repeat(43), 'b'.repeat(43))
-  delivery = { ...delivery, legacyPreview: { ...delivery.legacyPreview, url: renewedPath } }
-  await tab.state.refreshPreview()
-  assert.equal(tab.state.previewUrl, 'http://preview.test' + renewedPath)
-
-  delivery = { ...delivery, preview: fixed }
-  tab.state.retrySourceStatus()
-  await flush()
-  assert.equal(tab.state.previewUrl, fixedUrl(fixed))
-  assert.equal(tab.state.canEditPreview, true)
-  assert.equal(tab.state.canDeploy, true)
-  assert.equal(tab.state.deployUrl, 'https://publish.test/oldKey')
-
-  delivery = {
-    preview: fixed,
-    publication: { ...fixed, status: 'PUBLISHED', url: oldPublished },
-  }
-  tab.state.retrySourceStatus()
-  await flush()
-  assert.equal(tab.state.publishedVersion.commitId, fixed.commitId)
-  assert.equal(tab.state.deployUrl, 'https://publish.test/oldKey')
-  assert.match(readFileSync(new URL('../src/pages/app/AppChatPage.vue', import.meta.url), 'utf8'),
-    /<a :href="deployUrl"[^>]+>打开发布网站<\/a/)
-})
-
-test('迁入预览要求服务端返回未来有效期，不探测可猜路径', async (t) => {
-  const oldPath = '/api/static/legacy/' + appId + '/1.' + 'a'.repeat(43) + '/'
-  const tab = mountChat(t, {
-    app: () => ({ sourceVersioned: true }),
-    history: () => oldHistory,
-    active: () => null,
-    sourceStatus: (id) => versionStatus(id, null, {
-      delivery: { legacyPreview: { url: oldPath, expiresAt: '1970-01-01T00:00:01Z' } },
-    }),
-  })
-  await flush()
-  assert.equal(tab.state.previewUrl, '')
-  assert.equal(tab.state.canDeploy, false)
-  assert.deepEqual(tab.previewRequests, [])
-})
-
-test('历史预览只读并独立于当前交付，返回后编辑连接可重新建立', async (t) => {
-  const initial = fixedPreview('1')
-  const updated = fixedPreview('2')
-  const history = historyPreview('3')
-  const taskId = 'history-task'
-  let current = initial
-  const tab = mountChat(t, {
-    app: () => ({ sourceVersioned: true }),
-    active: () => active(taskId),
-    history: () => oldHistory,
-    sourceStatus: (id) => versionStatus(id, current),
-  })
-  await flush()
-  const postMessages = []
-  const contentWindow = { postMessage: (data) => postMessages.push(data) }
-  function loadFrame() {
-    const iframe = { contentWindow, src: tab.state.previewUrl }
-    tab.state.previewFrame = iframe
-    tab.state.onIframeLoad({ currentTarget: iframe })
-    return postMessages.at(-1)
-  }
-  function editorEvent(connection, type, extra = {}) {
-    tab.state.onPreviewMessage({
-      source: contentWindow,
-      origin: 'http://preview.test',
-      data: { ...connection, type, pageUrl: tab.state.previewUrl, ...extra },
-    })
-  }
-  const connection = loadFrame()
-  assert.equal(connection.type, 'connect')
-  editorEvent(connection, 'ready')
-  tab.state.toggleEditMode()
-  editorEvent(connection, 'editing', { editId: postMessages.at(-1).editId })
-  assert.equal(tab.state.isEditMode, true)
-
-  const [stream] = tab.streams
-  stream.emit('history_preview', '60-1', { ...history, taskId: 'other-task' })
-  stream.emit('history_preview', '60-2', {
-    ...history, taskId, previewUrl: 'http://preview.test' + history.previewUrl,
-  })
-  stream.emit('history_preview', '60-3', {
-    ...history, taskId, expiresAt: '2000-01-01T00:00:00Z',
-  })
-  assert.equal(tab.state.previewUrl, fixedUrl(initial))
-  stream.emit('history_preview', '60-4', { ...history, taskId })
-  assert.equal(tab.state.previewUrl, 'http://preview.test' + history.previewUrl)
-  assert.equal(tab.state.previewVersionLabel, '历史预览 · 只读')
-  assert.equal(tab.state.isEditMode, false)
-  assert.equal(tab.state.canEditPreview, false)
-  assert.equal(postMessages.at(-1).enabled, false)
-  const disconnectedMessageCount = postMessages.length
-  loadFrame()
-  tab.state.toggleEditMode()
-  assert.equal(postMessages.length, disconnectedMessageCount)
-
-  current = updated
-  stream.emit('done', '60-5', { taskId, status: 'success', chatOnly: true })
-  await flush()
-  assert.equal(tab.state.currentArtifact.artifactId, updated.artifactId)
-  assert.equal(tab.state.previewUrl, 'http://preview.test' + history.previewUrl)
-  tab.state.returnToCurrentPreview()
-  assert.equal(tab.state.previewUrl, fixedUrl(updated))
-  assert.equal(tab.state.canEditPreview, true)
-  const reconnected = loadFrame()
-  assert.equal(reconnected.type, 'connect')
-  assert.notEqual(reconnected.connectionId, connection.connectionId)
-  assert.deepEqual(tab.previewRequests, [])
-})
-
-test('活动任务快照恢复错过的历史预览，回放不会覆盖用户返回当前的选择', async (t) => {
-  const current = fixedPreview('1')
-  const history = historyPreview('2')
-  const taskId = 'history-recovery'
-  let snapshot = active(taskId)
-  const tab = mountChat(t, {
-    app: () => ({ sourceVersioned: true }),
-    active: () => snapshot,
-    history: () => oldHistory,
-    sourceStatus: (id) => versionStatus(id, current),
-  })
-  await flush()
-  snapshot = { ...active(taskId), historyPreview: history }
-  tab.streams[0].disconnect(2)
-  tab.runTimers()
-  await flush()
-  assert.equal(tab.state.previewUrl, 'http://preview.test' + history.previewUrl)
-  tab.state.returnToCurrentPreview()
-  tab.streams[1].emit('history_preview', '61-1', { ...history, taskId })
-  assert.equal(tab.state.previewUrl, fixedUrl(current))
-  tab.state.openLatestHistoryPreview()
-  assert.equal(tab.state.previewUrl, 'http://preview.test' + history.previewUrl)
-})
-
-test('版本状态忽略过期请求与跨应用结果，状态错误时保持已加载的当前预览', async (t) => {
-  const taskId = 'status-race'
-  const initial = fixedPreview('1')
-  const latest = fixedPreview('2')
-  const next = fixedPreview('3')
-  const nextApp = '1900000000000000060'
-  let status = (id) => versionStatus(id, initial)
-  const tab = mountChat(t, {
-    app: () => ({ sourceVersioned: true }),
-    active: (id) => id === appId ? active(taskId) : null,
-    history: () => oldHistory,
-    sourceStatus: (id, config) => status(id, config),
-  })
-  await flush()
-  let resolveEarlier
-  status = () => new Promise((resolve) => { resolveEarlier = resolve })
-  tab.state.retrySourceStatus()
-  status = (id) => versionStatus(id, latest)
-  tab.state.retrySourceStatus()
-  await flush()
-  resolveEarlier(versionStatus(appId, initial))
-  await flush()
-  assert.equal(tab.state.previewUrl, fixedUrl(latest))
-
-  status = () => Promise.reject(new Error('状态请求失败'))
-  tab.state.retrySourceStatus()
-  await flush()
-  assert.equal(tab.state.sourceStatusError, true)
-  assert.equal(tab.state.previewUrl, fixedUrl(latest))
-
-  let resolveOldApp
-  let oldSignal
-  status = (id, { signal }) => {
-    if (id === nextApp) return versionStatus(id, next)
-    oldSignal = signal
-    return new Promise((resolve) => { resolveOldApp = resolve })
-  }
-  tab.state.retrySourceStatus()
-  tab.route.params.id = nextApp
-  await flush()
-  assert.equal(oldSignal.aborted, true)
-  resolveOldApp(versionStatus(appId, initial))
-  tab.streams[0].emit('history_preview', '62-1', { taskId, ...historyPreview('4') })
-  await flush()
-  assert.equal(tab.state.previewUrl, fixedUrl(next))
-  assert.equal(tab.state.latestHistoryPreview, undefined)
-  assert.equal(tab.state.sourceStatusError, false)
-  assert.deepEqual(tab.previewRequests, [])
-})
-
-test('部署固定原预览，等待备份沿用凭证，到期后打开原版本并显式重新确认', async (t) => {
-  const target = fixedPreview('1')
-  const newCurrent = fixedPreview('2')
-  const historical = historyPreview('3')
-  const taskId = 'deploy-confirm'
-  const expiresAt = new Date(Date.now() + 600_000).toISOString()
-  const confirmation = (token) => ({ ...target, expiresAt, token })
-  let current = target
-  let finishConfirm
-  let confirming = new Promise((resolve) => { finishConfirm = resolve })
-  let publicationStatus = 'BACKUP_PENDING'
-  const tab = mountChat(t, {
-    app: () => ({ sourceVersioned: true }),
-    active: () => active(taskId),
-    history: () => oldHistory,
-    sourceStatus: (id) => versionStatus(id, current),
-    confirmDeploy: () => confirming,
-    publishDeploy: () => response({
-      artifactId: target.artifactId,
-      commitId: target.commitId,
-      status: publicationStatus,
-      url: publicationStatus === 'PUBLISHED' ? 'https://delivery.test/release_key/' : null,
-    }),
-  })
-  await flush()
-  const opened = tab.state.deployApp()
-  assert.equal(tab.state.deployConfirmation.phase, 'loading')
-  assert.equal(tab.state.deployConfirmation.target.url, fixedUrl(target))
-  const [stream] = tab.streams
-  stream.emit('history_preview', '63-1', { taskId, ...historical })
-  current = newCurrent
-  stream.emit('done', '63-2', { taskId, status: 'success' })
-  await flush()
-  assert.equal(tab.state.previewUrl, 'http://preview.test' + historical.previewUrl)
-  assert.equal(tab.state.currentArtifact.artifactId, newCurrent.artifactId)
-  finishConfirm(response(confirmation('first-confirmation')))
-  await opened
-  assert.equal(tab.state.deployConfirmation.expiresAt, expiresAt)
-  assert.equal(tab.state.deployConfirmation.target.commitId, target.commitId)
-  assert.equal(Object.hasOwn(tab.state.deployConfirmation, 'token'), false)
-
-  const confirms = () => tab.requests.filter(({ url }) => url.endsWith('/confirm'))
-  const publishes = () => tab.requests.filter(({ url }) => url.endsWith('/publish'))
-  await tab.state.publishConfirmedDeployment()
-  assert.match(tab.state.deployConfirmation.feedback, /还未完成/)
-  assert.equal(tab.state.deployConfirmation.phase, 'ready')
-  assert.equal(tab.state.canEditPreview, false)
-  tab.state.returnToCurrentPreview()
-  assert.equal(tab.state.canEditPreview, true)
-  publicationStatus = 'BACKUP_UNVERIFIED'
-  await tab.state.publishConfirmedDeployment()
-  assert.match(tab.state.deployConfirmation.feedback, /无法核验/)
-  assert.equal(tab.state.deployConfirmation.expiresAt, expiresAt)
-  publicationStatus = 'CONFIRMATION_EXPIRED'
-  await tab.state.publishConfirmedDeployment()
-  assert.equal(tab.state.deployConfirmation.phase, 'expired')
-  await tab.state.publishConfirmedDeployment()
-  assert.deepEqual(publishes().map(({ data }) => data), Array.from({ length: 3 }, () => ({
-    appId, confirmationToken: 'first-confirmation',
-  })))
-  assert.equal(confirms().length, 1)
-
-  tab.state.reopenConfirmationPreview()
-  assert.equal(tab.state.previewUrl, fixedUrl(target))
-  assert.equal(tab.state.canEditPreview, false)
-  assert.equal(tab.state.deployConfirmation, undefined)
-  confirming = response(confirmation('new-confirmation'))
-  await tab.state.deployApp()
-  assert.deepEqual(confirms().map(({ data }) => data), [
-    { appId, artifactId: target.artifactId },
-    { appId, artifactId: target.artifactId },
-  ])
-  assert.equal(publishes().length, 3)
-  publicationStatus = 'PUBLISHED'
-  await tab.state.publishConfirmedDeployment()
-  assert.equal(publishes().at(-1).data.confirmationToken, 'new-confirmation')
-  assert.equal(tab.state.deployConfirmation, undefined)
-  assert.equal(tab.state.publishedVersion.commitId, target.commitId)
-  assert.equal(tab.state.deployUrl, 'https://publish.test/release_key')
-  assert.equal(tab.state.showDeployNotice, true)
-})
-
-test('关闭弹窗、目标不符或路由切换时，旧凭证与发布结果不会进入新会话', async (t) => {
-  const original = fixedPreview('1')
-  const next = fixedPreview('2')
-  const nextApp = '1900000000000000060'
-  const confirmations = []
-  const publishes = []
-  const expiresAt = () => new Date(Date.now() + 600_000).toISOString()
-  const approved = (target, token) => response({
-    artifactId: target.artifactId, commitId: target.commitId, token, expiresAt: expiresAt(),
-  })
-  const tab = mountChat(t, {
-    app: () => ({ sourceVersioned: true }),
-    active: () => null,
-    history: () => oldHistory,
-    sourceStatus: (id) => versionStatus(id, id === appId ? original : next),
-    confirmDeploy: (data, { signal }) => new Promise((resolve) => {
-      confirmations.push({ data, signal, resolve })
-    }),
-    publishDeploy: (data, { signal }) => new Promise((resolve) => {
-      publishes.push({ data, signal, resolve })
-    }),
-  })
-  await flush()
-
-  const abandoned = tab.state.deployApp()
-  tab.state.closeDeployConfirmation()
-  const reopened = tab.state.deployApp()
-  confirmations[0].resolve(approved(original, 'abandoned-confirmation'))
-  await abandoned
-  assert.equal(tab.state.deployConfirmation.phase, 'loading')
-  confirmations[1].resolve(approved(next, 'mismatched-confirmation'))
-  await reopened
-  assert.equal(tab.state.deployConfirmation.phase, 'error')
-  await tab.state.publishConfirmedDeployment()
-  assert.equal(publishes.length, 0)
-
-  const retry = tab.state.requestDeployConfirmation()
-  confirmations[2].resolve(approved(original, 'accepted-confirmation'))
-  await retry
-  const pendingPublish = tab.state.publishConfirmedDeployment()
-  assert.deepEqual(publishes[0].data, { appId, confirmationToken: 'accepted-confirmation' })
-  tab.route.params.id = nextApp
-  await flush()
-  assert.equal(publishes[0].signal.aborted, true)
-  assert.equal(tab.state.deployConfirmation, undefined)
-  assert.equal(tab.state.previewUrl, fixedUrl(next))
-  publishes[0].resolve(response({
-    artifactId: original.artifactId, commitId: original.commitId,
-    status: 'PUBLISHED', url: 'https://delivery.test/original/',
-  }))
-  await pendingPublish
-  assert.equal(tab.state.publishedVersion, undefined)
-  assert.equal(tab.state.showDeployNotice, false)
-})
-
-test('发布期间的状态读取仍能更新当前预览，较早的线上快照不会覆盖发布结果', async (t) => {
-  const original = fixedPreview('1')
-  const next = fixedPreview('2')
-  let getStatus = (id) => versionStatus(id, original)
-  const tab = mountChat(t, {
-    app: () => ({ sourceVersioned: true }),
-    active: () => null,
-    history: () => oldHistory,
-    sourceStatus: (id) => getStatus(id),
-    confirmDeploy: () => response({
-      artifactId: original.artifactId, commitId: original.commitId,
-      expiresAt: new Date(Date.now() + 600_000).toISOString(), token: 'current-confirmation',
-    }),
-    publishDeploy: () => response({
-      artifactId: original.artifactId, commitId: original.commitId,
-      status: 'PUBLISHED', url: 'https://delivery.test/original/',
-    }),
-  })
-  await flush()
-  await tab.state.deployApp()
-  let settleStatus
-  getStatus = () => new Promise((resolve) => { settleStatus = resolve })
-  tab.state.retrySourceStatus()
-  await tab.state.publishConfirmedDeployment()
-  settleStatus(versionStatus(appId, next))
-  await flush()
-  assert.equal(tab.state.previewUrl, fixedUrl(next))
-  assert.equal(tab.state.publishedVersion.commitId, original.commitId)
-  assert.equal(tab.state.deployUrl, 'https://publish.test/original')
 })

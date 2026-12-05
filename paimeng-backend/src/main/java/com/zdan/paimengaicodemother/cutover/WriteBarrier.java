@@ -52,22 +52,6 @@ public class WriteBarrier {
         return start("recover", operation, "");
     }
 
-    /** 供已停写的独立灾备操作使用。 */
-    public Ticket recoverWhilePaused(String operation) {
-        return start("recover-closed", operation, "");
-    }
-
-    /** 调用方须在持有迁移专用 PostgreSQL 会话锁时核对 Redis。 */
-    public void requireSourceMigration(String epoch) {
-        if (epoch == null || epoch.isBlank()) {
-            throw new IllegalStateException("未指定源码迁移停写批次");
-        }
-        String result = redis.execute(SCRIPT, keys, "require-source-migration", epoch);
-        if (!"ok".equals(result)) {
-            throw new IllegalStateException("源码迁移屏障未为指定批次锁定，Redis 返回 " + result);
-        }
-    }
-
     private Ticket start(String action, String operation, String parent) {
         String id = UUID.randomUUID().toString();
         String result = redis.execute(SCRIPT, keys, action, id, operation, parent);
@@ -75,7 +59,7 @@ public class WriteBarrier {
             return new Ticket(id, operation);
         }
         if ("closed".equals(result) || "missing".equals(result)) {
-            if ("recover".equals(action) || "recover-closed".equals(action)) {
+            if ("recover".equals(action)) {
                 return null;
             }
             if ("begin".equals(action)) {

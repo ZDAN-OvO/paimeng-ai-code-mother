@@ -28,23 +28,14 @@ import com.zdan.paimengaicodemother.model.entity.App;
 import com.zdan.paimengaicodemother.model.entity.User;
 import com.zdan.paimengaicodemother.model.vo.ChatImageVO;
 import com.zdan.paimengaicodemother.service.ChatImageService;
-import com.zdan.paimengaicodemother.source.generation.VersionedBuilds;
-import com.zdan.paimengaicodemother.source.generation.VersionedBuilds.MaterialRejected;
-import com.zdan.paimengaicodemother.source.generation.VersionedSources;
-import com.zdan.paimengaicodemother.source.state.SourceWorkspaceState;
-import com.zdan.paimengaicodemother.source.state.SourceWorkspaceStore;
-import com.zdan.paimengaicodemother.source.state.VersionedAppHandlers;
 import com.zdan.paimengaicodemother.task.AgentMemoryRepository.Outcome;
 import com.zdan.paimengaicodemother.task.GenerationTask.Status;
 import com.zdan.paimengaicodemother.task.TaskEventStreamService.Lease;
 import jakarta.annotation.PreDestroy;
 import java.io.IOException;
 import java.io.UncheckedIOException;
-import java.net.URI;
-import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
-import java.util.ArrayList;
 import java.util.EnumMap;
 import java.util.EnumSet;
 import java.util.LinkedHashMap;
@@ -61,9 +52,6 @@ import java.util.concurrent.TimeUnit;
 import java.util.function.BiFunction;
 import java.util.stream.Collectors;
 import lombok.extern.slf4j.Slf4j;
-import org.springframework.beans.factory.ObjectProvider;
-import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.context.event.ApplicationReadyEvent;
 import org.springframework.context.event.EventListener;
 import org.springframework.data.redis.listener.RedisMessageListenerContainer;
@@ -71,17 +59,12 @@ import org.springframework.stereotype.Service;
 
 @Slf4j
 @Service
-public class GenerationTaskCoordinator implements VersionedAppHandlers.Generation {
+public class GenerationTaskCoordinator {
     private static final String CANCELLED_MESSAGE = "已停止生成";
-    private static final String PUBLIC_IMAGE_PREFIX = "public-assets/";
     private static final Duration CANCEL_WATCH_INTERVAL = Duration.ofMillis(250);
     private static final int MAX_PROCESS_ITEMS = 200;
     private static final int MAX_REPLY_CODE_POINTS = 2000;
     private static final int MAX_SUMMARY_CODE_POINTS = 500;
-    private static final Set<String> PROTECTED_SOURCE_FILES = Set.of("package.json", "package-lock.json", "yarn.lock",
-            "pnpm-lock.yaml", "vite.config.js", "vite.config.ts", "vue.config.js", "tsconfig.json",
-            "tsconfig.app.json", "tsconfig.node.json", "index.html", "main.js", "main.ts", "app.vue",
-            ".gitignore", "readme.md");
 
     private final GenerationTaskStore store;
     private final TaskEventStreamService events;
@@ -91,12 +74,6 @@ public class GenerationTaskCoordinator implements VersionedAppHandlers.Generatio
     private final ObjectMapper mapper;
     private final WriteBarrier writeBarrier;
     private final CosManager cos;
-    private final SourceWorkspaceStore sourceStates;
-    private final VersionedSources sources;
-    private final VersionedBuilds sourceBuilds;
-    private final ObjectProvider<VersionedAppHandlers.Restore> sourceRestore;
-    @Value("${paimeng.source.recovery.operator-mode:false}")
-    private boolean sourceRecoveryOperatorMode;
     private final ExecutorService workers = Executors.newVirtualThreadPerTaskExecutor();
     private final ScheduledExecutorService clock = Executors.newScheduledThreadPool(2);
     private final Map<UUID, ActiveRun> activeRuns = new ConcurrentHashMap<>();
@@ -107,15 +84,6 @@ public class GenerationTaskCoordinator implements VersionedAppHandlers.Generatio
     public GenerationTaskCoordinator(GenerationTaskStore store, TaskEventStreamService events, WorkspaceStagingManager workspace,
                                      GenerationRateLimitService rateLimit, PythonAgentClient agent, ObjectMapper mapper,
                                      WriteBarrier writeBarrier, CosManager cos) {
-        this(store, events, workspace, rateLimit, agent, mapper, writeBarrier, cos, null, null, null, null);
-    }
-
-    @Autowired
-    public GenerationTaskCoordinator(GenerationTaskStore store, TaskEventStreamService events, WorkspaceStagingManager workspace,
-                                     GenerationRateLimitService rateLimit, PythonAgentClient agent, ObjectMapper mapper,
-                                     WriteBarrier writeBarrier, CosManager cos, SourceWorkspaceStore sourceStates,
-                                     VersionedSources sources, VersionedBuilds sourceBuilds,
-                                     ObjectProvider<VersionedAppHandlers.Restore> sourceRestore) {
         this.store = store;
         this.events = events;
         this.workspace = workspace;
@@ -124,10 +92,6 @@ public class GenerationTaskCoordinator implements VersionedAppHandlers.Generatio
         this.mapper = mapper;
         this.writeBarrier = writeBarrier;
         this.cos = cos;
-        this.sourceStates = sourceStates;
-        this.sources = sources;
-        this.sourceBuilds = sourceBuilds;
-        this.sourceRestore = sourceRestore;
     }
 
     public Submission submit(Long appId, String message, String requestId, long userId) {
@@ -135,38 +99,24 @@ public class GenerationTaskCoordinator implements VersionedAppHandlers.Generatio
     }
 
     public Submission submit(Long appId, String message, String requestId, long userId, List<Long> imageIds) {
-        ThrowUtils.throwIf(sourceStates != null, ErrorCode.OPERATION_ERROR, "应用源码未完成登记，暂不能提交生成");
         return writeBarrier.write("generation.submit:" + appId,
-                () -> submitAdmitted(appId, message, requestId, userId, imageIds, null, null));
+                () -> submitAdmitted(appId, message, requestId, userId, imageIds));
     }
 
-    @Override
-    public Submission submit(SourceWorkspaceState state, SubmitRequest request, WriteBarrier.Ticket ticket) {
-        return submitAdmitted(request.appId(), request.message(), request.clientRequestId(), state.ownerId(),
-                request.imageIds(), state, ticket);
-    }
-
-    private Submission submitAdmitted(Long appId, String message, String requestId, long userId, List<Long> imageIds,
-                                       SourceWorkspaceState requested, WriteBarrier.Ticket ticket) {
+    private Submission submitAdmitted(Long appId, String message, String requestId, long userId, List<Long> imageIds) {
         ThrowUtils.throwIf(appId == null || appId <= 0 || requestId == null || requestId.isBlank()
                 || requestId.length() > 200 || requestId.indexOf(0) >= 0,
                 ErrorCode.PARAMS_ERROR, "应用、指令或请求标识无效");
 
         Submission submission = store.admission(appId, session -> {
             App app = requireOwner(session.app(appId), userId);
-            if (requested != null) {
-                ThrowUtils.throwIf(requested.appId() != appId, ErrorCode.NO_AUTH_ERROR, "源码工作区身份无效");
-                sourceStates.requireCurrent(requested);
-            }
             GenerationTask existing = session.byRequest(appId, requestId);
             if (existing != null) {
                 return submission(existing, true, false, "");
             }
             GenerationTask active = session.active(appId);
             if (active != null) {
-                String blocked = active.source() == null ? null : sources.blockedCategory(active.id());
-                return submission(active, false, true, blocked == null ? "该应用正在生成"
-                        : "上轮草稿等待核对，请联系管理员恢复后再试");
+                return submission(active, false, true, "该应用正在生成");
             }
             boolean first = requestId.equals("init:" + appId);
             if (first) {
@@ -197,26 +147,8 @@ public class GenerationTaskCoordinator implements VersionedAppHandlers.Generatio
             String type = app.getCodeGenType();
             ThrowUtils.throwIf(CodeGenTypeEnum.getEnumByValue(type) == null, ErrorCode.PARAMS_ERROR, "代码生成类型无效");
             UUID id = UUID.randomUUID();
-            SourceWorkspaceState source = null;
-            if (requested != null) {
-                source = requested;
-                if (source.status() == SourceWorkspaceState.Status.NEW) {
-                    source = sourceStates.initialize(source, ticket);
-                } else if (source.status() == SourceWorkspaceState.Status.RECLAIMED) {
-                    var restore = sourceRestore.getIfAvailable();
-                    ThrowUtils.throwIf(restore == null, ErrorCode.OPERATION_ERROR, "源码恢复服务暂不可用");
-                    restore.restore(source, ticket);
-                    source = sourceStates.requireLive(appId);
-                }
-            }
-            var task = new GenerationTask(id, appId, userId, requestId, type, prompt,
-                    source == null ? workspace.paths(appId, type, id) : null, source);
-            if (source != null) {
-                return sources.locked(source, locked -> {
-                    session.create(task, ids, rateLimit::acquire, agent.memoryMode());
-                    return submission(task, false, false, "");
-                });
-            }
+            var task = new GenerationTask(id, appId, userId, requestId, type, prompt, Status.RUNNING, null,
+                    null, null, null, workspace.paths(appId, type, id), null, false, false);
             session.create(task, ids, rateLimit::acquire, agent.memoryMode());
             return submission(task, false, false, "");
         });
@@ -247,7 +179,7 @@ public class GenerationTaskCoordinator implements VersionedAppHandlers.Generatio
             String key = image.publicObjectKey();
             String url = image.publicUrl();
             if (key == null) {
-                key = PUBLIC_IMAGE_PREFIX + image.objectKey().substring(image.objectKey().lastIndexOf('/') + 1);
+                key = "public-assets/" + image.objectKey().substring(image.objectKey().lastIndexOf('/') + 1);
                 url = cos.publicUrl(key);
             }
             session.reserveImage(task, new ImageAssetReservation(task.id(), imageId, key, url));
@@ -257,123 +189,6 @@ public class GenerationTaskCoordinator implements VersionedAppHandlers.Generatio
 
     public void authorizeExecution(long appId, UUID taskId, String executionToken) {
         assertCurrentExecution(appId, taskId, executionToken, (session, task) -> null);
-    }
-
-    public JsonNode sourceOperation(long appId, UUID taskId, String token, String action, JsonNode body) {
-        var generation = body.path("workspaceGeneration");
-        ThrowUtils.throwIf(!body.isObject() || !generation.isIntegralNumber() || !generation.canConvertToLong()
-                        || generation.longValue() <= 0,
-                ErrorCode.PARAMS_ERROR, "缺少源码工作区代次");
-        boolean writes = switch (action) {
-            case "read", "list", "log", "show", "diff", "operation" -> false;
-            default -> true;
-        };
-        if (!writes) {
-            return assertCurrentExecution(appId, taskId, token,
-                    (session, task) -> executeSourceOperation(session, task, generation.longValue(), token,
-                            action, body, null).result());
-        }
-        // 先核对原任务的权限，再为已持久登记的在途任务领取收尾票据。
-        SourceResponse response = assertCurrentExecution(appId, taskId, token, (session, task) -> {
-            try (var ticket = writeBarrier.recover("generation.source:" + taskId + ":" + action)) {
-                ThrowUtils.throwIf(ticket == null, ErrorCode.OPERATION_ERROR, "源码写入正在停写维护");
-                return executeSourceOperation(session, task, generation.longValue(), token, action, body, ticket);
-            }
-        });
-        if (response.launch() != null) {
-            launchSourceBuild(response.launch());
-        }
-        return response.result();
-    }
-
-    private SourceResponse executeSourceOperation(GenerationTaskStore.Session session, GenerationTask task,
-                                                  long generation, String token, String action, JsonNode body,
-                                                  WriteBarrier.Ticket ticket) {
-        var state = task.source();
-        ThrowUtils.throwIf(state == null || state.generation() != generation, ErrorCode.NO_AUTH_ERROR, "源码执行代次失效");
-        validateSourceFile(task, action, body);
-        return sources.locked(state, locked -> {
-            GenerationTask current = session.byId(task.id());
-            ThrowUtils.throwIf(current == null || current.status() != Status.RUNNING || current.cancelRequestedAt() != null
-                            || current.sourceSettled() || !state.equals(current.source())
-                            || !events.authorize(task.appId(), task.id(), token),
-                    ErrorCode.NO_AUTH_ERROR, "源码执行租约已失效");
-            return switch (action) {
-                case "build" -> new SourceResponse(sourceBuilds.start(state, task.id(), locked, task.codeGenType(),
-                        token, body, ticket));
-                case "build-status" -> new SourceResponse(sourceBuilds.status(state, task.id(), locked,
-                        task.codeGenType(), token, body, ticket));
-                case "build-result" -> new SourceResponse(sourceBuilds.accept(state, task.id(), locked,
-                        task.codeGenType(), token, body, (root, history) -> publishVersionedImages(session, current,
-                                root, history), ticket), null);
-                case "operation" -> new SourceResponse("build".equals(body.path("operation").asText())
-                        ? sourceBuilds.operation(task.id(), body) : sources.execute(state, task.id(), locked,
-                                action, body, ticket), null);
-                case "restore" -> {
-                    var restored = sources.execute(state, task.id(), locked, action, body, ticket);
-                    var build = mapper.createObjectNode().put("operationId", body.path("operationId").asText())
-                            .put("commitId", restored.path("commitId").asText());
-                    yield new SourceResponse(sourceBuilds.start(state, task.id(), locked, task.codeGenType(),
-                            token, build, ticket));
-                }
-                default -> new SourceResponse(sources.execute(state, task.id(), locked, action, body, ticket), null);
-            };
-        });
-    }
-
-    private static void validateSourceFile(GenerationTask task, String action, JsonNode body) {
-        if (!List.of("read", "write", "modify", "delete", "restore-file", "show").contains(action)) {
-            return;
-        }
-        String path = body.path("path").asText();
-        boolean html = CodeGenTypeEnum.HTML.getValue().equals(task.codeGenType());
-        String name = path.substring(path.lastIndexOf('/') + 1).toLowerCase(java.util.Locale.ROOT);
-        ThrowUtils.throwIf(html && !"index.html".equals(path)
-                        || action.equals("delete") && PROTECTED_SOURCE_FILES.contains(name),
-                ErrorCode.PARAMS_ERROR, "生成模式不允许操作此文件");
-    }
-
-    public JsonNode sourceRepairStatus(long appId, UUID taskId) {
-        return store.lockDelivery(appId, session -> {
-            var task = requireRepairTask(appId, taskId, session);
-            return sources.locked(task.source(), locked -> sources.repairStatus(task.id()));
-        });
-    }
-
-    public JsonNode repairSource(long appId, UUID taskId, JsonNode body) {
-        JsonNode repaired = store.lockDelivery(appId, session -> {
-            var task = requireRepairTask(appId, taskId, session);
-            try (var ticket = writeBarrier.recover("generation.source-repair:" + taskId)) {
-                ThrowUtils.throwIf(ticket == null, ErrorCode.OPERATION_ERROR, "源码修复正在停写维护");
-                return sources.locked(task.source(), locked -> sources.repair(taskId, locked, body, ticket, () -> {
-                    if (task.status() == Status.RUNNING && task.cancelRequestedAt() == null) {
-                        Candidate failed = failure(taskId, "", null,
-                                new ProcessSnapshot(Instant.now()).finish("failed"),
-                                "SOURCE_SECURITY_REPAIR", "源码已进入授权修复流程");
-                        persistCandidate(session, task, failed);
-                    }
-                }));
-            }
-        });
-        stopLocalRun(taskId);
-        enqueue(taskId, appId);
-        return repaired;
-    }
-
-    private static GenerationTask requireRepairTask(long appId, UUID taskId, GenerationTaskStore.Session session) {
-        var task = session.byId(taskId);
-        ThrowUtils.throwIf(task == null || task.appId() != appId || task.source() == null || task.status().terminal()
-                        || task.sourceSettled(), ErrorCode.NO_AUTH_ERROR, "应用没有待修复的源码任务");
-        return task;
-    }
-
-    private void launchSourceBuild(PythonAgentClient.SourceBuildRequest launch) {
-        // 此时交付锁已释放，Python 转入独立的构建登记。
-        try (var ticket = writeBarrier.recover("generation.source-build-launch:" + launch.buildId())) {
-            ThrowUtils.throwIf(ticket == null, ErrorCode.OPERATION_ERROR, "源码构建正在停写维护");
-            authorizeExecution(Long.parseLong(launch.appId()), launch.taskId(), launch.executionToken());
-            agent.launchSourceBuild(launch);
-        }
     }
 
     private <T> T assertCurrentExecution(long appId, UUID taskId, String token,
@@ -386,10 +201,6 @@ public class GenerationTaskCoordinator implements VersionedAppHandlers.Generatio
                             || app == null || app.getUserId() != task.userId() || task.cancelRequestedAt() != null
                             || !events.authorize(appId, taskId, token),
                     ErrorCode.NO_AUTH_ERROR, "执行租约无效");
-            if (task.source() != null) {
-                ThrowUtils.throwIf(task.sourceSettled(), ErrorCode.NO_AUTH_ERROR, "源码执行已结算");
-                sourceStates.requireActive(task.source());
-            }
             return action.apply(session, task);
         });
     }
@@ -401,10 +212,8 @@ public class GenerationTaskCoordinator implements VersionedAppHandlers.Generatio
         if (task == null) {
             return null;
         }
-        String sourceBlock = task.source() == null ? null : sources.blockedCategory(task.id());
-        JsonNode history = task.source() == null ? null : sourceBuilds.latestHistoryPreview(task.id());
         return new Summary(task.id(), appId.toString(), task.status().apiValue(), task.resultCommitted(),
-                events.available(task.id()), sourceBlock, history);
+                events.available(task.id()));
     }
 
     GenerationTask authorizedTask(UUID taskId, long userId) {
@@ -453,14 +262,6 @@ public class GenerationTaskCoordinator implements VersionedAppHandlers.Generatio
 
     private Cancellation requestCancel(GenerationTaskStore.Session session, UUID taskId) {
         GenerationTask task = session.byId(taskId);
-        if (task.status() == Status.RUNNING && task.source() != null && !task.sourceSettled()) {
-            return sources.locked(task.source(), locked -> requestCancelCurrent(session, session.byId(taskId)));
-        }
-        return requestCancelCurrent(session, task);
-    }
-
-    private Cancellation requestCancelCurrent(GenerationTaskStore.Session session, GenerationTask task) {
-        UUID taskId = task.id();
         return switch (task.status()) {
             case RUNNING -> {
                 session.requestCancel(taskId);
@@ -511,9 +312,6 @@ public class GenerationTaskCoordinator implements VersionedAppHandlers.Generatio
 
     @EventListener(ApplicationReadyEvent.class)
     void startRecovery() {
-        if (sourceRecoveryOperatorMode) {
-            return;
-        }
         startCancellationListener();
         clock.scheduleWithFixedDelay(() -> {
             try {
@@ -585,12 +383,12 @@ public class GenerationTaskCoordinator implements VersionedAppHandlers.Generatio
     private void runOrRecover(UUID id, long appId, boolean stopped) {
         try (var ticket = writeBarrier.recover("generation.run:" + id)) {
             if (ticket != null) {
-                runRegistered(id, appId, stopped, ticket);
+                runRegistered(id, appId, stopped);
             }
         }
     }
 
-    private void runRegistered(UUID id, long appId, boolean stopped, WriteBarrier.Ticket ticket) {
+    private void runRegistered(UUID id, long appId, boolean stopped) {
         RunDecision decision = store.withDelivery(appId, session -> {
             GenerationTask task = session.byId(id);
             if (task == null) {
@@ -600,13 +398,12 @@ public class GenerationTaskCoordinator implements VersionedAppHandlers.Generatio
                     || (task.cancelRequestedAt() != null && task.commitPayload() != null)) {
                 return new RunDecision(null, task);
             }
-            Lease lease = task.source() == null || task.sourceSettled() ? events.acquire(appId, id)
-                    : sources.locked(task.source(), locked -> events.acquire(appId, id));
+            Lease lease = events.acquire(appId, id);
             if (lease == null) {
                 return null;
             }
             if (task.status() == Status.COMMITTING) {
-                return new RunDecision(null, finishCommit(session, task, lease, ticket));
+                return new RunDecision(null, finishCommit(session, task, lease));
             }
             if (task.cancelRequestedAt() != null) {
                 return new RunDecision(null, task);
@@ -619,7 +416,7 @@ public class GenerationTaskCoordinator implements VersionedAppHandlers.Generatio
                 Candidate failed = failure(id, "", process.buildResult, process.finish("failed"),
                         "GENERATION_INTERRUPTED", "生成任务中断，请重新提交");
                 persistCandidate(session, task, failed);
-                return new RunDecision(null, finishCommit(session, session.byId(id), lease, ticket));
+                return new RunDecision(null, finishCommit(session, session.byId(id), lease));
             }
             Instant startedAt = Instant.now();
             Snapshot memory = task.memoryMode() == Mode.LEGACY ? null : session.readMemory(task);
@@ -628,7 +425,7 @@ public class GenerationTaskCoordinator implements VersionedAppHandlers.Generatio
                 var failed = failure(id, "", null, process.finish("failed"),
                         "MEMORY_ACCESS_DENIED", "应用或账号已不可用");
                 persistCandidate(session, task, failed);
-                return new RunDecision(null, finishCommit(session, session.byId(id), lease, ticket));
+                return new RunDecision(null, finishCommit(session, session.byId(id), lease));
             }
             session.start(id);
             return new RunDecision(new Attempt(task, lease, startedAt, memory), null);
@@ -637,23 +434,23 @@ public class GenerationTaskCoordinator implements VersionedAppHandlers.Generatio
             return;
         }
         if (decision.settlement() != null) {
-            recoverSettlement(decision.settlement(), stopped, ticket);
+            recoverSettlement(decision.settlement(), stopped);
         } else {
-            generate(decision.attempt(), ticket);
+            generate(decision.attempt());
         }
     }
 
-    private void recoverSettlement(GenerationTask task, boolean stopped, WriteBarrier.Ticket ticket) {
+    private void recoverSettlement(GenerationTask task, boolean stopped) {
         if (task.status() == Status.RUNNING) {
             // 取消通知与停止确认不持有交付锁，Python 的执行回查需要同一把锁。
             stopped = stopped || stopPythonRun(task.id());
             UUID taskId = task.id();
-            task = store.lockDelivery(task.appId(), session -> finishCancel(session, session.byId(taskId), null, ticket));
+            task = store.lockDelivery(task.appId(), session -> finishCancel(session, session.byId(taskId), null));
         }
         publishTerminal(task, stopped);
     }
 
-    private void generate(Attempt attempt, WriteBarrier.Ticket ticket) {
+    private void generate(Attempt attempt) {
         GenerationTask task = attempt.task();
         Lease lease = attempt.lease();
         var result = new GenerationOutput(attempt);
@@ -662,13 +459,11 @@ public class GenerationTaskCoordinator implements VersionedAppHandlers.Generatio
         var watcher = workers.submit(() -> watchCancellation(task.id(), run));
         try (run; var heartbeat = new Heartbeat(lease)) {
             try {
-                boolean prepared = task.source() != null || prepareWorkspace(task);
+                boolean prepared = prepareWorkspace(task);
                 if (prepared && !store.cancelRequested(task.id()) && events.renew(lease)) {
-                    JsonNode context = task.source() == null ? null : versionedContext(task);
                     agent.generate(new GenerationRequest(Long.toString(task.appId()), Long.toString(task.userId()),
                             task.id().toString(), task.codeGenType(), task.message(), task.imageAttachments(),
-                            lease.token(), attempt.memory(), task.source() == null ? null : task.source().generation(),
-                            context), run, result::accept);
+                            lease.token(), attempt.memory()), run, result::accept);
                 }
             } catch (UncheckedIOException error) {
                 log.warn("准备临时目录失败，taskId={}", task.id(), error.getCause());
@@ -692,15 +487,10 @@ public class GenerationTaskCoordinator implements VersionedAppHandlers.Generatio
             return;
         }
         GenerationTask finished = store.lockDelivery(task.appId(), session ->
-                settleGeneration(session, session.byId(task.id()), lease, result, ticket));
+                settleGeneration(session, session.byId(task.id()), lease, result));
         if (finished != null) {
             publishTerminal(finished, result.cancelled != null);
         }
-    }
-
-    private JsonNode versionedContext(GenerationTask task) {
-        var context = sources.locked(task.source(), locked -> sources.context(task.source(), locked, sourceBuilds));
-        return sources.addDeliveryContext(task.source(), context);
     }
 
     private boolean prepareWorkspace(GenerationTask task) {
@@ -737,27 +527,20 @@ public class GenerationTaskCoordinator implements VersionedAppHandlers.Generatio
     }
 
     private GenerationTask settleGeneration(GenerationTaskStore.Session session, GenerationTask task, Lease lease,
-                                            GenerationOutput output, WriteBarrier.Ticket ticket) {
+                                            GenerationOutput output) {
         if (task.status() != Status.RUNNING) {
             return null;
         }
         if (task.cancelRequestedAt() != null) {
-            return finishCancel(session, task, output, ticket);
+            return finishCancel(session, task, output);
         }
         if (output.cancelled != null && events.renew(lease)) {
-            requestCancel(session, task.id());
-            return finishCancel(session, session.byId(task.id()), output, ticket);
+            session.requestCancel(task.id());
+            return finishCancel(session, session.byId(task.id()), output);
         }
         Candidate candidate = output.candidate;
         if (candidate == null || !events.renew(lease)) {
             return null;
-        }
-        if (task.source() != null) {
-            var changes = candidate.success() ? output.memoryChanges(task.memoryStages()) : List.<Change>of();
-            boolean chatOnly = candidate.success() && output.chatOnly && !sources.taskChanged(task.id());
-            session.prepareCommit(task.id(), encode(candidate.result()), candidate.code(), candidate.message(),
-                    null, List.of(), chatOnly, changes);
-            return finishCommit(session, session.byId(task.id()), lease, ticket);
         }
         Boolean hadCurrent = null;
         boolean chatOnly = false;
@@ -783,7 +566,7 @@ public class GenerationTaskCoordinator implements VersionedAppHandlers.Generatio
             var changes = candidate.success() ? output.memoryChanges(task.memoryStages()) : List.<Change>of();
             session.prepareCommit(task.id(), encode(candidate.result()), candidate.code(), candidate.message(),
                     hadCurrent, manifest, chatOnly, changes);
-            return finishCommit(session, session.byId(task.id()), lease, ticket);
+            return finishCommit(session, session.byId(task.id()), lease);
         }
         return null;
     }
@@ -795,8 +578,7 @@ public class GenerationTaskCoordinator implements VersionedAppHandlers.Generatio
         return process;
     }
 
-    private GenerationTask finishCancel(GenerationTaskStore.Session session, GenerationTask task, GenerationOutput output,
-                                        WriteBarrier.Ticket ticket) {
+    private GenerationTask finishCancel(GenerationTaskStore.Session session, GenerationTask task, GenerationOutput output) {
         if (task.status() == Status.CANCELLED) {
             return task;
         }
@@ -805,17 +587,6 @@ public class GenerationTaskCoordinator implements VersionedAppHandlers.Generatio
             CommitResult result = withMemoryOutcome(task, cancellationResult(session, task, output), outcomes);
             session.prepareCancel(task.id(), encode(result), outcomes);
             task = session.byId(task.id());
-        }
-        if (task.source() != null && !task.sourceSettled()) {
-            var cancelled = task;
-            sources.locked(task.source(), locked -> {
-                sources.settle(cancelled.source(), cancelled.id(), locked, false, "cancelled", ticket);
-                sourceBuilds.stopUnsettled(cancelled.id());
-                session.sourceSettled(cancelled.id());
-                return null;
-            });
-        } else if (task.source() != null) {
-            sourceBuilds.stopUnsettled(task.id());
         }
         commitHistory(task, decode(task.commitPayload()));
         session.finishCancel(task.id());
@@ -910,50 +681,38 @@ public class GenerationTaskCoordinator implements VersionedAppHandlers.Generatio
     }
 
     private List<ImageAssetReservation> publishManifest(GenerationTask task) throws IOException {
-        return manifest(task, WorkspaceStagingManager.deploymentSource(task.paths().staging(), task.codeGenType()));
-    }
-
-    private List<ImageAssetReservation> manifest(GenerationTask task, Path root) throws IOException {
         var reservations = task.imageAssetReservations().stream()
                 .filter(reservation -> task.id().equals(reservation.taskId())).toList();
         if (reservations.isEmpty()) {
             return List.of();
         }
+        var root = WorkspaceStagingManager.deploymentSource(task.paths().staging(), task.codeGenType());
         var urls = reservations.stream().map(ImageAssetReservation::publicUrl).collect(Collectors.toSet());
         var referenced = PublishedImageManifest.referencedUrls(root, urls);
         return reservations.stream().filter(reservation -> referenced.contains(reservation.publicUrl())).toList();
     }
 
-    private GenerationTask finishCommit(GenerationTaskStore.Session session, GenerationTask task, Lease lease,
-                                        WriteBarrier.Ticket ticket) {
+    private GenerationTask finishCommit(GenerationTaskStore.Session session, GenerationTask task, Lease lease) {
         CommitResult result = decode(task.commitPayload());
         boolean success = result.status().equals("success");
         events.append(lease, "status", Map.of("taskId", task.id().toString(), "phase", "committing",
                 "message", "正在提交生成结果"), false);
-        if (task.source() != null && !task.sourceSettled()) {
-            task = finishVersionedSource(session, task, result, ticket);
-            result = decode(task.commitPayload());
-            success = result.status().equals("success");
-        } else if (task.source() != null) {
-            sourceBuilds.stopUnsettled(task.id());
-        } else {
-            try {
-                if (success && !task.chatOnly() && !workspace.exchange(task, session)) {
-                    Candidate failed = reject(result, "WORKSPACE_DELIVERY_FAILED", "生成目录切换失败");
-                    session.restore(task.id(), encode(failed.result()), failed.code(), failed.message());
-                    task = session.byId(task.id());
-                    result = decode(task.commitPayload());
-                    success = false;
-                }
-                if (task.phase() == GenerationTask.Phase.RESTORING) {
-                    workspace.restore(task);
-                }
-            } catch (IOException error) {
-                throw new IllegalStateException("交付目录状态等待恢复，taskId=" + task.id(), error);
+        try {
+            if (success && !task.chatOnly() && !workspace.exchange(task, session)) {
+                Candidate failed = reject(result, "WORKSPACE_DELIVERY_FAILED", "生成目录切换失败");
+                session.restore(task.id(), encode(failed.result()), failed.code(), failed.message());
+                task = session.byId(task.id());
+                result = decode(task.commitPayload());
+                success = false;
             }
-            if (success && !task.chatOnly()) {
-                publishImages(session, task, task.assetPublishManifest());
+            if (task.phase() == GenerationTask.Phase.RESTORING) {
+                workspace.restore(task);
             }
+        } catch (IOException error) {
+            throw new IllegalStateException("交付目录状态等待恢复，taskId=" + task.id(), error);
+        }
+        if (success && !task.chatOnly()) {
+            publishImages(session, task);
         }
         if (task.memoryMode() != Mode.LEGACY && !task.memorySettled()) {
             GenerationTask pending = task;
@@ -970,115 +729,8 @@ public class GenerationTaskCoordinator implements VersionedAppHandlers.Generatio
         return session.byId(task.id());
     }
 
-    private GenerationTask finishVersionedSource(GenerationTaskStore.Session session, GenerationTask task,
-                                                  CommitResult result, WriteBarrier.Ticket ticket) {
-        return sources.locked(task.source(), locked -> {
-            boolean success = result.status().equals("success");
-            String head = sources.settle(task.source(), task.id(), locked, task.chatOnly(), result.status(), ticket);
-            UUID buildId = success && !task.chatOnly() ? resultBuildId(result) : null;
-            if (success && !task.chatOnly() && sourceBuilds.validatedCurrent(task.id(), buildId, head) == null) {
-                Candidate failed = reject(result, "INVALID_ARTIFACT", "没有通过校验的当前源码构建产物");
-                session.rejectVersioned(task.id(), encode(failed.result()), failed.code(), failed.message());
-                buildId = null;
-            }
-            String materialFailure = sourceBuilds.finish(task.source(), task.id(), buildId,
-                    (root, history) -> publishVersionedImages(session, task, root, history), ticket);
-            if (materialFailure != null) {
-                Candidate failed = reject(result, materialFailure, "构建引用的图片未授权或暂不可用，已保留原有预览");
-                session.rejectVersioned(task.id(), encode(failed.result()), failed.code(), failed.message());
-            } else if (buildId != null) {
-                var build = ((ObjectNode) result.buildResult()).deepCopy();
-                var ready = sourceBuilds.validatedCurrent(task.id(), buildId, head);
-                ready.fields().forEachRemaining(entry -> build.set(entry.getKey(), entry.getValue()));
-                session.updateVersionedResult(task.id(), encode(new CommitResult(result.taskId(), result.status(),
-                        result.content(), build, result.processRecord())));
-            }
-            session.sourceSettled(task.id());
-            return session.byId(task.id());
-        });
-    }
-
-    private static UUID resultBuildId(CommitResult result) {
-        if (!(result.buildResult() instanceof ObjectNode build) || !build.path("success").asBoolean()) {
-            return null;
-        }
-        try {
-            return UUID.fromString(build.path("buildId").asText());
-        } catch (IllegalArgumentException invalid) {
-            return null;
-        }
-    }
-
-    private void publishVersionedImages(GenerationTaskStore.Session session, GenerationTask task, Path root,
-                                        boolean history) {
-        Set<String> known = session.versionedImageUrls(task);
-        String prefix = publicImageUrl(PUBLIC_IMAGE_PREFIX);
-        URI platform = prefix == null ? null : imageUri(prefix);
-        Set<String> referenced;
-        try {
-            referenced = PublishedImageManifest.referencedUrls(root, url -> known.contains(url)
-                    || prefix != null && url.startsWith(prefix) || platformImageUrl(platform, url));
-        } catch (IOException error) {
-            log.warn("交付图片引用核对失败，taskId={}", task.id(), error);
-            throw new MaterialRejected("IMAGE_ASSET_CHECK_FAILED");
-        }
-        if (referenced.isEmpty()) {
-            return;
-        }
-        session.withinTransaction(() -> {
-            var images = new ArrayList<GenerationTaskStore.Session.VersionedImage>();
-            for (String url : referenced.stream().sorted().toList()) {
-                var image = session.versionedImage(task, url);
-                if (image == null || !image.published() && !url.equals(publicImageUrl(image.asset().objectKey()))) {
-                    throw new MaterialRejected("IMAGE_ASSET_NOT_AUTHORIZED");
-                }
-                images.add(image);
-            }
-            // 所有真实引用先通过授权核对，再复制尚未公开的素材。
-            if (!history) {
-                session.versionedImageManifest(task.id(), images.stream()
-                        .map(GenerationTaskStore.Session.VersionedImage::asset).toList());
-            }
-            for (var image : images) {
-                if (!image.published()) {
-                    try {
-                        cos.copyToPublic(image.privateKey(), image.asset().objectKey());
-                    } catch (BusinessException error) {
-                        throw new MaterialRejected("IMAGE_ASSET_COPY_FAILED");
-                    }
-                    session.imagePublished(image.asset().imageId());
-                }
-            }
-        });
-    }
-
-    private String publicImageUrl(String key) {
-        try {
-            return cos.publicUrl(key);
-        } catch (BusinessException unavailable) {
-            return null;
-        }
-    }
-
-    private static URI imageUri(String url) {
-        try {
-            return URI.create(url);
-        } catch (IllegalArgumentException invalid) {
-            return null;
-        }
-    }
-
-    private static boolean platformImageUrl(URI platform, String url) {
-        if (platform == null || platform.getHost() == null) {
-            return false;
-        }
-        URI candidate = imageUri(url);
-        return candidate != null && platform.getHost().equalsIgnoreCase(candidate.getHost())
-                && candidate.getPath() != null && candidate.normalize().getPath().startsWith(platform.getPath());
-    }
-
-    private void publishImages(GenerationTaskStore.Session session, GenerationTask task, List<ImageAssetReservation> manifest) {
-        for (var asset : manifest) {
+    private void publishImages(GenerationTaskStore.Session session, GenerationTask task) {
+        for (var asset : task.assetPublishManifest()) {
             var image = session.boundImage(task, asset.imageId());
             if (!task.id().equals(asset.taskId()) || !asset.objectKey().equals(image.publicObjectKey())
                     || !asset.publicUrl().equals(image.publicUrl())) {
@@ -1108,11 +760,7 @@ public class GenerationTaskCoordinator implements VersionedAppHandlers.Generatio
     private void clean(GenerationTask task) {
         store.withTaskWorkspace(task.id(), false, session -> {
             try {
-                if (task.source() == null) {
-                    workspace.clean(task);
-                } else {
-                    sourceBuilds.clean(task.id());
-                }
+                workspace.clean(task);
                 session.cleaned(task.id());
                 return true;
             } catch (IOException error) {
@@ -1207,12 +855,7 @@ public class GenerationTaskCoordinator implements VersionedAppHandlers.Generatio
                              @JsonInclude(JsonInclude.Include.NON_NULL) String code) {
     }
 
-    public record Summary(UUID taskId, String appId, String status, boolean resultCommitted, boolean streamAvailable,
-                          @JsonInclude(JsonInclude.Include.NON_NULL) String sourceBlock,
-                          @JsonInclude(JsonInclude.Include.NON_NULL) JsonNode historyPreview) {
-        public Summary(UUID taskId, String appId, String status, boolean resultCommitted, boolean streamAvailable) {
-            this(taskId, appId, status, resultCommitted, streamAvailable, null, null);
-        }
+    public record Summary(UUID taskId, String appId, String status, boolean resultCommitted, boolean streamAvailable) {
     }
 
     @JsonInclude(JsonInclude.Include.NON_NULL)
@@ -1223,12 +866,6 @@ public class GenerationTaskCoordinator implements VersionedAppHandlers.Generatio
     }
 
     private record Attempt(GenerationTask task, Lease lease, Instant startedAt, Snapshot memory) {
-    }
-
-    private record SourceResponse(JsonNode result, PythonAgentClient.SourceBuildRequest launch) {
-        SourceResponse(VersionedBuilds.Response response) {
-            this(response.result(), response.launch());
-        }
     }
 
     private record Candidate(CommitResult result, String code, String message) {
@@ -1242,7 +879,6 @@ public class GenerationTaskCoordinator implements VersionedAppHandlers.Generatio
         private final Lease lease;
         private final ProcessSnapshot process;
         private final Snapshot memory;
-        private final boolean versioned;
         private final StringBuilder content = new StringBuilder();
         private Candidate candidate;
         private CommitResult cancelled;
@@ -1255,7 +891,6 @@ public class GenerationTaskCoordinator implements VersionedAppHandlers.Generatio
             this.lease = attempt.lease();
             this.process = new ProcessSnapshot(attempt.startedAt());
             this.memory = attempt.memory();
-            this.versioned = attempt.task().source() != null;
         }
 
         void accept(PythonAgentClient.GenerationEvent event) {
@@ -1280,11 +915,6 @@ public class GenerationTaskCoordinator implements VersionedAppHandlers.Generatio
                     status(phase, data, "itemId", "attempt", "label", "status", "summary", "message", "buildResult");
                 }
                 case "memory-staged" -> stageMemory(data);
-                case "history_preview" -> {
-                    if (versioned) {
-                        historyPreview(data);
-                    }
-                }
                 case "cancelled" -> {
                     JsonNode authoritative = data.get("processRecord");
                     JsonNode cancelledProcess = authoritative instanceof ObjectNode record
@@ -1297,7 +927,7 @@ public class GenerationTaskCoordinator implements VersionedAppHandlers.Generatio
                     build = build.isObject() ? build : null;
                     String full = data.path("content").asText(content.toString());
                     boolean success = event.type().equals("completed");
-                    chatOnly = success && (versioned || memory != null) && data.path("chatOnly").isBoolean()
+                    chatOnly = success && memory != null && data.path("chatOnly").isBoolean()
                             && data.path("chatOnly").booleanValue();
                     if (success && memory != null && memory.mode() == Mode.ENABLED) {
                         memoryChanges = data.get("memoryChanges");
@@ -1313,21 +943,6 @@ public class GenerationTaskCoordinator implements VersionedAppHandlers.Generatio
                                     data.path("message").asText("生成失败"));
                 }
                 default -> log.debug("忽略未知 Python 事件，taskId={} type={}", id, event.type());
-            }
-        }
-
-        private void historyPreview(JsonNode data) {
-            UUID buildId;
-            try {
-                buildId = UUID.fromString(data.path("buildId").asText());
-            } catch (IllegalArgumentException invalid) {
-                return;
-            }
-            JsonNode saved = sourceBuilds.historyPreview(id, buildId);
-            if (saved != null) {
-                ObjectNode payload = mapper.createObjectNode().put("taskId", id.toString());
-                copyFields(saved, payload, "buildId", "artifactId", "commitId", "previewUrl", "expiresAt");
-                emit("history_preview", payload);
             }
         }
 

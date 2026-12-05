@@ -10,7 +10,7 @@ from anyio import CancelScope, create_task_group
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import (
-    AfterValidator, BaseModel, ConfigDict, Field, JsonValue, SecretStr, StringConstraints, field_validator, model_validator,
+    AfterValidator, BaseModel, ConfigDict, JsonValue, SecretStr, StringConstraints, field_validator, model_validator,
 )
 from starlette.types import Receive, Scope, Send
 
@@ -63,19 +63,6 @@ class GenerationBody(BaseModel):
     @classmethod
     def validate_message_encoding(cls, value: str) -> str:
         return pg_text(value)
-
-
-class VersionedGenerationBody(GenerationBody):
-    executionToken: SecretStr
-    workspaceGeneration: int = Field(strict=True, gt=0, le=MAX_BIGINT)
-    sourceContext: Annotated[dict[str, JsonValue], AfterValidator(pg_json)] | None = None
-
-    @field_validator("sourceContext")
-    @classmethod
-    def limit_source_context(cls, value: dict | None) -> dict | None:
-        if value is not None and len(json.dumps(value, ensure_ascii=False)) > 12_000:
-            raise ValueError("源码状态摘要超出限制")
-        return value
 
 
 class CommitBody(BaseModel):
@@ -172,8 +159,6 @@ class _RunResponse(StreamingResponse):
         )
         return GenerationRun(
             app_id, body.taskId, body.codeGenType, user_message, body.attachments, self.token, memory=body.memory,
-            workspace_generation=body.workspaceGeneration if isinstance(body, VersionedGenerationBody) else None,
-            source_context=body.sourceContext if isinstance(body, VersionedGenerationBody) else None,
         )
 
     async def _stream(self) -> AsyncIterator[str]:
@@ -245,9 +230,7 @@ class _RunResponse(StreamingResponse):
 
 
 @router.post("/generation/runs")
-async def run_generation(
-    body: VersionedGenerationBody | GenerationBody, request: Request, history: HistoryDependency,
-) -> StreamingResponse:
+async def run_generation(body: GenerationBody, request: Request, history: HistoryDependency) -> StreamingResponse:
     if body.executionToken is None:
         raise HTTPException(status_code=422, detail="生成任务需要执行授权")
     state = request.app.state

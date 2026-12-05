@@ -11,8 +11,7 @@ from app.agent.execution_authorizer import ExecutionAuthorizer
 from app.agent.responses import ResponsesModel
 from app.agent.run_registry import RunRegistry
 from app.agent.runner import GenerationRunner
-from app.api import internal_builds, internal_generation, internal_history, internal_routing
-from app.builder.fixed_build import FixedBuilds
+from app.api import internal_generation, internal_history, internal_routing
 from app.config import Settings
 from app.db.connection import create_engine
 from app.db.history_repository import HistoryRepository
@@ -23,7 +22,6 @@ from app.routing.type_router import TypeRouter
 from app.tools.external_tools import ExternalTools
 from app.tools.image_publisher import ImageAttachmentClient
 from app.tools.sensitive_urls import SensitiveURLs
-from app.tools.source_client import SourceClient
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -34,8 +32,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         model = build_responses_model(config)
         application.state.type_router = TypeRouter(model)
         application.state.runs = RunRegistry()
-        source_client = SourceClient(config)
-        application.state.source_builds = FixedBuilds(config, source_client)
         application.state.execution_authorizer = ExecutionAuthorizer(config)
         application.state.generation = GenerationRunner(
             ResponsesModel(model),
@@ -45,7 +41,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             max_tool_calls=config.max_tool_calls,
             private_image_bucket=config.cos_private_client_bucket,
             image_client=ImageAttachmentClient(config),
-            source_client=source_client,
         )
         engine = create_engine(config.postgres_url)
         try:
@@ -62,14 +57,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 )
                 yield
         finally:
-            await application.state.source_builds.close()
             await engine.dispose()
 
     application = FastAPI(title="Paimeng Agent Service", lifespan=lifespan)
     application.include_router(internal_history.router)
     application.include_router(internal_routing.router)
     application.include_router(internal_generation.router)
-    application.include_router(internal_builds.router)
 
     @application.exception_handler(RequestValidationError)
     async def invalid_request(_request, _exc) -> JSONResponse:

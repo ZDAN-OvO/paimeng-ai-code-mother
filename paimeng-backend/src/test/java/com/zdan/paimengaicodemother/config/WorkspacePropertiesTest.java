@@ -34,7 +34,6 @@ class WorkspacePropertiesTest {
             assertEquals(expectedRoot.resolve("code_staging"), workspace.getCodeStagingRootDir());
             assertEquals(expectedRoot.resolve("code_deploy"), workspace.getCodeDeployRootDir());
             assertEquals(expectedRoot.resolve("screenshots"), workspace.getScreenshotRootDir());
-            assertEquals(expectedRoot.resolve("source"), workspace.getSourceRootDir());
         }
     }
 
@@ -50,8 +49,7 @@ class WorkspacePropertiesTest {
         environment.getPropertySources().addLast(new MapPropertySource("application-local.yml", Map.of(
                 "paimeng.workspace.root", tempDir.resolve("local").toString(),
                 "paimeng.workspace.code-output-root-dir", "unused/../output",
-                "paimeng.workspace.screenshot-root-dir", screenshotRoot.toString(),
-                "paimeng.workspace.source-root-dir", "unused/../source-volume"
+                "paimeng.workspace.screenshot-root-dir", screenshotRoot.toString()
         )));
 
         WorkspaceProperties workspace = Binder.get(environment).bind("paimeng.workspace", WorkspaceProperties.class).get();
@@ -61,7 +59,6 @@ class WorkspacePropertiesTest {
         assertEquals(root.resolve("code_staging"), workspace.getCodeStagingRootDir());
         assertEquals(root.resolve("code_deploy"), workspace.getCodeDeployRootDir());
         assertEquals(screenshotRoot, workspace.getScreenshotRootDir());
-        assertEquals(root.resolve("source-volume"), workspace.getSourceRootDir());
     }
 
     @Test

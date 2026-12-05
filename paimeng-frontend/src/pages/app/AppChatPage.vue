@@ -73,12 +73,7 @@
                 </button></a-menu-item
               >
               <a-menu-item v-if="isOwner" key="redeploy"
-                ><button
-                  class="deploy-menu-action"
-                  type="button"
-                  :disabled="!canDeploy"
-                  @click="deployApp"
-                >
+                ><button class="deploy-menu-action" type="button" @click="deployApp">
                   重新部署
                 </button></a-menu-item
               >
@@ -90,7 +85,7 @@
           type="button"
           class="deploy-control"
           :class="{ 'deploy-status': deploying }"
-          :disabled="!canDeploy"
+          :disabled="!isOwner || !previewUrl || deploying"
           :aria-busy="deploying"
           @click="deployApp"
         >
@@ -189,30 +184,9 @@
       <section v-if="appInfo" id="workspace-chat" class="chat-section" aria-labelledby="chat-title">
         <div class="panel-heading chat-heading">
           <h2 id="chat-title">对话</h2>
-          <span class="preview-status" role="status">{{ previewStatus }}</span>
-        </div>
-        <div v-if="isOwner && (versionedApp || sourceStatusError)" class="workspace-version-summary">
-          <template v-if="versionedApp && sourceStatus">
-            <span :title="sourceStatus.draftCommitId || undefined">
-              草稿 {{ sourceStatus.draftCommitId?.slice(0, 12) || '尚未保存' }}
-              <template v-if="sourceStatus.draftDirty"> · 有未提交改动</template>
-            </span>
-            <span :title="publishedVersion?.commitId">
-              上线 {{ publishedVersion?.commitId.slice(0, 12) || (deployUrl ? '原发布站点' : '尚未发布') }}
-            </span>
-          </template>
-          <template v-if="sourceStatusError">
-            <span role="status">版本状态暂时无法加载。</span>
-            <button class="creation-chip" type="button" @click="retrySourceStatus">重试</button>
-          </template>
-          <button
-            v-if="latestHistoryPreview && !alternatePreview"
-            class="creation-chip"
-            type="button"
-            @click="openLatestHistoryPreview"
-          >
-            查看上次历史预览
-          </button>
+          <span class="preview-status">{{
+            !isOwner ? '只读' : previewUrl ? '预览已就绪' : '等待预览'
+          }}</span>
         </div>
         <div ref="messagesContainer" class="messages-container">
           <div v-if="hasMoreHistory" class="history-control">
@@ -231,18 +205,12 @@
             @update:process-open="setProcessOpen"
           />
           <div
-            v-if="
-              (previewUrl || versionedApp) &&
-              isOwner &&
-              !isChatBusy &&
-              messages.length &&
-              !latestMessage?.error
-            "
+            v-if="previewUrl && isOwner && !isChatBusy && messages.length && !latestMessage?.error"
             class="followups"
           >
-            <div v-if="!versionedApp" class="preview-status"><CheckOutlined /> 预览已就绪</div>
+            <div class="preview-status"><CheckOutlined /> 预览已就绪</div>
             <button
-              v-for="suggestion in workspaceSuggestions"
+              v-for="suggestion in suggestions"
               :key="suggestion"
               type="button"
               class="creation-chip"
@@ -431,7 +399,7 @@
               </div>
               <div class="preview-actions">
                 <button
-                  v-if="canEditPreview"
+                  v-if="isOwner && previewUrl"
                   type="button"
                   class="quiet-control edit-control"
                   :aria-label="editLabel"
@@ -483,29 +451,12 @@
                 </button>
               </div>
             </div>
-            <div v-if="selectedArtifact" class="workspace-version-summary preview-version">
-              <span :title="selectedArtifact.commitId">
-                {{ previewVersionLabel }} · {{ selectedArtifact.commitId.slice(0, 12) }}
-              </span>
-              <button
-                v-if="alternatePreview"
-                class="creation-chip"
-                type="button"
-                @click="returnToCurrentPreview"
-              >
-                返回当前预览
-              </button>
-            </div>
-            <div v-else-if="migratedPreviewUrl" class="workspace-version-summary preview-version">
-              <span>迁入预览 · 只读</span>
-            </div>
           </template>
           <iframe
             :key="previewKey"
             ref="previewFrame"
             :src="previewUrl"
             title="网站预览"
-            referrerpolicy="no-referrer"
             @load="onIframeLoad"
           />
         </WorkspacePreview>
@@ -518,15 +469,6 @@
       :show-actions="isOwner"
       @edit="editApp"
       @delete="deleteApp"
-    />
-
-    <DeployConfirmationModal
-      v-if="deployConfirmation"
-      :confirmation="deployConfirmation"
-      @close="closeDeployConfirmation"
-      @reopen="reopenConfirmationPreview"
-      @retry="requestDeployConfirmation"
-      @publish="publishConfirmedDeployment"
     />
 
     <div v-if="showDeployNotice" class="deployment-notice">
@@ -560,7 +502,6 @@ import {
   deleteApp as deleteAppApi,
 } from '@/api/appController'
 import { listAppChatHistory } from '@/api/chatHistoryController'
-import { getAppSourceStatus } from '@/api/appSourceController'
 import {
   buildTaskEventsUrl,
   cancelChatTask,
@@ -571,7 +512,6 @@ import { CodeGenTypeEnum, formatCodeGenType } from '@/utils/codeGenTypes'
 import request from '@/request'
 
 import AppDetailModal from '@/components/AppDetailModal.vue'
-import DeployConfirmationModal from '@/components/DeployConfirmationModal.vue'
 import ChatHistoryMessages, { type ChatHistoryMessage } from '@/components/ChatHistoryMessages.vue'
 import ImageAttachmentStrip from '@/components/ImageAttachmentStrip.vue'
 import WorkspacePreview from '@/components/WorkspacePreview.vue'
@@ -588,19 +528,8 @@ import {
   getProcessMessageContent,
   sameProcessRecord,
 } from '@/utils/processFold'
-import {
-  getDeployBaseUrl,
-  getDeployUrl,
-  getLegacyDeliveryPreviewUrl,
-  getStaticPreviewUrl,
-  getVersionedPreviewUrl,
-} from '@/config/env'
+import { getDeployBaseUrl, getDeployUrl, getStaticPreviewUrl } from '@/config/env'
 import { VisualEditor, type ElementInfo } from '@/utils/visualEditor'
-import {
-  useVersionedDeployment,
-  type AlternatePreview,
-  type ArtifactPreview,
-} from '@/composables/useVersionedDeployment'
 
 import {
   CloudUploadOutlined,
@@ -813,70 +742,13 @@ async function loadMoreProjects() {
 
 // 预览相关
 let previewRequest = 0
-let activeTaskRequest = 0
-let historyPreviewRevision = 0
-const seenHistoryBuilds = new Set<string>()
-const legacyPreviewUrl = ref('')
-const sourceStatus = shallowRef<API.AppSourceStatus>()
-const sourceStatusError = ref(false)
-const versionedApp = computed(
-  () => sourceStatus.value?.versioned ?? (appInfo.value?.sourceVersioned === true),
-)
-const currentArtifact = computed(() => {
-  const item = sourceStatus.value?.delivery?.preview
-  return item ? readArtifactPreview(item, item.url) : undefined
-})
-const latestHistoryPreview = shallowRef<AlternatePreview>()
-const alternatePreview = shallowRef<AlternatePreview>()
-const selectedArtifact = computed(() => alternatePreview.value?.target ?? currentArtifact.value)
-const migratedPreviewUrl = computed(() => {
-  const status = sourceStatus.value
-  const legacy = status?.delivery?.legacyPreview
-  if (!isOwner.value || !status?.versioned || status.delivery?.preview || !legacy) return ''
-  if (!legacy.expiresAt || !previewAvailable(legacy)) return ''
-  return getLegacyDeliveryPreviewUrl(legacy.url, status.appId)
-})
-const previewUrl = computed(() =>
-  versionedApp.value
-    ? selectedArtifact.value?.url ?? migratedPreviewUrl.value
-    : legacyPreviewUrl.value,
-)
-const previewVersionLabel = computed(() => {
-  if (alternatePreview.value?.kind === 'history') return '历史预览 · 只读'
-  if (alternatePreview.value) return '原确认版本 · 只读'
-  return sourceStatus.value?.delivery?.preview?.stale || latestBuildFailed.value
-    ? '沿用旧预览'
-    : '当前预览'
-})
-const latestBuildFailed = computed(() => sourceStatus.value?.latestBuild?.status === 'failed')
-const previewStatus = computed(() => {
-  if (!isOwner.value) return '只读'
-  if (alternatePreview.value) return previewVersionLabel.value
-  if (latestBuildFailed.value) {
-    return currentArtifact.value || migratedPreviewUrl.value
-      ? '最近构建失败，沿用旧预览'
-      : '最近构建失败，暂无可用预览'
-  }
-  if (migratedPreviewUrl.value) return '迁入预览 · 只读'
-  if (sourceStatus.value?.delivery?.preview?.stale && currentArtifact.value) return '沿用旧预览'
-  if (versionedApp.value && sourceStatus.value?.delivery?.preview && !previewUrl.value) {
-    return '预览地址不可用'
-  }
-  return previewUrl.value ? '预览已就绪' : '等待预览'
-})
-const workspaceSuggestions = computed(() =>
-  versionedApp.value
-    ? [...(currentArtifact.value ? suggestions : []), '查看源码版本历史']
-    : suggestions,
-)
+const previewUrl = ref('')
 const previewFrame = shallowRef<HTMLIFrameElement | null>(null)
 const previewKey = ref(0)
 const previewAddress = computed(() => {
   if (!previewUrl.value) return ''
   const url = new URL(previewUrl.value, window.location.origin)
-  return selectedArtifact.value || previewUrl.value !== migratedPreviewUrl.value
-    ? url.host + url.pathname
-    : url.host
+  return url.host + url.pathname
 })
 const phonePreview = ref(false)
 const projectsOpen = ref(true)
@@ -935,22 +807,6 @@ const workspaceColumns = computed(() => ({
 // 部署相关
 const deploying = ref(false)
 const deployUrl = ref('')
-const publishedVersion = shallowRef<API.AppPublication>()
-let publicationRevision = 0
-const {
-  deployConfirmation,
-  openDeployConfirmation,
-  requestDeployConfirmation,
-  publishConfirmedDeployment,
-  closeDeployConfirmation,
-  resetDeployConfirmation,
-} = useVersionedDeployment((publication) => {
-  publicationRevision++
-  publishedVersion.value = publication
-  deployUrl.value = getPublishedVersionUrl(publication.url)
-  notifyDeploymentSucceeded()
-  if (!deployUrl.value) message.warning('已发布，但发布地址不可用')
-})
 const showDeployNotice = ref(false)
 let deployNoticeTimer: ReturnType<typeof setTimeout> | undefined
 
@@ -993,32 +849,6 @@ const isOwner = computed(() => {
 const isAdmin = computed(() => {
   return loginUserStore.loginUser.userRole === 'admin'
 })
-const canEditPreview = computed(
-  () =>
-    isOwner.value &&
-    previewVisible.value &&
-    !alternatePreview.value &&
-    (!versionedApp.value || Boolean(currentArtifact.value)),
-)
-const canDeploy = computed(
-  () =>
-    isOwner.value &&
-    !deploying.value &&
-    !deployConfirmation.value &&
-    (versionedApp.value
-      ? Boolean(selectedArtifact.value)
-      : sourceStatus.value?.versioned === false &&
-        Boolean(previewUrl.value || appInfo.value?.deployKey)),
-)
-
-watch(
-  [previewUrl, alternatePreview],
-  () => {
-    visualEditor.disconnect()
-    previewKey.value++
-  },
-  { flush: 'sync' },
-)
 
 // 应用详情相关
 const appDetailVisible = ref(false)
@@ -1179,23 +1009,10 @@ function getCurrentPage(): ChatPage | undefined {
   }
 }
 
-async function readActiveTask(page: ChatPage, timeout?: number, recoverHistoryFor?: TaskSession) {
-  const requestNumber = ++activeTaskRequest
-  const historyRevision = historyPreviewRevision
+async function readActiveTask(page: ChatPage, timeout?: number) {
   const res = await getActiveChatTask(page.appId, page.signal, timeout)
   if (res.data.code !== 0) throw new Error(res.data.message || '查询生成任务失败')
-  const task = res.data.data ?? null
-  if (
-    recoverHistoryFor &&
-    taskIsCurrent(page, recoverHistoryFor) &&
-    task?.appId === page.appId &&
-    task.historyPreview &&
-    requestNumber === activeTaskRequest &&
-    historyRevision === historyPreviewRevision
-  ) {
-    acceptHistoryPreview(page, task.historyPreview, true)
-  }
-  return task
+  return res.data.data ?? null
 }
 
 function isRunning(task: { status?: API.ChatTaskStatus }) {
@@ -1218,8 +1035,7 @@ async function fetchAppInfo(page: ChatPage, initial?: Draft) {
       return
     }
     appInfo.value = res.data.data
-    deployUrl.value =
-      !versionedApp.value && res.data.data.deployKey ? getDeployUrl(res.data.data.deployKey) : ''
+    deployUrl.value = res.data.data.deployKey ? getDeployUrl(res.data.data.deployKey) : ''
   } catch (error) {
     if (!page.signal.aborted) {
       workspaceError.value = '应用信息加载失败。'
@@ -1242,9 +1058,6 @@ async function fetchAppInfo(page: ChatPage, initial?: Draft) {
     if (page.signal.aborted) return
     const latestTask = await readActiveTask(page)
     if (page.signal.aborted) return
-    if (latestTask?.appId === page.appId && latestTask.historyPreview) {
-      acceptHistoryPreview(page, latestTask.historyPreview, isRunning(latestTask))
-    }
 
     if (latestTask?.resultCommitted && !isRunning(latestTask)) {
       await loadChatHistory(page)
@@ -1269,9 +1082,9 @@ async function fetchAppInfo(page: ChatPage, initial?: Draft) {
       }
     }
     scrollToBottom(page)
-  } catch {
+  } catch (error) {
     if (!page.signal.aborted) {
-      console.error('查询生成任务失败')
+      console.error('查询生成任务失败：', error)
       if (historyMessages.value.length === 0) await loadChatHistory(page)
       if (page.signal.aborted) return
       void restorePreview(page)
@@ -1571,9 +1384,8 @@ function connectTaskStream(page: ChatPage, task: TaskSession) {
       let payload: T
       try {
         payload = JSON.parse(event.data)
-      } catch {
-        // 解析异常可能含原始负载，其中可能有能力链接。
-        console.error('解析生成任务事件失败')
+      } catch (error) {
+        console.error('解析生成任务事件失败：', error)
         return
       }
       if (payload?.taskId !== task.id) return
@@ -1615,9 +1427,6 @@ function connectTaskStream(page: ChatPage, task: TaskSession) {
       if (title) showLiveProcess(task, title)
     }
   })
-  listen<API.SourceHistoryPreview & { taskId: string }>('history_preview', (payload) => {
-    acceptHistoryPreview(page, payload, true)
-  })
   const terminalEvents = {
     done: 'success',
     'business-error': 'failed',
@@ -1628,7 +1437,7 @@ function connectTaskStream(page: ChatPage, task: TaskSession) {
       if (payload.status === status) {
         void finishTask(page, task, {
           terminal: payload,
-          previewTaskId: status === 'success' && !payload.chatOnly ? task.id : undefined,
+          previewTaskId: status === 'success' ? task.id : undefined,
           error:
             status === 'failed'
               ? payload.message?.trim() || (payload.content?.trim() ? undefined : '生成过程中出现错误')
@@ -1662,7 +1471,7 @@ function scheduleTaskRecovery(page: ChatPage, task: TaskSession) {
 async function recoverTask(page: ChatPage, task: TaskSession) {
   if (!taskIsCurrent(page, task)) return
   try {
-    const latest = await readActiveTask(page, undefined, task)
+    const latest = await readActiveTask(page)
     if (!taskIsCurrent(page, task)) return
     const stillRunning = await applyTaskSnapshot(page, task, latest)
     if (!stillRunning || !taskIsCurrent(page, task)) return
@@ -1679,9 +1488,9 @@ async function recoverTask(page: ChatPage, task: TaskSession) {
     } else {
       scheduleTaskRecovery(page, task)
     }
-  } catch {
+  } catch (error) {
     if (taskIsCurrent(page, task)) {
-      console.error('恢复生成任务事件流失败')
+      console.error('恢复生成任务事件流失败：', error)
       scheduleTaskRecovery(page, task)
     }
   }
@@ -1758,7 +1567,7 @@ async function stopGeneration() {
 async function confirmCancellation(page: ChatPage, task: TaskSession) {
   if (!taskIsCurrent(page, task)) return
   try {
-    const latest = await readActiveTask(page, CANCEL_READ_TIMEOUT, task)
+    const latest = await readActiveTask(page, CANCEL_READ_TIMEOUT)
     if (!taskIsCurrent(page, task)) return
     const stillRunning = await applyTaskSnapshot(page, task, latest, CANCEL_READ_TIMEOUT)
     if (!stillRunning || !taskIsCurrent(page, task)) return
@@ -1797,7 +1606,7 @@ async function finishTask(
   )
   task.terminalError = error
   task.assistant.error = visibleTaskError(task.assistant.content, error)
-  if (sourceStatus.value?.versioned === false) task.assistant.buildResult = terminal?.buildResult
+  task.assistant.buildResult = terminal?.buildResult
   task.assistant.processRecord = terminal?.processRecord
   if (outcome) {
     // 旧流和仅有快照的恢复先显示本地过程，应用历史回读后换成已保存的记录。
@@ -1819,10 +1628,7 @@ async function finishTask(
   tasksAwaitingHistory.value.push(task)
   liveTask.value = undefined
   checkingTask.value = true
-  const refreshLegacyPreview = Boolean(previewTaskId) && !cancelled
-  if (sourceStatus.value?.versioned !== false || refreshLegacyPreview) {
-    void restorePreview(page, previewTaskId, refreshLegacyPreview)
-  }
+  if (previewTaskId && !cancelled) void restorePreview(page, previewTaskId)
 
   const loaded = await loadChatHistory(page, { timeout })
   if (page.signal.aborted) return
@@ -1839,103 +1645,11 @@ function makePreviewUrl(taskId?: string) {
   return url && taskId ? `${url}?${new URLSearchParams({ task: taskId })}` : url
 }
 
-function previewAvailable(preview: Pick<ArtifactPreview, 'expiresAt'>) {
-  return preview.expiresAt == null || Date.parse(preview.expiresAt) > Date.now()
-}
-
-function readArtifactPreview(item: Omit<ArtifactPreview, 'url'>, path: unknown) {
-  if (
-    typeof item.artifactId !== 'string' ||
-    !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(item.artifactId) ||
-    typeof item.commitId !== 'string' ||
-    !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(item.commitId) ||
-    !previewAvailable(item)
-  ) {
-    return
-  }
-  const url = getVersionedPreviewUrl(path)
-  if (url) return { artifactId: item.artifactId, commitId: item.commitId, url, expiresAt: item.expiresAt }
-}
-
-function acceptHistoryPreview(page: ChatPage, item: API.SourceHistoryPreview, show: boolean) {
-  if (
-    page.signal.aborted ||
-    page.appId !== appId.value ||
-    !isOwner.value ||
-    sourceStatus.value?.versioned === false ||
-    typeof item.buildId !== 'string' ||
-    !item.buildId ||
-    seenHistoryBuilds.has(item.buildId)
-  ) {
-    return
-  }
-  const target = readArtifactPreview(item, item.previewUrl)
-  if (!target) return
-  seenHistoryBuilds.add(item.buildId)
-  historyPreviewRevision++
-  latestHistoryPreview.value = { kind: 'history', target }
-  if (show) openLatestHistoryPreview()
-}
-
-function openLatestHistoryPreview() {
-  if (!versionedApp.value || !latestHistoryPreview.value) return
-  if (!previewAvailable(latestHistoryPreview.value.target)) {
-    latestHistoryPreview.value = undefined
-    message.warning('历史预览已过期，可通过对话重新构建该版本。')
-    return
-  }
-  alternatePreview.value = latestHistoryPreview.value
-  previewOpen.value = true
-}
-
-function returnToCurrentPreview() {
-  alternatePreview.value = undefined
-  retrySourceStatus()
-}
-
-function retrySourceStatus() {
-  const page = getCurrentPage()
-  if (page && isOwner.value) void restorePreview(page)
-}
-
-async function restorePreview(page: ChatPage, taskId?: string, allowLegacy = true) {
-  if (page.signal.aborted) return
-  const requestId = ++previewRequest
-  const publicationAtRead = publicationRevision
-  const isCurrent = () => !page.signal.aborted && requestId === previewRequest
-  if (isOwner.value && sourceStatus.value?.versioned !== false) {
-    try {
-      const res = await getAppSourceStatus(page.appId, page.signal)
-      if (!isCurrent()) return
-      const status = res.data.data
-      if (
-        res.data.code !== 0 ||
-        status?.appId !== page.appId ||
-        typeof status.versioned !== 'boolean' ||
-        (versionedApp.value && !status.versioned)
-      ) {
-        throw new Error('应用版本状态无效')
-      }
-      sourceStatus.value = status
-      sourceStatusError.value = false
-      if (status.versioned) {
-        if (publicationAtRead === publicationRevision) {
-          const publication = status.delivery?.publication
-          publishedVersion.value = publication?.status === 'PUBLISHED' ? publication : undefined
-          deployUrl.value = getPublishedVersionUrl(
-            publishedVersion.value ? publishedVersion.value.url : status.delivery?.legacyPublicationUrl,
-          )
-        }
-        return
-      }
-    } catch {
-      if (isCurrent()) sourceStatusError.value = true
-      return
-    }
-  }
-  if (!allowLegacy || versionedApp.value || (legacyPreviewUrl.value && !taskId)) return
+async function restorePreview(page: ChatPage, taskId?: string) {
+  if (page.signal.aborted || (previewUrl.value && !taskId)) return
   const url = makePreviewUrl(taskId)
-  if (!url || url === legacyPreviewUrl.value) return
+  if (!url || url === previewUrl.value) return
+  const requestId = ++previewRequest
   try {
     const response = await fetch(url, {
       credentials: 'omit',
@@ -1944,8 +1658,10 @@ async function restorePreview(page: ChatPage, taskId?: string, allowLegacy = tru
     })
     void response.body?.cancel().catch(() => {})
     const isHtml = response.headers.get('content-type')?.startsWith('text/html')
-    if (response.ok && isHtml && isCurrent()) {
-      legacyPreviewUrl.value = url
+    if (response.ok && isHtml && !page.signal.aborted && requestId === previewRequest) {
+      visualEditor.disconnect()
+      previewUrl.value = url
+      previewKey.value++
       scrollToBottom(page)
     }
   } catch {
@@ -1953,13 +1669,7 @@ async function restorePreview(page: ChatPage, taskId?: string, allowLegacy = tru
   }
 }
 
-async function refreshPreview() {
-  const page = getCurrentPage()
-  if (page && !selectedArtifact.value && sourceStatus.value?.delivery?.legacyPreview) {
-    const previousUrl = previewUrl.value
-    await restorePreview(page)
-    if (page.signal.aborted || previousUrl !== previewUrl.value) return
-  }
+function refreshPreview() {
   visualEditor.disconnect()
   previewKey.value++
 }
@@ -2084,23 +1794,14 @@ const downloadCode = async () => {
 // 部署应用
 const deployApp = async () => {
   const page = getCurrentPage()
-  if (!page || !canDeploy.value) return
+  if (!page || !isOwner.value || deploying.value) return
+  if (!previewUrl.value && !appInfo.value?.deployKey) return
   if (!getDeployBaseUrl()) {
     message.error('发布地址配置无效，请联系管理员')
     return
   }
 
   dismissDeployNotice()
-  if (versionedApp.value) {
-    const target = selectedArtifact.value
-    if (!target) return
-    if (!previewAvailable(target)) {
-      message.warning('该预览已过期，请重新获取预览后部署。')
-      return
-    }
-    await openDeployConfirmation(page, target, alternatePreview.value)
-    return
-  }
   deploying.value = true
   try {
     const res = await deployAppApi(
@@ -2113,7 +1814,8 @@ const deployApp = async () => {
     const key = new URL(res.data.data).pathname.split('/').filter(Boolean).pop()
     if (!key || !/^[A-Za-z0-9_-]+$/.test(key)) throw new Error('服务器未返回有效的发布地址')
     deployUrl.value = getDeployUrl(key)
-    notifyDeploymentSucceeded()
+    showDeployNotice.value = true
+    deployNoticeTimer = setTimeout(dismissDeployNotice, 5000)
   } catch (error) {
     if (!page.signal.aborted) {
       message.error('部署失败：' + (error instanceof Error ? error.message : '请重试'))
@@ -2121,38 +1823,6 @@ const deployApp = async () => {
   } finally {
     if (!page.signal.aborted) deploying.value = false
   }
-}
-
-function getPublishedVersionUrl(url?: string | null) {
-  if (!url) return ''
-  try {
-    const published = new URL(url)
-    const key = /^\/([A-Za-z0-9_-]+)\/$/.exec(published.pathname)?.[1]
-    if (!key || !['http:', 'https:'].includes(published.protocol) || /[@?#]/.test(url)) return ''
-    return getDeployUrl(key)
-  } catch {
-    return ''
-  }
-}
-
-function reopenConfirmationPreview() {
-  const dialog = deployConfirmation.value
-  if (dialog?.phase !== 'expired') return
-  if (!previewAvailable(dialog.target)) {
-    message.warning('原预览已过期，可通过对话重新构建该版本。')
-    return
-  }
-  alternatePreview.value =
-    currentArtifact.value?.artifactId === dialog.target.artifactId
-      ? undefined
-      : (dialog.alternate ?? { target: dialog.target, kind: 'previous' })
-  previewOpen.value = true
-  resetDeployConfirmation()
-}
-
-function notifyDeploymentSucceeded() {
-  showDeployNotice.value = true
-  deployNoticeTimer = setTimeout(dismissDeployNotice, 5000)
 }
 
 function dismissDeployNotice() {
@@ -2179,14 +1849,7 @@ const openInNewTab = () => {
 
 const onIframeLoad = (event: Event) => {
   const iframe = previewFrame.value
-  if (
-    canEditPreview.value &&
-    iframe &&
-    event.currentTarget === iframe &&
-    iframe.src === previewUrl.value
-  ) {
-    visualEditor.onIframeLoad(iframe)
-  }
+  if (isOwner.value && iframe && event.currentTarget === iframe) visualEditor.onIframeLoad(iframe)
 }
 
 // 编辑应用
@@ -2226,7 +1889,7 @@ const deleteApp = async () => {
 }
 
 const toggleEditMode = () => {
-  if (!canEditPreview.value) return
+  if (!isOwner.value || !previewVisible.value) return
   if (!visualEditor.toggleEditMode()) {
     message.warning('预览尚未连接，暂时无法编辑')
   }
@@ -2245,7 +1908,7 @@ const getInputPlaceholder = () => {
 }
 
 function onPreviewMessage(event: MessageEvent) {
-  if (canEditPreview.value) visualEditor.handleIframeMessage(event)
+  visualEditor.handleIframeMessage(event)
 }
 
 watch(
@@ -2325,17 +1988,10 @@ watch(
     workspaceRetryable.value = false
     visualEditor.disconnect()
     draftRevision = saved?.revision ?? 0
-    legacyPreviewUrl.value = ''
-    sourceStatus.value = undefined
-    sourceStatusError.value = false
-    seenHistoryBuilds.clear()
-    latestHistoryPreview.value = undefined
-    alternatePreview.value = undefined
+    previewUrl.value = ''
     previewOpen.value = saved?.previewOpen ?? true
     deployUrl.value = ''
-    publishedVersion.value = undefined
     deploying.value = false
-    resetDeployConfirmation()
     downloading.value = false
     appDetailVisible.value = false
     dismissDeployNotice()
@@ -2368,7 +2024,6 @@ onUnmounted(() => {
   closeTaskStream()
   clearCancellation()
   visualEditor.disconnect()
-  resetDeployConfirmation()
   workspaceObserver?.disconnect()
   dismissDeployNotice()
   window.removeEventListener('message', onPreviewMessage)

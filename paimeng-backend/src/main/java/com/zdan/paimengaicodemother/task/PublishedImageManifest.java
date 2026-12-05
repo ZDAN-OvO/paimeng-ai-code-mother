@@ -36,9 +36,8 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
-import java.util.function.Predicate;
 
-/** 从实际交付目录提取可证明被页面引用的图片链接。 */
+/** 从实际交付目录提取当前任务预留的图片链接。 */
 public final class PublishedImageManifest {
     private static final Set<String> IMAGE_PROPERTIES = Set.of(
             "background", "background-image", "border-image", "border-image-source", "content", "cursor",
@@ -49,55 +48,44 @@ public final class PublishedImageManifest {
     private static final Config SCRIPT_CONFIG = ParserRunner.createConfig(Config.LanguageMode.ES_NEXT,
             Config.JsDocParsing.TYPES_ONLY, Config.RunMode.STOP_AFTER_ERROR, Set.of(), false, Config.StrictMode.SLOPPY);
 
-    private final Set<String> candidates;
-    private final Predicate<String> matches;
+    private final Set<String> reserved;
     private final Set<String> referenced = new LinkedHashSet<>();
 
-    private PublishedImageManifest(Set<String> candidates, Predicate<String> matches) {
-        this.candidates = candidates;
-        this.matches = matches;
+    private PublishedImageManifest(Set<String> reserved) {
+        this.reserved = reserved;
     }
 
     public static Set<String> referencedUrls(Path root, Set<String> reservedUrls) throws IOException {
-        return reservedUrls.isEmpty() ? Set.of()
-                : new PublishedImageManifest(reservedUrls, reservedUrls::contains).collect(root);
-    }
-
-    public static Set<String> referencedUrls(Path root, Predicate<String> matches) throws IOException {
-        return new PublishedImageManifest(null, matches).collect(root);
-    }
-
-    private Set<String> collect(Path root) throws IOException {
+        if (reservedUrls.isEmpty()) {
+            return Set.of();
+        }
+        var manifest = new PublishedImageManifest(reservedUrls);
         Set<Path> scripts = new LinkedHashSet<>();
         try (var paths = Files.walk(root)) {
             var files = paths.iterator();
-            while (files.hasNext() && !complete()) {
+            while (files.hasNext() && !manifest.referenced.containsAll(reservedUrls)) {
                 Path file = files.next();
                 if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) {
                     continue;
                 }
                 String name = file.getFileName().toString().toLowerCase(Locale.ROOT);
                 if (name.endsWith(".html") || name.endsWith(".htm")) {
-                    html(Files.readString(file));
+                    manifest.html(Files.readString(file));
                 } else if (name.endsWith(".css")) {
-                    stylesheet(Files.readString(file));
+                    manifest.stylesheet(Files.readString(file));
                 } else if (name.endsWith(".js") || name.endsWith(".mjs")) {
                     scripts.add(file.toAbsolutePath().normalize());
                 }
             }
         }
-        if (!complete()) {
-            scripts(scripts);
+        if (!manifest.referenced.containsAll(reservedUrls)) {
+            manifest.scripts(scripts);
         }
-        return Set.copyOf(referenced);
-    }
-
-    private boolean complete() {
-        return candidates != null && referenced.containsAll(candidates);
+        return Set.copyOf(manifest.referenced);
     }
 
     private void exactUrl(String url) {
-        if (matches.test(url)) {
+        if (reserved.contains(url)) {
             referenced.add(url);
         }
     }
@@ -175,20 +163,17 @@ public final class PublishedImageManifest {
 
     private void scripts(Set<Path> files) throws IOException {
         var modules = new LinkedHashMap<Path, ScriptModule>();
-        var modulesWithReferences = new ArrayList<ScriptModule>();
+        var candidates = new ArrayList<ScriptModule>();
         var dependencies = new ArrayDeque<Path>();
-        // 只有已知完整链接时才能用字面量预筛；未知平台链接也必须进入解析。
-        Set<String> literals = new HashSet<>();
-        if (candidates != null) {
-            literals.addAll(candidates);
-            candidates.forEach(url -> literals.add(Entities.escape(url)));
-        }
+        // Vue 的静态 HTML 字符串会对属性值转义，例如 URL 中的 &。
+        Set<String> literals = new HashSet<>(reserved);
+        reserved.forEach(url -> literals.add(Entities.escape(url)));
         for (Path file : files) {
             String source = Files.readString(file);
-            if (candidates == null || literals.stream().anyMatch(source::contains)) {
+            if (literals.stream().anyMatch(source::contains)) {
                 ScriptModule module = loadScript(file, source, modules, dependencies);
                 if (module != null) {
-                    modulesWithReferences.add(module);
+                    candidates.add(module);
                 }
             }
         }
@@ -208,7 +193,7 @@ public final class PublishedImageManifest {
                 }
             }
         } while (changed);
-        for (ScriptModule module : modulesWithReferences) {
+        for (ScriptModule module : candidates) {
             module.calls.forEach((call, binding) -> {
                 VueFactory factory = module.factories.get(binding.declaration());
                 if (factory == VueFactory.STATIC_HTML) {

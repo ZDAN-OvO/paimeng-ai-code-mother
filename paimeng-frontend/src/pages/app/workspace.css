@@ -241,20 +241,6 @@
 .preview-status .anticon {
   margin-right: 3px;
 }
-.workspace-version-summary {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 4px 12px;
-  padding: 8px 16px;
-  border-bottom: 1px solid var(--line);
-  color: var(--muted);
-  font-size: 12px;
-}
-.preview-version {
-  justify-content: space-between;
-  background: var(--white);
-}
 .messages-container {
   display: flex;
   flex: 1;
