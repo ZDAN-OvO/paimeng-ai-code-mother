@@ -1,2 +1,4 @@
 /mvnw text eol=lf
+/deploy/local/*.sh text eol=lf
+/scripts/paimeng text eol=lf
 *.cmd text eol=crlf

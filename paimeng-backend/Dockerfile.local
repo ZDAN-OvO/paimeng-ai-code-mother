@@ -1,0 +1,9 @@
+FROM maven:3.9.11-eclipse-temurin-21-alpine
+
+RUN apk add --no-cache chromium chromium-chromedriver font-noto-cjk \
+    && test -x /usr/bin/chromedriver \
+    && if [ ! -x /usr/bin/chromium ]; then ln -s /usr/bin/chromium-browser /usr/bin/chromium; fi \
+    && test -x /usr/bin/chromium
+
+ENV CHROME_BINARY=/usr/bin/chromium
+ENV CHROME_DRIVER_PATH=/usr/bin/chromedriver

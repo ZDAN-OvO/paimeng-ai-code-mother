@@ -224,7 +224,8 @@ public class AppServiceImpl extends ServiceImpl<AppMapper, App> implements AppSe
             Thread.startVirtualThread(() -> {
                 try (ticket) {
                     try {
-                        String screenshotWebUrl = screenshotService.generateAndUploadScreenshot(appDeployUrl);
+                        String screenshotWebUrl = screenshotService.generateAndUploadScreenshot(
+                                deployProperties.getScreenshotUrl(appDeployUrl));
                         ThrowUtils.throwIf(StrUtil.isBlank(screenshotWebUrl), ErrorCode.OPERATION_ERROR, "截图地址为空");
                         App updateApp = new App();
                         updateApp.setId(appId);

@@ -92,3 +92,10 @@ jobs:
             node --test tests/*.test.mjs
           fi
           npm run build
+      - name: 本地 CLI 锁测试
+        run: node --test scripts/tests/*.test.mjs
+      - name: 本地 Java 截图镜像
+        run: |
+          docker build -t paimeng-backend-local-check -f paimeng-backend/Dockerfile.local paimeng-backend
+          docker run --rm paimeng-backend-local-check /usr/bin/chromium --version
+          docker run --rm paimeng-backend-local-check /usr/bin/chromedriver --version

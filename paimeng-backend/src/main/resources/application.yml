@@ -32,6 +32,7 @@ paimeng:
   auth:
     argon2-writes-enabled: "${PAIMENG_AUTH_ARGON2_WRITES_ENABLED:false}"
   deploy-base-url: "${PAIMENG_DEPLOY_BASE_URL:http://127.0.0.1}"
+  screenshot-base-url: "${PAIMENG_SCREENSHOT_BASE_URL:}"
   chat-images:
     private-bucket: "${COS_PRIVATE_CLIENT_BUCKET:}"
     sign-expire-seconds: "${COS_IMAGE_SIGN_EXPIRE_SECONDS:900}"
