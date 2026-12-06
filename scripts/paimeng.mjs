@@ -6,7 +6,6 @@ import { once } from 'node:events'
 import {
   closeSync,
   existsSync,
-  mkdirSync,
   openSync,
   readFileSync,
   readSync,
@@ -23,6 +22,7 @@ import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
 import net from 'node:net'
 import { acquireLifecycleLock, lifecycleLockPort } from './paimeng-lifecycle-lock.mjs'
+import { openServiceLog } from './paimeng-service-log.mjs'
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const LOG_DIR = join(ROOT, 'tmp', 'logs')
@@ -87,10 +87,6 @@ const dim = text => `${COLORS.dim}${text}${COLORS.reset}`
 
 function fail(message) {
   throw new Error(message)
-}
-
-function ensureLogDir() {
-  mkdirSync(LOG_DIR, { recursive: true })
 }
 
 function readState(service) {
@@ -228,13 +224,6 @@ function tailFile(file, lines) {
   const content = readFileSync(file, 'utf8').split(/\r?\n/)
   if (content.at(-1) === '') content.pop()
   return content.slice(-lines).join('\n')
-}
-
-function rotateLog(file) {
-  if (!existsSync(file)) return
-  if (statSync(file).size <= 10 * 1024 * 1024) return
-  rmSync(`${file}.1`, { force: true })
-  renameSync(file, `${file}.1`)
 }
 
 // ---------- 依赖与构建 ----------
@@ -442,8 +431,7 @@ async function stopContainer(service) {
 // ---------- 进程管理 ----------
 
 async function spawnDetached(service, command) {
-  rotateLog(SERVICES[service].logFile)
-  const logFd = openSync(SERVICES[service].logFile, 'a')
+  const logFd = openServiceLog(SERVICES[service].logFile)
   let child
   try {
     writeFileSync(logFd, `\n===== ${new Date().toISOString()} 启动 ${SERVICES[service].label} =====\n`)

@@ -2,12 +2,15 @@ import assert from 'node:assert/strict'
 import { once } from 'node:events'
 import { pathToFileURL } from 'node:url'
 import { spawn } from 'node:child_process'
+import { closeSync, mkdtempSync, readFileSync, writeSync } from 'node:fs'
 import net from 'node:net'
+import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import test from 'node:test'
 
 import { acquireLifecycleLock, lifecycleLockPort } from '../paimeng-lifecycle-lock.mjs'
+import { openServiceLog } from '../paimeng-service-log.mjs'
 
 const MODULE_URL = pathToFileURL(
   join(dirname(fileURLToPath(import.meta.url)), '..', 'paimeng-lifecycle-lock.mjs'),
@@ -60,6 +63,18 @@ test('gives different checkouts different lock ports', () => {
     lifecycleLockPort('C:/Users/fixture/one'),
     lifecycleLockPort('C:/Users/fixture/two'),
   )
+})
+
+test('creates a missing log directory before opening the service log', () => {
+  const file = join(mkdtempSync(join(tmpdir(), 'paimeng-log-')), 'nested', 'logs', 'frontend.log')
+  const descriptor = openServiceLog(file)
+  try {
+    writeSync(descriptor, 'ready')
+  } finally {
+    closeSync(descriptor)
+  }
+
+  assert.equal(readFileSync(file, 'utf8'), 'ready')
 })
 
 test('the operating system releases the port after the owner process exits', { timeout: 15_000 }, async () => {
