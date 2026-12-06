@@ -22,11 +22,11 @@ import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
 import net from 'node:net'
-import { acquireLifecycleLock } from './paimeng-lifecycle-lock.mjs'
+import { acquireLifecycleLock, lifecycleLockPort } from './paimeng-lifecycle-lock.mjs'
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const LOG_DIR = join(ROOT, 'tmp', 'logs')
-const LOCK_FILE = join(LOG_DIR, 'lifecycle.lock')
+const LOCK_PORT = lifecycleLockPort(ROOT)
 const IS_WIN = process.platform === 'win32'
 const COMPOSE_FILE = join(ROOT, 'deploy', 'compose.local.yml')
 const COMPOSE_PROJECT = 'paimeng-dev-' + createHash('sha256').update(ROOT.toLowerCase()).digest('hex').slice(0, 12)
@@ -145,39 +145,12 @@ function serviceState(service) {
   }
 }
 
-let lifecycleLock = null
-
-function releaseLifecycleLock() {
-  if (!lifecycleLock) return
-  try {
-    lifecycleLock.release()
-  } finally {
-    lifecycleLock = null
-  }
-}
-
-for (const [signal, code] of [['SIGINT', 130], ['SIGTERM', 143], ['SIGHUP', 129]]) {
-  process.once(signal, () => {
-    try {
-      releaseLifecycleLock()
-    } finally {
-      process.exit(code)
-    }
-  })
-}
-
 async function withLifecycleLock(action) {
-  ensureLogDir()
-  lifecycleLock = acquireLifecycleLock({
-    lockFile: LOCK_FILE,
-    pid: process.pid,
-    startedAt: processStartedAt(process.pid),
-    processStartedAt,
-  })
+  const lock = await acquireLifecycleLock({ port: LOCK_PORT })
   try {
     return await action()
   } finally {
-    releaseLifecycleLock()
+    await lock.release()
   }
 }
 

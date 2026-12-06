@@ -1,69 +1,90 @@
 import assert from 'node:assert/strict'
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { once } from 'node:events'
+import { pathToFileURL } from 'node:url'
+import { spawn } from 'node:child_process'
+import net from 'node:net'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import test from 'node:test'
 
-import { acquireLifecycleLock } from '../paimeng-lifecycle-lock.mjs'
+import { acquireLifecycleLock, lifecycleLockPort } from '../paimeng-lifecycle-lock.mjs'
 
-function fixture() {
-  const directory = mkdtempSync(join(tmpdir(), 'paimeng-lock-'))
-  return { directory, lockFile: join(directory, 'lifecycle.lock') }
-}
+const MODULE_URL = pathToFileURL(
+  join(dirname(fileURLToPath(import.meta.url)), '..', 'paimeng-lifecycle-lock.mjs'),
+).href
 
-function acquire(lockFile, processStartedAt, pid = 100) {
-  return acquireLifecycleLock({
-    lockFile,
-    pid,
-    startedAt: 'start-current',
-    processStartedAt,
+async function freePort() {
+  const server = net.createServer()
+  await new Promise((resolve, reject) => {
+    server.once('error', reject)
+    server.listen({ host: '127.0.0.1', port: 0 }, resolve)
   })
+  const { port } = server.address()
+  await new Promise((resolve, reject) => server.close(error => error ? reject(error) : resolve()))
+  return port
 }
 
-test('releases the lock it owns', () => {
-  const { lockFile } = fixture()
-  const lock = acquire(lockFile, () => 'start-current')
+test('allows only one live owner on a lock port', async () => {
+  const port = await freePort()
+  const lock = await acquireLifecycleLock({ port })
 
-  assert.equal(lock.release(), true)
-  assert.equal(existsSync(lockFile), false)
+  await assert.rejects(() => acquireLifecycleLock({ port }), /另一个启停或构建命令正在运行/)
+  await lock.release()
 })
 
-test('rejects a lock owned by the same live process instance', () => {
-  const { lockFile } = fixture()
-  const live = () => 'start-current'
-  acquire(lockFile, live)
+test('two concurrent acquisitions cannot both hold the lock', async () => {
+  const port = await freePort()
+  const results = await Promise.allSettled([
+    acquireLifecycleLock({ port }),
+    acquireLifecycleLock({ port }),
+  ])
 
-  assert.throws(() => acquire(lockFile, live), /另一个启停或构建命令正在运行/)
+  const owners = results.filter(result => result.status === 'fulfilled')
+  assert.equal(owners.length, 1)
+  assert.equal(results.filter(result => result.status === 'rejected').length, 1)
+  await owners[0].value.release()
 })
 
-test('reclaims a lock after the owning process exits or its PID is reused', () => {
-  const { lockFile } = fixture()
-  writeFileSync(lockFile, JSON.stringify({ pid: 100, startedAt: 'start-old', token: 'old-token' }))
+test('allows acquisition again after release and makes release idempotent', async () => {
+  const port = await freePort()
+  const first = await acquireLifecycleLock({ port })
+  await first.release()
+  await first.release()
 
-  const lock = acquire(lockFile, () => null)
-  assert.equal(lock.release(), true)
-
-  writeFileSync(lockFile, JSON.stringify({ pid: 100, startedAt: 'start-old', token: 'old-token' }))
-  const reused = acquire(lockFile, () => 'start-reused')
-  assert.equal(reused.release(), true)
+  const second = await acquireLifecycleLock({ port })
+  await second.release()
 })
 
-test('reclaims a legacy PID lock only after that PID is gone', () => {
-  const { lockFile } = fixture()
-  writeFileSync(lockFile, '100')
-  assert.throws(() => acquire(lockFile, () => 'start-current'), /另一个启停或构建命令正在运行/)
-
-  writeFileSync(lockFile, '100')
-  const lock = acquire(lockFile, () => null)
-  assert.equal(lock.release(), true)
+test('gives different checkouts different lock ports', () => {
+  assert.notEqual(
+    lifecycleLockPort('C:/Users/fixture/one'),
+    lifecycleLockPort('C:/Users/fixture/two'),
+  )
 })
 
-test('does not remove a lock that was replaced by another process', () => {
-  const { lockFile } = fixture()
-  const lock = acquire(lockFile, () => 'start-current')
-  const replacement = { pid: 200, startedAt: 'start-other', token: 'other-token' }
-  writeFileSync(lockFile, JSON.stringify(replacement))
+test('the operating system releases the port after the owner process exits', { timeout: 15_000 }, async () => {
+  const port = await freePort()
+  const code = `
+    import { acquireLifecycleLock } from ${JSON.stringify(MODULE_URL)};
+    const lock = await acquireLifecycleLock({ port: ${port} });
+    console.log('LOCK_READY');
+    setInterval(() => {}, 1000);
+  `
+  const child = spawn(process.execPath, ['--input-type=module', '--eval', code], {
+    stdio: ['ignore', 'pipe', 'inherit'],
+  })
+  try {
+    let output = ''
+    for await (const chunk of child.stdout) {
+      output += chunk
+      if (output.includes('LOCK_READY')) break
+    }
+    assert.match(output, /LOCK_READY/)
+  } finally {
+    child.kill()
+    if (child.exitCode === null && child.signalCode === null) await once(child, 'exit')
+  }
 
-  assert.equal(lock.release(), false)
-  assert.deepEqual(JSON.parse(readFileSync(lockFile, 'utf8')), replacement)
+  const lock = await acquireLifecycleLock({ port })
+  await lock.release()
 })
