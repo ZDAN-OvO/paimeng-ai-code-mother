@@ -38,4 +38,6 @@ build/
 ### VS Code ###
 .vscode/
 
-.oil-ui
+### other files ###
+.oil-ui/
+.archify/

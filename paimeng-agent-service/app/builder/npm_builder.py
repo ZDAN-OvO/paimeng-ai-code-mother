@@ -9,7 +9,7 @@ import shutil
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from time import monotonic
 from uuid import UUID, uuid4
 
@@ -143,9 +143,18 @@ async def _create_container(arguments: list[str], log: _CommandLog, deadline: fl
 
 
 def _mount(workspace: Path) -> str:
+    source = str(workspace)
+    host_staging = os.environ.get("PAIMENG_DOCKER_STAGING_HOST")
+    if host_staging:
+        # Docker Desktop 按 Windows 宿主机路径挂载本轮目录。
+        staging = (Path(os.environ["PAIMENG_WORKSPACE_ROOT"]) / "code_staging").resolve(strict=True)
+        relative = workspace.resolve(strict=True).relative_to(staging)
+        if not relative.parts:
+            raise ValueError("构建容器只能挂载本轮临时目录")
+        source = PureWindowsPath(host_staging).joinpath(*relative.parts).as_posix()
     result = io.StringIO()
     csv.writer(result, lineterminator="").writerow(
-        ["type=bind", f"source={workspace}", "target=/workspace"]
+        ["type=bind", f"source={source}", "target=/workspace"]
     )
     return result.getvalue()
 

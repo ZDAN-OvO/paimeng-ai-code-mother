@@ -1,0 +1,52 @@
+services:
+  backend:
+    image: maven:3.9.11-eclipse-temurin-21
+    init: true
+    working_dir: /workspace
+    entrypoint: ["/bin/sh", "/opt/paimeng/backend.sh"]
+    environment:
+      PAIMENG_WORKSPACE_ROOT: /workspace
+      SPRING_DATA_REDIS_HOST: host.docker.internal
+      TASK_REDIS_URL: redis://host.docker.internal:6379/2
+      AGENT_SERVICE_BASE_URL: http://agent:8000
+    ports:
+      - "127.0.0.1:8123:8123"
+    volumes:
+      - ../tmp/code_output:/workspace/code_output
+      - ../tmp/code_staging:/workspace/code_staging
+      - ../tmp/code_deploy:/workspace/code_deploy
+      - ../tmp/screenshots:/workspace/screenshots
+      - type: bind
+        source: ${PAIMENG_LOCAL_JAR:-../paimeng-backend/target/paimeng-ai-code-mother-0.0.1-SNAPSHOT.jar}
+        target: /opt/paimeng/app.jar
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ../paimeng-backend/src/main/resources/application-local.yml
+        target: /opt/paimeng/application-local.yml
+        read_only: true
+        bind:
+          create_host_path: false
+      - ./local/backend.sh:/opt/paimeng/backend.sh:ro
+
+  agent:
+    build:
+      context: ../paimeng-agent-service
+      dockerfile: Dockerfile.local
+    init: true
+    environment:
+      PAIMENG_WORKSPACE_ROOT: /workspace
+      PAIMENG_DOCKER_STAGING_HOST: ${PAIMENG_DOCKER_STAGING_HOST:-}
+      JAVA_BACKEND_BASE_URL: http://backend:8123/api
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - ../tmp/code_staging:/workspace/code_staging
+      - /var/run/docker.sock:/var/run/docker.sock
+      - type: bind
+        source: ../paimeng-agent-service/.env
+        target: /app/.env
+        read_only: true
+        bind:
+          create_host_path: false

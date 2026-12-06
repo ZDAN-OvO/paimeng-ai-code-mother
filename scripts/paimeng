@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# paimeng CLI 的 POSIX 入口；Git Bash、macOS、Linux 通用。
+set -euo pipefail
+exec node "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/paimeng.mjs" "$@"
