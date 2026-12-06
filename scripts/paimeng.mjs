@@ -22,6 +22,7 @@ import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
 import net from 'node:net'
+import { acquireLifecycleLock } from './paimeng-lifecycle-lock.mjs'
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const LOG_DIR = join(ROOT, 'tmp', 'logs')
@@ -144,21 +145,39 @@ function serviceState(service) {
   }
 }
 
+let lifecycleLock = null
+
+function releaseLifecycleLock() {
+  if (!lifecycleLock) return
+  try {
+    lifecycleLock.release()
+  } finally {
+    lifecycleLock = null
+  }
+}
+
+for (const [signal, code] of [['SIGINT', 130], ['SIGTERM', 143], ['SIGHUP', 129]]) {
+  process.once(signal, () => {
+    try {
+      releaseLifecycleLock()
+    } finally {
+      process.exit(code)
+    }
+  })
+}
+
 async function withLifecycleLock(action) {
   ensureLogDir()
-  let lock
+  lifecycleLock = acquireLifecycleLock({
+    lockFile: LOCK_FILE,
+    pid: process.pid,
+    startedAt: processStartedAt(process.pid),
+    processStartedAt,
+  })
   try {
-    lock = openSync(LOCK_FILE, 'wx')
-  } catch (error) {
-    if (error.code === 'EEXIST') fail(`另一个启停或构建命令占有操作锁。若上次命令异常退出，请先核对锁内的 PID 再清理：${LOCK_FILE}`)
-    throw error
-  }
-  try {
-    writeFileSync(lock, String(process.pid))
     return await action()
   } finally {
-    closeSync(lock)
-    rmSync(LOCK_FILE)
+    releaseLifecycleLock()
   }
 }
 
@@ -417,6 +436,7 @@ async function startContainer(service, options) {
     fail(`${spec.label} 端口 ${spec.port} 已被占用。若仍在运行旧版项目，请先运行 paimeng stop ${service}。`)
   }
   const jar = service === 'backend' ? buildBackend({ force: options.build }) : undefined
+  if (service === 'backend') compose(['build', 'backend'])
   if (service === 'agent') {
     ensureNpmImage()
     compose(['build', 'agent'])

@@ -55,6 +55,7 @@ class AppDeploymentTest {
         String deployKey = "legacy";
         String base = "https://sites.example.test:8443";
         String deployUrl = base + "/" + deployKey + "/";
+        String screenshotUrl = "http://host.docker.internal/" + deployKey + "/";
         String oldCover = "https://cover.example.test/original.jpg";
         String nextCover = "https://cover.example.test/new.jpg";
         var workspace = workspace();
@@ -67,7 +68,7 @@ class AppDeploymentTest {
         var failedCover = new CompletableFuture<String>();
         var successfulCover = new CompletableFuture<String>();
         var screenshots = mock(ScreenshotService.class);
-        when(screenshots.generateAndUploadScreenshot(deployUrl)).thenAnswer(call -> failedCover.join())
+        when(screenshots.generateAndUploadScreenshot(screenshotUrl)).thenAnswer(call -> failedCover.join())
                 .thenAnswer(call -> successfulCover.join());
         var barrier = mock(WriteBarrier.class);
         var publication = mock(WriteBarrier.Ticket.class);
@@ -92,8 +93,8 @@ class AppDeploymentTest {
         when(users.getLoginUser(any())).thenReturn(owner);
         var app = App.builder().id(42L).userId(7L).deployKey(deployKey).codeGenType("html").cover(oldCover).build();
         var apps = spy(new AppServiceImpl(users, screenshots, null, null, delivered, workspace,
-                new DeployProperties(base, "https://studio.example.test"), barrier,
-                mock(PlatformTransactionManager.class)));
+                new DeployProperties(base, "https://studio.example.test", "http://host.docker.internal"),
+                barrier, mock(PlatformTransactionManager.class)));
         doReturn(app).when(apps).getById(42L);
         doAnswer(call -> {
             App update = call.getArgument(0);

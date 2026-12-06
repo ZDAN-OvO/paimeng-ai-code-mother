@@ -1,5 +1,6 @@
 package com.zdan.paimengaicodemother.manager;
 
+import cn.hutool.core.util.StrUtil;
 import com.zdan.paimengaicodemother.config.WorkspaceProperties;
 import com.zdan.paimengaicodemother.utils.WebScreenshotUtils;
 import io.github.bonigarcia.wdm.WebDriverManager;
@@ -10,6 +11,7 @@ import org.openqa.selenium.NoSuchSessionException;
 import org.openqa.selenium.NoSuchWindowException;
 import org.openqa.selenium.WebDriver;
 import org.openqa.selenium.chrome.ChromeDriver;
+import org.openqa.selenium.chrome.ChromeOptions;
 import org.openqa.selenium.remote.UnreachableBrowserException;
 import org.springframework.stereotype.Component;
 
@@ -36,8 +38,18 @@ public class ScreenshotManager implements AutoCloseable {
     public CompletableFuture<String> takeScreenshot(String url) {
         return CompletableFuture.supplyAsync(() -> {
             if (driver == null) {
-                WebDriverManager.chromedriver().setup();
-                driver = new ChromeDriver(WebScreenshotUtils.chromeOptions());
+                String driverPath = System.getenv("CHROME_DRIVER_PATH");
+                if (StrUtil.isNotBlank(driverPath)) {
+                    System.setProperty("webdriver.chrome.driver", driverPath);
+                } else {
+                    WebDriverManager.chromedriver().setup();
+                }
+                ChromeOptions options = WebScreenshotUtils.chromeOptions();
+                String browserPath = System.getenv("CHROME_BINARY");
+                if (StrUtil.isNotBlank(browserPath)) {
+                    options.setBinary(browserPath);
+                }
+                driver = new ChromeDriver(options);
             }
             try {
                 driver.get(url);

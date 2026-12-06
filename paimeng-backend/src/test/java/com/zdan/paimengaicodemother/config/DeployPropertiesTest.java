@@ -25,6 +25,26 @@ class DeployPropertiesTest {
         assertThat(deployment.isOnHost("SITES.example.test.")).isTrue();
     }
 
+    @Test
+    void usesASeparateInternalOriginOnlyForScreenshotting() {
+        var deployment = new DeployProperties("https://sites.example.test:8443/",
+                "https://studio.example.test", "http://host.docker.internal/");
+        String deployUrl = deployment.getDeployUrl("legacy_Key-123");
+
+        assertThat(deployUrl).isEqualTo("https://sites.example.test:8443/legacy_Key-123/");
+        assertThat(deployment.getScreenshotUrl(deployUrl))
+                .isEqualTo("http://host.docker.internal/legacy_Key-123/");
+    }
+
+    @Test
+    void keepsThePublicDeployUrlForScreenshottingWithoutAnInternalOrigin() {
+        var deployment = new DeployProperties("https://sites.example.test:8443/",
+                "https://studio.example.test");
+        String deployUrl = deployment.getDeployUrl("legacy_Key-123");
+
+        assertThat(deployment.getScreenshotUrl(deployUrl)).isEqualTo(deployUrl);
+    }
+
     @ParameterizedTest
     @ValueSource(strings = {
             "", "//sites.example.test", "ftp://sites.example.test", "https://fixture:fixture@sites.example.test",
@@ -44,5 +64,12 @@ class DeployPropertiesTest {
             assertThatIllegalArgumentException().isThrownBy(() -> new DeployProperties(baseUrl, trustedFrontends))
                     .withMessageContaining("不同主机");
         }
+    }
+
+    @Test
+    void rejectsAnInvalidScreenshotOrigin() {
+        assertThatIllegalArgumentException().isThrownBy(() -> new DeployProperties(
+                        "https://sites.example.test", "http://localhost:5173", "ftp://host.docker.internal"))
+                .withMessageContaining("PAIMENG_SCREENSHOT_BASE_URL");
     }
 }
