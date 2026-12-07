@@ -8,6 +8,7 @@ from app.db.history_repository import (
 )
 from app.db.models import Attachments, GenerationStatus, HistoryMessage, MessageType, ProcessRecord
 from app.memory.versioned_redis_memory import VersionedRedisMemory
+from app.process_record import validate_process_record
 from app.tools.sensitive_urls import SensitiveURLs
 
 logger = logging.getLogger(__name__)
@@ -56,9 +57,13 @@ class HistoryService:
         self, app_id: int, task_id: UUID, status: GenerationStatus, content: str, build_result: dict | None,
         process_record: ProcessRecord | None = None,
     ) -> HistoryMessage:
+        safe_process = self.sensitive_urls.redact_json(process_record)
+        if safe_process is not None and safe_process != process_record:
+            # 兼容旧候选的二次脱敏，同时保证实际入库结构仍符合预算与格式。
+            validate_process_record(safe_process, status)
         result = await self.repository.commit_generation_result(
             app_id, task_id, status, self.sensitive_urls.redact(content),
-            self.sensitive_urls.redact_json(build_result), self.sensitive_urls.redact_json(process_record),
+            self.sensitive_urls.redact_json(build_result), safe_process,
         )
         if status == "cancelled":
             # 这个版本同时移除两条消息，不能通过增量追加推进 Redis 的版本。

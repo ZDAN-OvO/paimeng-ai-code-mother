@@ -194,3 +194,133 @@ def test_route_uses_responses_stream_and_checks_model_output(
     assert payload["stream"] is True
     assert payload["store"] is False
     assert {"max_input_tokens", "max_output_tokens", "max_tokens", "max_completion_tokens"}.isdisjoint(payload)
+
+
+def test_audit_history_is_lightweight_and_detail_is_addressable(settings, make_message):
+    detail = {
+        "kind": "tool", "toolName": "readFile", "arguments": "{}", "output": "源码",
+        "outputFormat": "code", "filePath": "index.html", "truncated": False,
+    }
+    step = {
+        "id": "tc-1", "kind": "tool", "toolName": "readFile",
+        "status": "completed", "hasDetail": True, "detail": detail,
+    }
+    record = {"items": [step, {"id": "legacy", "kind": "tool"}], "truncated": True}
+    message = make_message(42, "ai").model_copy(update={"process_record": record})
+    history = AsyncMock()
+    history.repository.app_page.return_value = HistoryPage([message], 1)
+    history.repository.admin_page.return_value = HistoryPage([message], 1)
+    history.repository.get_process_step_detail.side_effect = (
+        lambda app_id, message_id, step_id: step if (app_id, message_id, step_id) == (123, 42, "tc-1") else None
+    )
+    app = create_app(settings)
+    app.dependency_overrides[get_history] = lambda: history
+
+    with TestClient(app) as client:
+        pages = [
+            client.get(MESSAGES, headers=HEADERS),
+            client.post("/internal/v1/admin/messages/page", headers=HEADERS, json={}),
+        ]
+        for page in pages:
+            process = page.json()["records"][0]["processRecord"]
+            assert process["truncated"] is True
+            assert all("detail" not in item for item in process["items"])
+            assert [item["hasDetail"] for item in process["items"]] == [True, False]
+        url = f"{MESSAGES}/42/process-steps"
+        assert client.get(f"{url}/tc-1", headers=HEADERS).json() == {
+            "messageId": "42", "stepId": "tc-1", "kind": "tool", "status": "completed", "detail": detail,
+        }
+        assert client.get(f"{url}/legacy", headers=HEADERS).status_code == 404
+        for invalid in ("bad%20id", "bad%2Fid", "s" * 129):
+            assert client.get(f"{url}/{invalid}", headers=HEADERS).status_code == 422
+        assert client.get(url.replace("/123/", "/124/") + "/tc-1", headers=HEADERS).status_code == 404
+        assert client.get(f"{url}/tc-1").status_code == 401
+    assert message.process_record["items"][0]["detail"] == detail
+
+
+def test_commit_accepts_500_steps_independently_of_producer(settings, make_message):
+    history = AsyncMock()
+    history.commit_generation_result.return_value = make_message(42, "ai")
+    app = create_app(settings)
+    app.dependency_overrides[get_history] = lambda: history
+    items = [{"id": f"tc-{i}", "kind": "tool", "summary": "完成"} for i in range(501)]
+    record = {
+        "version": 1, "outcome": "success", "durationMs": 0,
+        "startedAt": "2026-12-07T00:00:00Z", "finishedAt": "2026-12-07T00:00:00Z",
+    }
+    payload = {"taskId": str(uuid4()), "status": "success", "content": "完成", "buildResult": None}
+    with TestClient(app) as client:
+        for limit in (201, 500, 501):
+            process = {**record, "items": items[:limit]}
+            history.commit_generation_result.reset_mock()
+            response = client.post(
+                f"{MESSAGES}/commit-result", headers=HEADERS, json={**payload, "processRecord": process},
+            )
+            assert response.status_code == (422 if limit == 501 else 200)
+            if limit == 501:
+                history.commit_generation_result.assert_not_awaited()
+            else:
+                assert history.commit_generation_result.await_args.args[-1] == process
+
+
+@pytest.mark.parametrize("patch", [
+    {"toolName": "x" * 129},
+    {"target": "中" * 342},
+    {"hasDetail": "true"},
+    {"detail": {"kind": "tool"}},
+    {"extra": "x"},
+])
+def test_commit_rejects_invalid_audit_metadata_without_writing(settings, patch):
+    history = AsyncMock()
+    app = create_app(settings)
+    app.dependency_overrides[get_history] = lambda: history
+    item = {
+        "id": "tc-1", "kind": "tool", "toolName": "writeFile", "status": "completed",
+        "hasDetail": True, "detail": {
+            "kind": "tool", "toolName": "writeFile", "arguments": "{}", "output": "成功",
+            "outputFormat": "text", "truncated": False,
+        }, **patch,
+    }
+    record = {
+        "version": 1, "outcome": "success", "durationMs": 0, "items": [item],
+        "startedAt": "2026-12-07T00:00:00Z", "finishedAt": "2026-12-07T00:00:00Z",
+    }
+    payload = {
+        "taskId": str(uuid4()), "status": "success", "content": "完成", "buildResult": None, "processRecord": record,
+    }
+    with TestClient(app) as client:
+        response = client.post(f"{MESSAGES}/commit-result", headers=HEADERS, json=payload)
+    assert response.status_code == 422
+    history.commit_generation_result.assert_not_awaited()
+
+
+@pytest.mark.parametrize(("kind", "value"), [
+    ("build", "\x01" * 204_800),  # 原文合法上限内，紧凑 JSON 转义后超过单步预算。
+    ("build", "a" * 204_801),
+    ("build", "\x00"),
+    ("tool", "a" * 24_001),
+])
+def test_commit_rejects_audit_field_or_single_detail_overflow(settings, kind, value):
+    history = AsyncMock()
+    app = create_app(settings)
+    app.dependency_overrides[get_history] = lambda: history
+    step = {"id": "audit-1", "kind": kind, "status": "completed", "hasDetail": True}
+    if kind == "tool":
+        step["toolName"] = "writeFile"
+        step["detail"] = {
+            "kind": "tool", "toolName": "writeFile", "arguments": "{}", "output": value,
+            "outputFormat": "text", "truncated": False,
+        }
+    else:
+        step["detail"] = {"kind": "build", "stage": "build", "log": value, "truncated": False}
+    record = {
+        "version": 1, "outcome": "success", "durationMs": 0, "items": [step],
+        "startedAt": "2026-12-07T00:00:00Z", "finishedAt": "2026-12-07T00:00:00Z",
+    }
+    payload = {
+        "taskId": str(uuid4()), "status": "success", "content": "完成", "buildResult": None, "processRecord": record,
+    }
+    with TestClient(app) as client:
+        response = client.post(f"{MESSAGES}/commit-result", headers=HEADERS, json=payload)
+    assert response.status_code == 422
+    history.commit_generation_result.assert_not_awaited()

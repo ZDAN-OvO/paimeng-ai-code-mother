@@ -2,14 +2,15 @@ from dataclasses import dataclass
 from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import ColumnElement, func, insert, or_, select, text, tuple_, update
-from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy import ColumnElement, cast, func, insert, or_, select, text, tuple_, update
+from sqlalchemy.dialects.postgresql import JSONB, JSONPATH, insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from app.db.models import (
     Attachments, ChatMessage, ChatSession, GenerationMessageTask, GenerationStatus, HistoryMessage, MessageType,
     ProcessRecord, SHANGHAI_NOW,
 )
+from app.process_record import STEP_STATUSES, has_process_detail
 
 CONTEXT_MESSAGE_LIMIT = 20
 SUMMARY_PAGE_SIZE = 128
@@ -372,6 +373,22 @@ class HistoryRepository:
     async def _read_version(self, connection: AsyncConnection, app_id: int) -> int:
         version = await connection.scalar(select(ChatSession.version).where(ChatSession.app_id == app_id))
         return version if version is not None else 0
+
+    async def get_process_step_detail(self, app_id: int, message_id: int, step_id: str) -> dict | None:
+        match = func.jsonb_path_query_first(
+            MESSAGES.c.process_record,
+            cast('strict $.items[*] ? (@.id == $id && @.hasDetail == true)', JSONPATH),
+            cast({"id": step_id}, JSONB),
+            True,
+            type_=JSONB,
+        )
+        async with self.engine.connect() as connection:
+            step = await connection.scalar(
+                select(match).where(VISIBLE, MESSAGES.c.app_id == app_id, MESSAGES.c.id == message_id),
+            )
+        if isinstance(step, dict) and has_process_detail(step) and step.get("status") in STEP_STATUSES:
+            return step
+        return None
 
     async def app_page(
         self, app_id: int, page_size: int, before: datetime | None, before_id: int | None

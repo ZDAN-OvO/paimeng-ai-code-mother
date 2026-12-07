@@ -1,4 +1,3 @@
-import json
 from datetime import datetime
 from typing import Annotated, Literal
 from uuid import UUID
@@ -9,6 +8,7 @@ from pydantic import AfterValidator, BaseModel, BeforeValidator, ConfigDict, Fie
 from app.api.dependencies import HistoryDependency, require_internal_token
 from app.db.history_repository import HistoryDeleted, HistoryPage, MessageConflict
 from app.db.models import MAX_BIGINT, Attachments, HistoryMessage, MessageType, ProcessRecord
+from app.process_record import STEP_ID_PATTERN, compact_json, strip_process_details
 
 router = APIRouter(prefix="/internal/v1", dependencies=[Depends(require_internal_token)])
 
@@ -53,7 +53,7 @@ def pg_json[T](value: T) -> T:
             pending.extend(item)
         elif isinstance(item, str):
             pg_text(item)
-    json.dumps(value, allow_nan=False)
+    compact_json(value)
     return value
 
 
@@ -96,7 +96,7 @@ class MessageRecord(BaseModel):
     attachments: Attachments | None = None
 
     @classmethod
-    def from_history(cls, message: HistoryMessage) -> "MessageRecord":
+    def from_history(cls, message: HistoryMessage, *, lightweight: bool = False) -> "MessageRecord":
         return cls(
             id=str(message.id),
             appId=str(message.app_id),
@@ -107,7 +107,7 @@ class MessageRecord(BaseModel):
             updateTime=message.updated_at.isoformat(timespec="seconds"),
             isDelete=int(message.is_deleted),
             taskId=str(message.generation_task_id) if message.generation_task_id else None,
-            processRecord=message.process_record,
+            processRecord=strip_process_details(message.process_record) if lightweight else message.process_record,
             attachments=message.attachments,
         )
 
@@ -118,7 +118,7 @@ class PageResponse(BaseModel):
 
     @classmethod
     def from_page(cls, page: HistoryPage) -> "PageResponse":
-        return cls(records=[MessageRecord.from_history(row) for row in page.records], totalRow=page.total)
+        return cls(records=[MessageRecord.from_history(row, lightweight=True) for row in page.records], totalRow=page.total)
 
 
 @router.get("/apps/{app_id}/messages")
@@ -133,6 +133,22 @@ async def list_app_messages(
         raise HTTPException(status_code=422, detail="lastId 需要与 lastCreateTime 同时使用")
     page = await history.repository.app_page(app_id, pageSize, lastCreateTime, lastId)
     return PageResponse.from_page(page)
+
+
+@router.get("/apps/{app_id}/messages/{message_id}/process-steps/{step_id:path}")
+async def get_process_step_detail(
+    app_id: AppID,
+    message_id: Annotated[int, Path(gt=0, le=MAX_BIGINT)],
+    step_id: Annotated[str, Path(pattern=STEP_ID_PATTERN)],
+    history: HistoryDependency,
+) -> dict:
+    step = await history.repository.get_process_step_detail(app_id, message_id, step_id)
+    if step is None:
+        raise HTTPException(status_code=404, detail="执行步骤详情不存在")
+    return {
+        "messageId": str(message_id), "stepId": step_id, "kind": step["kind"],
+        "status": step["status"], "detail": step["detail"],
+    }
 
 
 @router.post("/apps/{app_id}/messages")
