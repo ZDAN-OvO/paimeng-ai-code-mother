@@ -18,6 +18,7 @@ from app.api.dependencies import get_history
 from app.db.history_repository import GENERATION_TASKS, MESSAGES, GenerationTaskNotFound, MessageConflict
 from app.history import HistoryService
 from app.main import create_app
+from app.process_record import strip_process_details
 from app.tools.external_tools import ExternalTools
 from app.tools.image_publisher import ImageAttachmentClient
 from app.tools.sensitive_urls import REDACTED
@@ -275,7 +276,7 @@ async def test_generation_sse_commit_and_history_preserve_one_record(service, re
         admin = (await client.post("/internal/v1/admin/messages/page", json={"appId": "123"})).json()["records"]
         assert page[0]["taskId"] == str(task)
         assert [{key: value for key, value in row.items() if key != "taskId"} for row in page] == admin
-        assert [row["processRecord"] for row in page] == [process, None, None]
+        assert [row["processRecord"] for row in page] == [strip_process_details(process), None, None]
         assert [row["attachments"] for row in page] == [None, [attachment], None]
 
     assert await repository.version(123) == 3
@@ -426,7 +427,7 @@ async def test_cancelled_images_are_kept_in_history_but_excluded_from_next_model
         assert replay.json() == result.json()
         page = (await client.get(history)).json()["records"]
         _, ai, user, *_ = page
-        assert ai["message"] == "已停止生成" and ai["processRecord"] == terminal["processRecord"]
+        assert ai["message"] == "已停止生成" and ai["processRecord"] == strip_process_details(terminal["processRecord"])
         assert ai["attachments"] is None and user["attachments"] == attachments
         assert user["message"] == secret_cancelled_message
 

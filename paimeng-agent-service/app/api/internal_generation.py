@@ -1,8 +1,6 @@
 import asyncio
-import json
 from collections.abc import AsyncIterator
 from contextlib import aclosing
-from datetime import datetime
 from typing import Annotated, Self
 from uuid import UUID
 
@@ -17,14 +15,13 @@ from starlette.types import Receive, Scope, Send
 from app.agent.execution_authorizer import AuthorizationUnavailable, ExecutionAuthorizer, ExecutionRejected
 from app.agent.long_term_memory import MemoryContext
 from app.agent.run_registry import RunHandle, RunRegistry
-from app.agent.runner import (
-    MAX_PROCESS_ITEMS, MAX_PROCESS_REPLY, MAX_STEP_SUMMARY, GenerationEvent, GenerationRun, GenerationRunner,
-)
+from app.agent.runner import GenerationEvent, GenerationRun, GenerationRunner
 from app.api.dependencies import HistoryDependency, require_internal_token
 from app.api.internal_history import AppID, MessageRecord, pg_json, pg_text
 from app.db.history_repository import GenerationTaskNotFound, HistoryDeleted, MessageConflict
 from app.db.models import MAX_BIGINT, Attachments, GenerationStatus, ProcessRecord
 from app.history import HistoryService
+from app.process_record import BUILD_RESULT_FIELDS, InvalidProcessRecord, compact_json, validate_process_record
 from app.routing.type_router import CodeGenType
 
 router = APIRouter(prefix="/internal/v1", dependencies=[Depends(require_internal_token)])
@@ -79,46 +76,22 @@ class CommitBody(BaseModel):
     def validate_content_encoding(cls, value: str) -> str:
         return pg_text(value)
 
-    @model_validator(mode="after")
-    def validate_process_record(self) -> Self:
-        record = self.processRecord
-        if record is None:
-            return self
+    @field_validator("buildResult")
+    @classmethod
+    def validate_build_result(cls, value: dict | None) -> dict | None:
+        if value is not None and value.keys() - BUILD_RESULT_FIELDS:
+            raise ValueError("构建结果含未知字段")
+        return value
 
-        version = record.get("version")
-        duration = record.get("durationMs")
-        items = record.get("items")
-        if (
-            type(version) is not int or version != 1 or record.get("outcome") != self.status
-            or type(duration) is not int or duration < 0
-            or not isinstance(items, list) or len(items) > MAX_PROCESS_ITEMS
-        ):
-            raise ValueError("执行过程与任务终态不一致或超出限制")
-        for key in ("startedAt", "finishedAt"):
-            value = record.get(key)
-            if not isinstance(value, str) or datetime.fromisoformat(value).tzinfo is None:
-                raise ValueError("执行过程时间必须包含时区")
-        ids = set()
-        for item in items:
-            if not isinstance(item, dict) or item.get("kind") not in ("reply", "tool", "build"):
-                raise ValueError("执行过程步骤类型无效")
-            item_id = item.get("id")
-            if not isinstance(item_id, str) or not item_id.strip() or item_id in ids:
-                raise ValueError("执行过程步骤标识无效或重复")
-            ids.add(item_id)
-            if item["kind"] == "reply":
-                text = item.get("text")
-                if not isinstance(text, str) or len(text) > MAX_PROCESS_REPLY:
-                    raise ValueError("执行过程回复无效或超出长度限制")
-            else:
-                summary = item.get("summary")
-                if summary is not None and (not isinstance(summary, str) or len(summary) > MAX_STEP_SUMMARY):
-                    raise ValueError("执行过程摘要无效或超出长度限制")
+    @model_validator(mode="after")
+    def validate_process(self) -> Self:
+        if self.processRecord is not None:
+            validate_process_record(self.processRecord, self.status)
         return self
 
 
 def _sse(event: GenerationEvent) -> str:
-    payload = json.dumps(event.data, ensure_ascii=False, separators=(",", ":"))
+    payload = compact_json(event.data)
     return f"event: {event.type}\ndata: {payload}\n\n"
 
 
@@ -248,6 +221,8 @@ async def commit_result(app_id: AppID, body: CommitBody, history: HistoryDepende
         message = await history.commit_generation_result(
             app_id, body.taskId, body.status, body.content, body.buildResult, body.processRecord,
         )
+    except InvalidProcessRecord as exc:
+        raise HTTPException(status_code=422, detail="执行过程格式错误或超出限制") from exc
     except HistoryDeleted as exc:
         raise HTTPException(status_code=410, detail="应用历史已删除") from exc
     except GenerationTaskNotFound as exc:
