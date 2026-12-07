@@ -202,6 +202,9 @@
           <ChatHistoryMessages
             :messages="messages"
             :restricted="!isOwner"
+            :can-view-details="isOwner || isAdmin"
+            :app-id="appId"
+            :audit-signal="pageController?.signal"
             @update:process-open="setProcessOpen"
           />
           <div
@@ -525,9 +528,11 @@ import {
 import {
   applyProcessStatus,
   buildProcessFold,
+  cancelRunningProcessItems,
   getProcessMessageContent,
   sameProcessRecord,
 } from '@/utils/processFold'
+import { updateMessageProcess, visibleProcessDetails } from '@/utils/processAudit'
 import { getDeployBaseUrl, getDeployUrl, getStaticPreviewUrl } from '@/config/env'
 import { VisualEditor, type ElementInfo } from '@/utils/visualEditor'
 
@@ -863,6 +868,13 @@ function setProcessOpen(entry: Message, open: boolean) {
   entry.processOpen = open
 }
 
+function processOpenOr(entry: Message, fallback: boolean) {
+  return (
+    entry.manualProcessOpen ??
+    Boolean(entry.expandedGroupIds?.size || entry.expandedDetailIds?.size || fallback)
+  )
+}
+
 function visibleTaskError(content: string, error?: string) {
   return error && !content.includes(error) ? error : undefined
 }
@@ -905,8 +917,15 @@ function reconcileFinishedTasks(incoming: Message[], more: boolean) {
       }
     }
     if (saved) {
-      saved.manualProcessOpen = task.assistant.manualProcessOpen
-      saved.processOpen = saved.manualProcessOpen ?? saved.process?.outcome === 'failed'
+      const previous = task.assistant
+      const process = saved.process
+      saved.process = previous.process
+      saved.expandedGroupIds = previous.expandedGroupIds
+      saved.expandedDetailIds = previous.expandedDetailIds
+      saved.stepDetails = previous.stepDetails
+      updateMessageProcess(saved, process)
+      saved.manualProcessOpen = previous.manualProcessOpen
+      saved.processOpen = processOpenOr(saved, process?.outcome === 'failed')
       saved.error = visibleTaskError(saved.content, task.terminalError)
     }
     return false
@@ -945,8 +964,9 @@ async function loadChatHistory(
         const key = `history:${chat.id ?? `${chat.createTime}:${index}`}`
         const saved = previous.get(key)
         const content = getProcessMessageContent(chat.message, chat.processRecord?.outcome)
-        return {
+        const entry: Message = {
           key,
+          messageId: chat.id == null ? undefined : String(chat.id),
           type: chat.messageType === 'user' ? 'user' : 'ai',
           content,
           attachments: chat.attachments,
@@ -957,11 +977,16 @@ async function loadChatHistory(
               ? { lastCreateTime: chat.createTime, lastId: String(chat.id) }
               : undefined,
           processRecord: chat.processRecord,
-          process: buildProcessFold(chat.processRecord),
+          process: saved?.process,
           processOpen: saved?.processOpen ?? false,
           manualProcessOpen: saved?.manualProcessOpen,
+          expandedGroupIds: saved?.expandedGroupIds,
+          expandedDetailIds: saved?.expandedDetailIds,
+          stepDetails: saved?.stepDetails,
           error: visibleTaskError(content, saved?.error),
         }
+        updateMessageProcess(entry, buildProcessFold(chat.processRecord))
+        return entry
       })
       .reverse()
 
@@ -1290,10 +1315,13 @@ function setTaskPhase(task: TaskSession, status?: API.ChatTaskStatus) {
 }
 
 function showLiveProcess(task: TaskSession, title = DEFAULT_PROCESS_TITLE) {
-  task.assistant.process = buildProcessFold(null, {
-    items: task.processItems,
-    title: task.phase === 'committing' ? '正在交付网站' : title,
-  })
+  updateMessageProcess(
+    task.assistant,
+    buildProcessFold(null, {
+      items: task.processItems,
+      title: task.phase === 'committing' ? '正在交付网站' : title,
+    }),
+  )
 }
 
 function subscribeTaskStream(
@@ -1405,10 +1433,10 @@ function connectTaskStream(page: ChatPage, task: TaskSession) {
       task.lastEventId = event.lastEventId
       if (task.needsUserHistory && (name === 'message' || name === 'status')) {
         task.needsUserHistory = false
-        void syncTaskUser(page, task).then(() => scrollToBottom(page))
+        void syncTaskUser(page, task).then(() => scrollToBottom(page, task.assistant))
       }
       apply(payload, event.lastEventId)
-      scrollToBottom(page)
+      scrollToBottom(page, task.assistant)
     })
   }
 
@@ -1417,7 +1445,7 @@ function connectTaskStream(page: ChatPage, task: TaskSession) {
     task.assistant.content += payload.d
     if (!task.summaryStarted && task.assistant.content.trim()) {
       task.summaryStarted = true
-      if (task.assistant.manualProcessOpen === undefined) task.assistant.processOpen = false
+      task.assistant.processOpen = processOpenOr(task.assistant, false)
     }
   })
   listen<API.ChatTaskStatusEvent>('status', (payload, id) => {
@@ -1481,6 +1509,8 @@ async function recoverTask(page: ChatPage, task: TaskSession) {
       if (task.needsReplay) {
         task.assistant.content = ''
         task.processItems = []
+        task.assistant.process = undefined
+        task.assistant.stepDetails?.clear()
         task.needsReplay = false
         showLiveProcess(task)
       }
@@ -1611,24 +1641,25 @@ async function finishTask(
   if (outcome) {
     // 旧流和仅有快照的恢复先显示本地过程，应用历史回读后换成已保存的记录。
     const finishedAt = Date.now()
-    task.assistant.process = buildProcessFold(
+    const process = buildProcessFold(
       task.assistant.processRecord ?? {
         version: 1,
         startedAt: new Date(task.startedAt).toISOString(),
         finishedAt: new Date(finishedAt).toISOString(),
         durationMs: Math.max(0, finishedAt - task.startedAt),
         outcome,
-        items: task.processItems,
+        items: cancelled ? cancelRunningProcessItems(task.processItems) : task.processItems,
       },
     )
-    task.assistant.processOpen = task.assistant.manualProcessOpen ?? outcome === 'failed'
+    updateMessageProcess(task.assistant, process)
+    task.assistant.processOpen = processOpenOr(task.assistant, outcome === 'failed')
   } else if (task.assistant.process) {
     task.assistant.process = { ...task.assistant.process, isLive: false, pendingHistory: true }
   }
   tasksAwaitingHistory.value.push(task)
   liveTask.value = undefined
   checkingTask.value = true
-  if (previewTaskId && !cancelled) void restorePreview(page, previewTaskId)
+  if (previewTaskId && !cancelled) void restorePreview(page, previewTaskId, task.assistant)
 
   const loaded = await loadChatHistory(page, { timeout })
   if (page.signal.aborted) return
@@ -1636,7 +1667,7 @@ async function finishTask(
     message.warning('生成已停止，暂时无法同步对话历史')
   }
   checkingTask.value = false
-  scrollToBottom(page)
+  scrollToBottom(page, task.assistant)
 }
 
 function makePreviewUrl(taskId?: string) {
@@ -1645,7 +1676,7 @@ function makePreviewUrl(taskId?: string) {
   return url && taskId ? `${url}?${new URLSearchParams({ task: taskId })}` : url
 }
 
-async function restorePreview(page: ChatPage, taskId?: string) {
+async function restorePreview(page: ChatPage, taskId?: string, reading?: Message) {
   if (page.signal.aborted || (previewUrl.value && !taskId)) return
   const url = makePreviewUrl(taskId)
   if (!url || url === previewUrl.value) return
@@ -1662,7 +1693,7 @@ async function restorePreview(page: ChatPage, taskId?: string) {
       visualEditor.disconnect()
       previewUrl.value = url
       previewKey.value++
-      scrollToBottom(page)
+      scrollToBottom(page, reading)
     }
   } catch {
     // 探测失败时，已有预览保持可见。
@@ -1743,8 +1774,9 @@ function resizeWithKeyboard(event: KeyboardEvent, panel: ResizablePanel) {
   applyPanelWidth(panel, target)
 }
 
-function scrollToBottom(page: ChatPage) {
+function scrollToBottom(page: ChatPage, reading?: Message) {
   void nextTick(() => {
+    if (reading?.processOpen && visibleProcessDetails(reading.process, reading).length) return
     if (!page.signal.aborted && messagesContainer.value) {
       messagesContainer.value.scrollTop = messagesContainer.value.scrollHeight
     }

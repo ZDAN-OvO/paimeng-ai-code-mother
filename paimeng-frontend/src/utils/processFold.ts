@@ -1,5 +1,13 @@
 type Step = Exclude<API.AgentProcessItem, { kind: 'reply' }>
-type FoldStep = { id: string; label: string; summary?: string; status: API.AgentProcessStepStatus }
+export type FoldStep = {
+  id: string
+  kind: Step['kind']
+  label: string
+  summary?: string
+  status: API.AgentProcessStepStatus
+  hasDetail: boolean
+  detail?: API.ProcessStepDetail | null
+}
 type FoldEntry =
   | { kind: 'reply'; id: string; text: string }
   | { kind: 'single'; id: string; step: FoldStep }
@@ -11,6 +19,7 @@ export interface FoldViewModel {
   pendingHistory?: boolean
   durationMs?: number
   outcome?: API.AgentProcessOutcome
+  truncated?: boolean
   entries: FoldEntry[]
 }
 
@@ -38,6 +47,54 @@ const groupLabels: Record<string, (count: number) => string> = {
   finish: (count) => '完成 ' + count + ' 项操作',
 }
 
+const MAX_PROCESS_STEPS = 500
+const processItemFields = [
+  'id',
+  'kind',
+  'text',
+  'toolName',
+  'label',
+  'target',
+  'attempt',
+  'status',
+  'summary',
+] as const
+
+function supportsAudit(step: Step) {
+  if (step.kind === 'build') return true
+  const name = step.toolName
+  return Boolean(
+    name &&
+    name !== 'exit' &&
+    name !== 'agentMemory' &&
+    Object.prototype.hasOwnProperty.call(toolActions, name),
+  )
+}
+
+function stepPriority(step: API.AgentProcessItem) {
+  if (step.kind === 'build') return 4
+  if (step.kind === 'reply') return 1
+  if (step.toolName === 'agentMemory') return 2
+  return supportsAudit(step) && step.hasDetail ? 3 : 0
+}
+
+function admitStep(items: API.AgentProcessItem[], step: API.AgentProcessItem) {
+  if (items.length >= MAX_PROCESS_STEPS) {
+    let lowest = Math.min(3, stepPriority(step))
+    let oldest = -1
+    for (const [index, item] of items.entries()) {
+      const priority = stepPriority(item)
+      if (priority > lowest || (priority === lowest && oldest >= 0)) continue
+      oldest = index
+      lowest = priority
+      if (lowest === 0) break
+    }
+    if (oldest === -1) return
+    items.splice(oldest, 1)
+  }
+  items.push(step)
+}
+
 function stepLabel(step: Step) {
   if (step.kind === 'tool' && step.toolName === 'agentMemory' && step.label) {
     return '处理' + step.label
@@ -63,7 +120,16 @@ function foldStep(step: Step): FoldStep {
       }
     }
   }
-  return { id: step.id, label: stepLabel(step), status: step.status, summary }
+  const hasDetail = supportsAudit(step) && Boolean(step.hasDetail)
+  return {
+    id: step.id,
+    kind: step.kind,
+    label: stepLabel(step),
+    status: step.status,
+    summary,
+    hasDetail,
+    detail: hasDetail ? step.detail : undefined,
+  }
 }
 
 export function applyProcessStatus(
@@ -83,6 +149,7 @@ export function applyProcessStatus(
       label,
       status: event.status ?? 'running',
       summary,
+      hasDetail: event.hasDetail,
     }
   } else if (phase === 'tool_running' || phase === 'tool_completed' || phase === 'tool_failed') {
     step = {
@@ -92,24 +159,33 @@ export function applyProcessStatus(
       target,
       label,
       status:
-        phase === 'tool_running' ? 'running' : phase === 'tool_failed' ? 'failed' : 'completed',
+        event.status ??
+        (phase === 'tool_running' ? 'running' : phase === 'tool_failed' ? 'failed' : 'completed'),
       summary,
+      hasDetail: event.hasDetail,
     }
   } else {
     return
   }
 
   const index = items.findIndex((item) => item.id === step.id)
-  if (index < 0) {
-    if (items.length < 200) items.push(step)
-  } else {
+  if (index >= 0) {
     const previous = items[index]!
     const fields = Object.fromEntries(
       Object.entries(step).filter(([, value]) => value !== undefined),
     )
     step = { ...previous, ...fields } as API.AgentProcessItem
-    items[index] = step
   }
+
+  if (step.kind !== 'reply') {
+    // 每个状态帧都是该步骤的最新版本，预算延迟或缺少载荷时清除旧详情。
+    const detail =
+      supportsAudit(step) && step.hasDetail && !event.detailDeferred ? event.detail : undefined
+    if (step.kind === 'tool') step.detail = detail?.kind === 'tool' ? detail : undefined
+    else step.detail = detail?.kind === 'build' ? detail : undefined
+  }
+  if (index < 0) admitStep(items, step)
+  else items[index] = step
 
   if (step.kind === 'reply') return '正在规划网站'
   return '正在' + stepLabel(step)
@@ -145,6 +221,7 @@ export function buildProcessFold(
     liveTitle: live?.title ?? '',
     durationMs: record?.durationMs,
     outcome: record?.outcome,
+    truncated: record?.truncated,
     entries,
   }
 }
@@ -184,6 +261,7 @@ export function sameProcessRecord(
     streamed.finishedAt !== saved.finishedAt ||
     streamed.durationMs !== saved.durationMs ||
     streamed.outcome !== saved.outcome ||
+    Boolean(streamed.truncated) !== Boolean(saved.truncated) ||
     streamed.items.length !== saved.items.length
   ) {
     return false
@@ -191,8 +269,25 @@ export function sameProcessRecord(
 
   return streamed.items.every((item, index) => {
     const other = saved.items[index]!
-    return Object.keys({ ...item, ...other }).every(
-      (key) => Reflect.get(item, key) === Reflect.get(other, key),
-    )
+    if (Boolean(Reflect.get(item, 'hasDetail')) !== Boolean(Reflect.get(other, 'hasDetail'))) {
+      return false
+    }
+    return processItemFields.every((key) => Reflect.get(item, key) === Reflect.get(other, key))
+  })
+}
+
+export function cancelRunningProcessItems(items: API.AgentProcessItem[]): API.AgentProcessItem[] {
+  return items.map((item) => {
+    if (item.kind === 'reply' || item.status !== 'running') return item
+    const cancelled = { status: 'cancelled', summary: '已停止' } as const
+    if (
+      item.kind === 'tool' &&
+      supportsAudit(item) &&
+      item.hasDetail &&
+      item.detail?.arguments != null
+    ) {
+      return { ...item, ...cancelled, detail: { ...item.detail, output: null } }
+    }
+    return { ...item, ...cancelled, hasDetail: false, detail: null }
   })
 }

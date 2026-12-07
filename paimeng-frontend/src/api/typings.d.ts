@@ -56,10 +56,38 @@ declare namespace API {
     summary?: string
     status?: AgentProcessStepStatus
     isError?: boolean
+    hasDetail?: boolean
+    detail?: ProcessStepDetail | null
+    detailDeferred?: boolean
   }
 
   type AgentProcessOutcome = 'success' | 'failed' | 'cancelled'
-  type AgentProcessStepStatus = 'running' | 'completed' | 'failed'
+  type AgentProcessStepStatus = 'running' | 'completed' | 'failed' | 'cancelled'
+
+  type ProcessStepDetail =
+    | {
+        kind: 'tool'
+        toolName: string
+        arguments: string
+        output: string | null
+        outputFormat?: 'code' | 'json' | 'text' | null
+        filePath?: string | null
+        truncated?: boolean
+      }
+    | {
+        kind: 'build'
+        stage: 'install' | 'build' | 'workspace' | 'container' | null
+        log: string | null
+        truncated?: boolean
+      }
+
+  type ProcessStepDetailResponse = {
+    messageId: string
+    stepId: string
+    kind: 'tool' | 'build'
+    status: AgentProcessStepStatus
+    detail: ProcessStepDetail
+  }
 
   type AgentProcessItem =
     | { id: string; kind: 'reply'; text: string }
@@ -71,6 +99,8 @@ declare namespace API {
         target?: string
         status: AgentProcessStepStatus
         summary?: string
+        hasDetail?: boolean
+        detail?: Extract<ProcessStepDetail, { kind: 'tool' }> | null
       }
     | {
         id: string
@@ -79,6 +109,8 @@ declare namespace API {
         label?: string
         status: AgentProcessStepStatus
         summary?: string
+        hasDetail?: boolean
+        detail?: Extract<ProcessStepDetail, { kind: 'build' }> | null
       }
 
   type AgentProcessRecord = {
@@ -88,6 +120,7 @@ declare namespace API {
     durationMs: number
     outcome: AgentProcessOutcome
     items: AgentProcessItem[]
+    truncated?: boolean
   }
 
   type ChatTaskTerminalEvent = {

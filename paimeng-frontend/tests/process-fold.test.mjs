@@ -2,9 +2,9 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import test from 'node:test'
-import { compileScript, parse } from '@vue/compiler-sfc'
 import ts from 'typescript'
-import { createRenderer, effectScope, h, nextTick, reactive } from 'vue'
+import { effectScope, h, nextTick, reactive } from 'vue'
+import { createAuditRenderer, loadAuditModule, treeText } from './helpers/audit-components.mjs'
 
 const require = createRequire(import.meta.url)
 function load(path, imports = {}, globals = {}) {
@@ -24,7 +24,13 @@ function load(path, imports = {}, globals = {}) {
   return exports
 }
 
-const { applyProcessStatus, buildProcessFold, formatProcessDuration } = load('utils/processFold.ts')
+const {
+  applyProcessStatus,
+  buildProcessFold,
+  cancelRunningProcessItems,
+  formatProcessDuration,
+  sameProcessRecord,
+} = load('utils/processFold.ts')
 const record = (items) => ({
   version: 1,
   startedAt: '2026-11-29T02:00:00Z',
@@ -119,36 +125,83 @@ test('权威终态覆盖本地过程，旧历史只显示 Markdown 正文，用�
   assert.equal(formatProcessDuration(62_300), '用时 1 分 2 秒')
 })
 
-test('折叠组件按下方可见内容画横线，并标出组内工具、构建和终态失败', async () => {
-  const source = readFileSync(new URL('../src/components/AgentProcessFold.vue', import.meta.url), 'utf8')
-  const script = compileScript(parse(source).descriptor, { id: 'fold', inlineTemplate: true })
-  const code = ts.transpileModule(script.content, {
-    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2021 },
-  }).outputText
-  const exports = {}
-  new Function('require', 'exports', code)((id) => {
-    if (id === '@/components/MarkdownRenderer.vue') return { default: { render: () => null } }
-    if (id === '@/utils/processFold') return load('utils/processFold.ts')
-    return require(id)
-  }, exports)
+test('实时保留第 201 步和 500 步内的构建，溢出按最低层级同级先进先出', () => {
+  const items = []
+  const apply = (phase, itemId, fields) =>
+    applyProcessStatus(items, { taskId: 'task', phase, itemId, ...fields }, '1-0')
+  const tool = (id) => apply('tool_running', id, { toolName: 'readFile', hasDetail: true })
+  const memory = (id) => apply('tool_completed', id, { toolName: 'agentMemory' })
+  for (let i = 1; i <= 200; i++) tool('read-' + i)
+  apply('building', 'build', { hasDetail: true, status: 'running', detail: { kind: 'build', stage: null, log: null } })
+  assert.equal(items[200].id, 'build')
+  assert.equal(buildProcessFold(null, { items, title: '' }).entries[1].step.status, 'running')
+  for (let i = 201; i <= 498; i++) tool('read-' + i)
+  for (let i = 1; i <= 3; i++) memory('memory-' + i)
+  assert.equal(items.length, 500)
+  assert.deepEqual(items.filter(({ toolName }) => toolName === 'agentMemory').map(({ id }) => id), ['memory-3'])
+  tool('read-499')
+  memory('rejected-memory')
+  assert.equal(items.at(-1).id, 'read-499')
+  tool('read-500')
+  assert.equal(items[0].id, 'read-2')
+  apply('building', 'build', { status: 'completed', summary: '构建完成', hasDetail: true })
+  assert.equal(items.find(({ id }) => id === 'build').status, 'completed')
+  assert.equal(items.length, 500)
+  for (let i = 1; i < 500; i++) apply('building', 'protected-' + i, { status: 'completed' })
+  apply('building', 'rejected-build', { status: 'running' })
+  tool('rejected-read')
+  assert.equal(items.length, 500)
+  assert.ok(items.every(({ kind }) => kind === 'build'))
+  assert.ok(items.some(({ id }) => id === 'build'))
+  assert.equal(items.at(-1).id, 'protected-499')
+})
 
-  const node = (tag, text = '') => ({ tag, text, children: [], props: {} })
-  const renderer = createRenderer({
-    createElement: node,
-    createText: (text) => node('#text', text),
-    createComment: (text) => node('#comment', text),
-    insert(child, parent, anchor) {
-      child.parent = parent
-      if (anchor) parent.children.splice(parent.children.indexOf(anchor), 0, child)
-      else parent.children.push(child)
-    },
-    remove(child) { child.parent.children.splice(child.parent.children.indexOf(child), 1) },
-    parentNode: (child) => child.parent,
-    nextSibling: (child) => child.parent.children[child.parent.children.indexOf(child) + 1],
-    setElementText: (child, text) => { child.text = text },
-    setText: (child, text) => { child.text = text },
-    patchProp: (child, key, _previous, value) => { child.props[key] = value },
-  })
+test('500 个审计步骤拒收低层级，新增构建淘汰最早审计工具', () => {
+  const items = []
+  for (let i = 0; i < 500; i++) {
+    applyProcessStatus(items, {
+      taskId: 't', itemId: 'read-' + i, phase: 'tool_completed', toolName: 'readFile', hasDetail: true,
+    }, '1-0')
+  }
+  applyProcessStatus(items, {
+    taskId: 't', itemId: 'memory', phase: 'tool_completed', toolName: 'agentMemory',
+  }, '1-0')
+  assert.equal(items.at(-1).id, 'read-499')
+  applyProcessStatus(items, {
+    taskId: 't', itemId: 'build', phase: 'building', status: 'running',
+  }, '1-0')
+  assert.equal(items[0].id, 'read-1')
+  assert.equal(items.at(-1).id, 'build')
+})
+
+test('取消保留运行工具参数，轻量终态比对忽略详情正文并规范化标记', () => {
+  const start = {
+    id: 'tool', kind: 'tool', toolName: 'readFile', status: 'running', hasDetail: true,
+    detail: { kind: 'tool', toolName: 'readFile', arguments: '{"path":"index.html"}', output: null },
+  }
+  const items = cancelRunningProcessItems([
+    start,
+    { id: 'build', kind: 'build', status: 'running', hasDetail: true, detail: { kind: 'build', log: null } },
+    { id: 'exit', kind: 'tool', toolName: 'exit', status: 'running' },
+  ])
+  const [tool, build, exit] = items
+  assert.equal(start.status, 'running')
+  assert.equal(tool.status, 'cancelled')
+  assert.equal(tool.detail.arguments, start.detail.arguments)
+  assert.equal(tool.detail.output, null)
+  assert.equal(build.hasDetail, false)
+  assert.equal(exit.hasDetail, false)
+  const lightweight = items.map(({ detail, ...item }) => item)
+  const saved = record([lightweight[0], { ...lightweight[1], hasDetail: undefined }, lightweight[2]])
+  assert.equal(sameProcessRecord(record(items), saved), true)
+  assert.equal(sameProcessRecord(record(lightweight), saved), true)
+  assert.equal(sameProcessRecord(record(lightweight), { ...saved, truncated: true }), false)
+  assert.equal(sameProcessRecord(record(lightweight), record([{ ...tool, hasDetail: false }, build, exit])), false)
+})
+
+test('折叠组件按下方可见内容画横线，并标出组内工具、构建和终态失败', async () => {
+  const { default: Fold } = loadAuditModule('components/AgentProcessFold.vue')
+  const { root, renderer, byClass } = createAuditRenderer()
   const items = [
     { id: 'tool-1', kind: 'tool', toolName: 'writeFile', status: 'completed' },
     { id: 'tool-2', kind: 'tool', toolName: 'modifyFile', status: 'failed', summary: '找不到文件' },
@@ -159,14 +212,9 @@ test('折叠组件按下方可见内容画横线，并标出组内工具、构�
     open: true,
     showDivider: false,
   })
-  const root = node('root')
   renderer.createApp({
-    render: () => h(exports.default, { ...state, 'onUpdate:open': (open) => { state.open = open } }),
+    render: () => h(Fold, { ...state, 'onUpdate:open': (open) => { state.open = open } }),
   }).mount(root)
-  const byClass = (name, parent = root) => parent.children.flatMap((child) => [
-    ...(child.props.class?.split(' ').includes(name) ? [child] : []),
-    ...byClass(name, child),
-  ])
 
   const [toggle] = byClass('process-toggle')
   assert.equal(toggle.props['aria-expanded'], true)
@@ -178,7 +226,7 @@ test('折叠组件按下方可见内容画横线，并标出组内工具、构�
   assert.equal(group.props['aria-expanded'], true)
   assert.equal(byClass('is-failed').length, 2)
   assert.ok(!group.props.class.includes('is-failed'))
-  const failedText = byClass('is-failed').map((step) => step.children.map(({ text }) => text).join(''))
+  const failedText = byClass('is-failed').map(treeText)
   assert.match(failedText.join(' '), /找不到文件.*构建超时/)
 
   toggle.props.onClick()

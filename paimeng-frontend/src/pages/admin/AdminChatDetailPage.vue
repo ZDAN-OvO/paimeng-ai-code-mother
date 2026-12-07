@@ -56,6 +56,9 @@
             <ChatHistoryMessages
               :messages="messages"
               restricted
+              can-view-details
+              :app-id="appId"
+              :audit-signal="detailRequest?.signal"
               @update:process-open="setProcessOpen"
             />
           </div>
@@ -228,6 +231,7 @@ function toMessage(record: API.ChatHistory, fallbackKey: string): ChatHistoryMes
 
   return {
     key: record.id ? `history:${record.id}` : fallbackKey,
+    messageId: record.id == null ? undefined : String(record.id),
     type,
     content: getProcessMessageContent(record.message, record.processRecord?.outcome),
     attachments: record.attachments,

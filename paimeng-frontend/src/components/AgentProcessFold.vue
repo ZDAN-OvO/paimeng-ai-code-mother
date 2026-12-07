@@ -1,27 +1,60 @@
 <script setup lang="ts">
-import { computed, ref, useId } from 'vue'
+import { computed, reactive, useId, watch } from 'vue'
 import MarkdownRenderer from '@/components/MarkdownRenderer.vue'
-import { getProcessFoldTitle, type FoldViewModel } from '@/utils/processFold'
+import ProcessStepRow from '@/components/ProcessStepRow.vue'
+import { visibleProcessDetails, type ProcessAuditState } from '@/utils/processAudit'
+import { getProcessFoldTitle, type FoldStep, type FoldViewModel } from '@/utils/processFold'
 
 const props = defineProps<{
   model: FoldViewModel
   open: boolean
   showDivider: boolean
   restricted?: boolean
+  audit?: ProcessAuditState
+  canViewDetails?: boolean
+  loadStepDetail?: (step: FoldStep, retry?: boolean) => void
 }>()
 const emit = defineEmits<{ 'update:open': [open: boolean] }>()
 const id = useId()
-const groups = ref(new Set<string>())
+const localState = reactive<ProcessAuditState>({})
+const state = computed(() => props.audit ?? localState)
 const title = computed(() => getProcessFoldTitle(props.model))
 
-function toggleGroup(id: string) {
-  if (groups.value.has(id)) groups.value.delete(id)
-  else groups.value.add(id)
+function groupIsOpen(steps: readonly { id: string }[]) {
+  return steps.some((step) => state.value.expandedGroupIds?.has(step.id))
 }
 
-function stepDescription(step: { summary?: string; status: API.AgentProcessStepStatus }) {
-  return step.summary || (step.status === 'failed' ? '执行未完成' : '')
+function toggleGroup(steps: readonly { id: string }[]) {
+  const groups = (state.value.expandedGroupIds ??= new Set())
+  if (groupIsOpen(steps)) {
+    for (const step of steps) groups.delete(step.id)
+  } else {
+    for (const step of steps) groups.add(step.id)
+    emit('update:open', true)
+  }
 }
+
+function toggleDetail(stepId: string) {
+  const expanded = (state.value.expandedDetailIds ??= new Set())
+  if (expanded.has(stepId)) expanded.delete(stepId)
+  else {
+    expanded.add(stepId)
+    emit('update:open', true)
+  }
+}
+
+const visibleDetails = computed(() => {
+  if (!props.open || !props.canViewDetails || !state.value.messageId) return []
+  return visibleProcessDetails(props.model, state.value)
+})
+
+watch(
+  visibleDetails,
+  (steps) => {
+    for (const step of steps) props.loadStepDetail?.(step)
+  },
+  { immediate: true, flush: 'post' },
+)
 </script>
 
 <template>
@@ -55,41 +88,43 @@ function stepDescription(step: { summary?: string; status: API.AgentProcessStepS
               :content="entry.text"
               :restricted="restricted"
             />
-            <div
+            <ProcessStepRow
               v-else-if="entry.kind === 'single'"
-              class="process-step"
-              :class="{ 'is-failed': entry.step.status === 'failed' }"
-            >
-              {{ entry.step.label }}
-              <span v-if="stepDescription(entry.step)"> · {{ stepDescription(entry.step) }}</span>
-            </div>
+              :step="entry.step"
+              :can-open="Boolean(canViewDetails && entry.step.hasDetail)"
+              :open="Boolean(state.expandedDetailIds?.has(entry.id))"
+              :cached="state.stepDetails?.get(entry.id)"
+              @toggle="toggleDetail(entry.id)"
+              @retry="loadStepDetail?.(entry.step, true)"
+            />
             <div v-else class="process-group">
               <button
                 type="button"
                 class="fold-title group-toggle"
-                :aria-expanded="groups.has(entry.id)"
+                :aria-expanded="groupIsOpen(entry.steps)"
                 :aria-controls="id + '-group-' + index"
-                @click="toggleGroup(entry.id)"
+                @click="toggleGroup(entry.steps)"
               >
                 {{ entry.label }} <span class="fold-icon" aria-hidden="true" />
               </button>
               <div
                 :id="id + '-group-' + index"
                 class="fold-panel"
-                :class="{ 'is-open': groups.has(entry.id) }"
-                :inert="!groups.has(entry.id)"
-                :aria-hidden="!groups.has(entry.id)"
+                :class="{ 'is-open': groupIsOpen(entry.steps) }"
+                :inert="!groupIsOpen(entry.steps)"
+                :aria-hidden="!groupIsOpen(entry.steps)"
               >
                 <div class="fold-clip">
-                  <div
+                  <ProcessStepRow
                     v-for="step in entry.steps"
                     :key="step.id"
-                    class="process-step"
-                    :class="{ 'is-failed': step.status === 'failed' }"
-                  >
-                    {{ step.label }}
-                    <span v-if="stepDescription(step)"> · {{ stepDescription(step) }}</span>
-                  </div>
+                    :step="step"
+                    :can-open="Boolean(canViewDetails && step.hasDetail)"
+                    :open="Boolean(state.expandedDetailIds?.has(step.id))"
+                    :cached="state.stepDetails?.get(step.id)"
+                    @toggle="toggleDetail(step.id)"
+                    @retry="loadStepDetail?.(step, true)"
+                  />
                 </div>
               </div>
             </div>
@@ -97,6 +132,7 @@ function stepDescription(step: { summary?: string; status: API.AgentProcessStepS
         </div>
       </div>
     </div>
+    <p v-if="open && model.truncated" class="process-truncated">部分过程记录已截断</p>
     <div v-if="showDivider" class="process-divider" />
   </div>
 </template>
@@ -107,7 +143,7 @@ function stepDescription(step: { summary?: string; status: API.AgentProcessStepS
   color: var(--muted);
   font-size: 13px;
 }
-.fold-title {
+.agent-process :deep(.fold-title) {
   display: inline-flex;
   align-items: center;
   gap: 4px;
@@ -122,11 +158,13 @@ function stepDescription(step: { summary?: string; status: API.AgentProcessStepS
   transition: color 0.35s ease;
 }
 .fold-title.is-live,
-.process-toggle:hover {
+.process-toggle:hover,
+.agent-process :deep(.group-toggle:hover),
+.agent-process :deep(.step-toggle:hover:not(.is-failed)) {
   color: var(--orange-ink);
 }
 .fold-title.is-failed,
-.process-step.is-failed {
+.agent-process :deep(.process-step.is-failed) {
   color: #a33227;
 }
 .fold-title.is-live::before {
@@ -136,17 +174,22 @@ function stepDescription(step: { summary?: string; status: API.AgentProcessStepS
   background: var(--orange);
   content: '';
 }
-.fold-icon {
+.agent-process :deep(.fold-title:focus-visible) {
+  outline: 2px solid var(--orange-ink);
+  outline-offset: 2px;
+}
+.agent-process :deep(.fold-icon) {
   width: 10px;
   height: 10px;
   display: inline-grid;
   place-items: center;
+  flex: none;
   color: inherit;
   transition:
     color 0.35s ease,
     transform 0.22s ease;
 }
-.fold-icon::before {
+.agent-process :deep(.fold-icon::before) {
   width: 5px;
   height: 5px;
   border-top: 1px solid;
@@ -154,27 +197,33 @@ function stepDescription(step: { summary?: string; status: API.AgentProcessStepS
   transform: rotate(45deg);
   content: '';
 }
-.fold-title[aria-expanded='true'] > .fold-icon {
+.agent-process :deep(.fold-title[aria-expanded='true'] > .fold-icon) {
   transform: rotate(90deg);
 }
-.fold-panel {
+.agent-process :deep(.fold-panel) {
   display: grid;
   grid-template-rows: 0fr;
+  grid-template-columns: minmax(0, 1fr);
   transition: grid-template-rows 0.22s ease;
 }
-.fold-panel.is-open {
+.agent-process :deep(.fold-panel.is-open) {
   grid-template-rows: 1fr;
 }
-.fold-clip {
+.agent-process :deep(.fold-clip) {
   min-height: 0;
+  min-width: 0;
   overflow: hidden;
 }
 .fold-items > * {
   margin-top: 5px;
 }
-.process-step {
+.agent-process :deep(.process-step) {
   padding: 2px 0;
   overflow-wrap: anywhere;
+}
+.process-truncated {
+  margin: 4px 0 0;
+  font-size: 12px;
 }
 .process-divider {
   margin-top: 10px;
@@ -186,9 +235,9 @@ function stepDescription(step: { summary?: string; status: API.AgentProcessStepS
   }
 }
 @media (prefers-reduced-motion: reduce) {
-  .fold-panel,
-  .fold-title,
-  .fold-icon {
+  .agent-process :deep(.fold-panel),
+  .agent-process :deep(.fold-title),
+  .agent-process :deep(.fold-icon) {
     transition: none;
   }
 }
