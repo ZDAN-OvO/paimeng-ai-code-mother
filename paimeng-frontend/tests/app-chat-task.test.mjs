@@ -4,7 +4,8 @@ import { createRequire } from 'node:module'
 import test from 'node:test'
 import { compileScript, parse } from '@vue/compiler-sfc'
 import ts from 'typescript'
-import { createRenderer, reactive } from 'vue'
+import { createRenderer, h, reactive } from 'vue'
+import { createAuditRenderer, loadAuditModule, treeText } from './helpers/audit-components.mjs'
 
 const require = createRequire(import.meta.url)
 const transpile = (source) =>
@@ -25,6 +26,7 @@ const historyApiCode = readTypeScript('api/chatHistoryController.ts')
 const editorCode = readTypeScript('utils/visualEditor.ts')
 const attachmentsCode = readTypeScript('composables/useImageAttachments.ts')
 const processCode = readTypeScript('utils/processFold.ts')
+const auditCode = readTypeScript('utils/processAudit.ts')
 
 const appId = '1900000000000000059'
 const time = '2026-11-25T21:32:01'
@@ -86,6 +88,10 @@ function mountChat(t, server) {
       return server.cancel(url.split('/').at(-2), config)
     }
     if (url === '/app/chat/images/upload') return server.upload(config.data.get('file'), config)
+    if (url.includes('/process-steps/')) {
+      const [, messageId, stepId] = /\/messages\/([^/]+)\/process-steps\/([^/]+)$/.exec(url)
+      return server.detail(messageId, decodeURIComponent(stepId), config)
+    }
     if (url.startsWith('/chatHistory/app/')) {
       const result = await server.history(config.params, url.split('/').at(-1))
       return Array.isArray(result) ? response({ records: result }) : result
@@ -165,6 +171,7 @@ function mountChat(t, server) {
         '@/api/appTaskController': taskApi,
       }),
       '@/utils/processFold': evaluate(processCode, {}),
+      '@/utils/processAudit': evaluate(auditCode, {}),
       '@/config/env': env,
       '@/utils/codeGenTypes': { CodeGenTypeEnum: { HTML: 'html' } },
       '@/utils/visualEditor': evaluate(
@@ -199,10 +206,26 @@ function mountChat(t, server) {
       clearTimeout: (id) => timers.delete(id),
     },
   ).default
-  component.render = () => null
-  const renderer = createRenderer({ createComment: () => ({}), insert() {}, remove() {} })
+  const auditView = server.renderAudit ? createAuditRenderer() : undefined
+  if (auditView) {
+    const { default: History } = loadAuditModule('components/ChatHistoryMessages.vue', {
+      '@/api/chatHistoryController': historyApi,
+    })
+    component.render = (_ctx, _cache, _props, setup) => {
+      return h(History, {
+        messages: setup.messages,
+        canViewDetails: setup.isOwner || setup.isAdmin,
+        restricted: !setup.isOwner,
+        appId: setup.appId,
+        'onUpdate:processOpen': setup.setProcessOpen,
+      })
+    }
+  } else {
+    component.render = () => null
+  }
+  const renderer = auditView?.renderer ?? createRenderer({ createComment: () => ({}), insert() {}, remove() {} })
   const app = renderer.createApp(component)
-  const state = app.mount({}).$.setupState
+  const state = app.mount(auditView?.root ?? {}).$.setupState
   let mounted = true
   const unmount = () => {
     if (mounted) app.unmount()
@@ -216,6 +239,7 @@ function mountChat(t, server) {
     state,
     streams,
     requests,
+    auditView,
     notices,
     unmount,
     pendingTimers: () => [...timers.values()].map(({ delay }) => delay),
@@ -928,6 +952,276 @@ const stoppedProcess = {
   items: [{ id: 'reply-saved', kind: 'reply', text: '历史中保存的过程' }],
 }
 const businessError = (message, data) => ({ data: { code: 40000, message, data } })
+
+const auditTool = (toolName, argumentsText, output = null) => ({
+  kind: 'tool', toolName, arguments: argumentsText, output, outputFormat: 'text',
+})
+const auditResponse = (messageId, stepId, detail) =>
+  response({ messageId, stepId, status: 'completed', kind: detail.kind, detail })
+const auditRequests = (tab) => tab.requests.filter(({ url }) => url.includes('/process-steps/'))
+
+for (const matchById of [true, false]) {
+  test(`详情与分组按成员迁移到历史消息（${matchById ? '任务 ID' : '过程记录比对'}）`, async (t) => {
+    const taskId = 'audit-regroup'
+    let records = [row(3, 'user', '本轮请求'), ...oldHistory]
+    const tab = mountChat(t, {
+      renderAudit: true,
+      active: () => active(taskId),
+      history: () => records,
+      detail: (messageId, stepId) => auditResponse(messageId, stepId, auditTool('readFile', '{}', '历史详情-' + stepId)),
+    })
+    await flush()
+    const [memory, read2, read3] = ['agent-memory-1', 'read2', 'read3']
+    const items = ['read1', memory, read2, read3].map((id) =>
+      id === memory
+        ? { id, kind: 'tool', toolName: 'agentMemory', label: '应用长期记忆', status: 'completed' }
+        : { id, kind: 'tool', toolName: 'readFile', status: 'completed', hasDetail: true },
+    )
+    const stream = tab.streams[0]
+    for (const [index, item] of items.entries()) {
+      stream.emit('status', '500-' + index, {
+        taskId, phase: 'tool_completed', itemId: item.id, ...item,
+        detail: item.hasDetail ? auditTool('readFile', '{}', '实时详情-' + item.id) : undefined,
+      })
+    }
+    await flush()
+    const view = tab.auditView
+    view.byClass('group-toggle')[0].props.onClick()
+    await flush()
+    view.byClass('step-toggle')[1].props.onClick()
+    await flush()
+    assert.deepEqual([...tab.state.messages.at(-1).expandedGroupIds], [read2, read3])
+    assert.match(treeText(view.byClass('process-step-detail')[0]), /实时详情-read2/)
+    assert.equal(auditRequests(tab).length, 0)
+
+    tab.state.messagesContainer = { scrollTop: 37, scrollHeight: 300 }
+    stream.emit('message', '500-4', { taskId, d: '最终摘要开始' })
+    assert.equal(tab.state.messages.at(-1).processOpen, true)
+    assert.equal(tab.state.messages.at(-1).manualProcessOpen, true)
+    const [first, memoryItem, second, third] = items
+    const terminal = {
+      ...stoppedProcess, outcome: 'success', items: [first, second, third, memoryItem],
+    }
+    const history = { ...terminal, items: [first, second, third, { ...memoryItem, hasDetail: false }] }
+    records = [
+      { ...row(4, 'ai', '最终摘要'), taskId: matchById ? taskId : undefined, processRecord: history },
+      ...records,
+    ]
+    stream.emit('done', '500-5', { taskId, status: 'success', processRecord: terminal })
+    await flush()
+
+    const saved = tab.state.messages.at(-1)
+    assert.equal(saved.key, 'history:4')
+    assert.equal(saved.processOpen, true)
+    assert.equal(tab.state.messagesContainer.scrollTop, 37)
+    assert.equal(saved.process.entries[0].id, 'read1')
+    assert.equal(view.byClass('group-toggle')[0].props['aria-expanded'], true)
+    assert.equal(view.byClass('step-toggle')[1].props['aria-expanded'], true)
+    assert.match(treeText(view.byClass('process-step-detail')[0]), /历史详情-read2/)
+    assert.equal(saved.stepDetails.get(read3).detail.output, '实时详情-read3')
+    assert.deepEqual(auditRequests(tab).map(({ url }) => url.split('/').at(-1)), [read2])
+    view.byClass('step-toggle')[2].props.onClick()
+    await flush()
+    assert.match(treeText(view.byClass('process-step-detail')[1]), /历史详情-read3/)
+    assert.deepEqual(auditRequests(tab).map(({ url }) => url.split('/').at(-1)), [read2, read3])
+  })
+}
+
+test('轻量终态首次展开只用最新缓存，历史同步仅补拉已开步骤，拒绝时清除缓存', async (t) => {
+  const taskId = 'audit-deferred'
+  let records = oldHistory
+  let resolveHistory
+  const pendingDetail = new Map()
+  const tab = mountChat(t, {
+    renderAudit: true,
+    active: () => active(taskId),
+    history: () => records,
+    detail: (messageId, stepId, config) => {
+      assert.equal(messageId, '4')
+      assert.equal(config.method, 'GET')
+      return new Promise((resolve) => pendingDetail.set(stepId, resolve))
+    },
+  })
+  await flush()
+  const stream = tab.streams[0]
+  const events = [
+    ['tool_completed', 'cached', 'readFile', { detail: auditTool('readFile', '{}', '最新实时输出') }],
+    ['tool_completed', 'missing', 'writeFile', { detailDeferred: true }],
+    ['tool_running', 'web:deferred', 'searchWeb', { detail: auditTool('searchWeb', '{"query":"开始时的参数"}') }],
+    ['tool_completed', 'web:deferred', 'searchWeb', { detailDeferred: true }],
+    ['tool_completed', 'closed', 'publishImage', { detailDeferred: true }],
+  ]
+  for (const [index, [phase, itemId, toolName, fields]] of events.entries()) {
+    stream.emit('status', '501-' + index, { taskId, phase, itemId, toolName, hasDetail: true, ...fields })
+    if (phase === 'tool_running') {
+      await flush()
+      assert.match(tab.state.messages.at(-1).stepDetails.get(itemId).detail.arguments, /开始时的参数/)
+    }
+  }
+  await flush()
+  const items = events.filter(([phase]) => phase === 'tool_completed').map(([, id, toolName]) => ({
+    id, kind: 'tool', toolName, status: 'completed', hasDetail: true,
+  }))
+  const terminal = { ...stoppedProcess, items, outcome: 'success' }
+  records = new Promise((resolve) => { resolveHistory = resolve })
+  stream.emit('done', '501-5', { taskId, status: 'success', processRecord: terminal })
+  await flush()
+  assert.equal(tab.state.messages.at(-1).processOpen, false)
+  const view = tab.auditView
+  view.byClass('process-toggle')[0].props.onClick()
+  await flush()
+  for (const toggle of view.byClass('step-toggle').slice(0, 3)) toggle.props.onClick()
+  await flush()
+  const panels = () => view.byClass('process-step-detail')
+  const copyButtons = (panel) => view.findAll((node) => node.props['aria-label']?.startsWith('复制'), panel)
+  assert.match(treeText(panels()[0]), /最新实时输出/)
+  for (const panel of panels().slice(1)) {
+    assert.match(treeText(panel), /详情待同步/)
+    assert.doesNotMatch(treeText(panel), /开始时的参数/)
+    assert.ok(copyButtons(panel).every(({ props }) => props.disabled))
+  }
+  assert.equal(auditRequests(tab).length, 0)
+  resolveHistory([{ ...row(4, 'ai', '结果已同步'), taskId, processRecord: terminal }, ...oldHistory])
+  await flush()
+  assert.deepEqual([...pendingDetail.keys()], ['cached', 'missing', 'web:deferred'])
+  assert.equal(auditRequests(tab).length, 3)
+  assert.match(auditRequests(tab)[2].url, /web%3Adeferred$/)
+  view.byClass('step-toggle')[0].props.onClick()
+  await flush()
+  view.byClass('step-toggle')[0].props.onClick()
+  await flush()
+  assert.equal(auditRequests(tab).length, 3)
+
+  pendingDetail.get('cached')({ data: { code: 40101 } })
+  pendingDetail.get('missing')(auditResponse('4', 'missing', auditTool('writeFile', '{}', '补拉写入结果')))
+  pendingDetail.get('web:deferred')(businessError('暂时失败'))
+  await flush()
+  assert.match(treeText(panels()[0]), /无权查看详情/)
+  assert.doesNotMatch(treeText(panels()[0]), /最新实时输出/)
+  assert.equal(copyButtons(panels()[0]).length, 0)
+  assert.equal(tab.state.messages.at(-1).stepDetails.get('cached').detail, undefined)
+  assert.match(treeText(panels()[1]), /补拉写入结果/)
+  assert.match(treeText(panels()[2]), /详情加载失败/)
+  assert.equal(auditRequests(tab).length, 3)
+  view.byClass('detail-action', panels()[2]).find((button) => treeText(button) === '重试').props.onClick()
+  await flush()
+  assert.equal(auditRequests(tab).length, 4)
+  pendingDetail.get('web:deferred')(
+    auditResponse('4', 'web:deferred', auditTool('searchWeb', '{}', '重试取得输出')),
+  )
+  await flush()
+  assert.match(treeText(panels()[2]), /重试取得输出/)
+})
+
+test('仅收到取消快照且历史读取失败时，本地收敛工具和构建，停止行不标红', async (t) => {
+  const taskId = 'audit-cancel-snapshot'
+  let snapshot = active(taskId)
+  let records = oldHistory
+  const tab = mountChat(t, {
+    renderAudit: true,
+    active: () => snapshot,
+    history: () => records,
+    cancel: () => response({ taskId, status: 'running' }),
+  })
+  await flush()
+  const stream = tab.streams[0]
+  stream.emit('status', '502-1', {
+    taskId, phase: 'tool_running', itemId: 'tool', toolName: 'readFile', hasDetail: true,
+    detail: auditTool('readFile', '{"path":"index.html"}'),
+  })
+  stream.emit('status', '502-2', { taskId, phase: 'tool_running', itemId: 'old-tool', toolName: 'writeFile' })
+  stream.emit('status', '502-3', {
+    taskId, phase: 'building', itemId: 'build', status: 'running', hasDetail: true,
+    detail: { kind: 'build', stage: null, log: null },
+  })
+  await flush()
+  const view = tab.auditView
+  view.byClass('step-toggle')[0].props.onClick()
+  view.byClass('step-toggle')[1].props.onClick()
+  await flush()
+  assert.equal(view.byClass('process-step-detail').length, 2)
+  assert.match(treeText(view.byClass('process-step-detail')[0]), /执行中/)
+  assert.match(treeText(view.byClass('process-step-detail')[1]), /执行中/)
+  await tab.state.stopGeneration()
+  snapshot = active(taskId, 'cancelled')
+  records = businessError('历史暂不可用')
+  tab.runTimers(5000)
+  await flush()
+  const message = tab.state.messages.at(-1)
+  assert.equal(message.key, 'task:' + taskId + ':ai')
+  assert.equal(message.process.outcome, 'cancelled')
+  assert.deepEqual(message.process.entries.map(({ step }) => [step.status, step.hasDetail]), [
+    ['cancelled', true], ['cancelled', false], ['cancelled', false],
+  ])
+  assert.deepEqual([...message.expandedDetailIds], ['tool'])
+  assert.equal(view.byClass('step-toggle').length, 1)
+  assert.equal(view.byClass('is-failed').length, 0)
+  assert.doesNotMatch(treeText(view.root), /执行中/)
+  assert.match(treeText(view.byClass('process-step-detail')[0]), /index\.html.*已停止/s)
+})
+
+test('打开的实时构建详情从执行中更新为具体阶段与完整日志', async (t) => {
+  const taskId = 'audit-build'
+  const tab = mountChat(t, {
+    renderAudit: true,
+    active: () => active(taskId),
+    history: () => oldHistory,
+  })
+  await flush()
+  const stream = tab.streams[0]
+  const frame = { taskId, phase: 'building', itemId: 'build-1', hasDetail: true }
+  stream.emit('status', '503-1', {
+    ...frame, status: 'running', detail: { kind: 'build', stage: null, log: null },
+  })
+  await flush()
+  const view = tab.auditView
+  view.byClass('step-toggle')[0].props.onClick()
+  await flush()
+  assert.match(treeText(view.byClass('process-step-detail')[0]), /执行中/)
+  stream.emit('status', '503-2', {
+    ...frame, status: 'failed', summary: '构建失败',
+    detail: { kind: 'build', stage: 'install', log: '安装阶段\n依赖解析出错' },
+  })
+  await flush()
+  const panel = treeText(view.byClass('process-step-detail')[0])
+  assert.match(panel, /安装依赖.*安装阶段\n依赖解析出错/)
+  assert.doesNotMatch(panel, /执行中/)
+  assert.equal(view.byClass('step-toggle')[0].props['aria-expanded'], true)
+  assert.equal(view.byClass('is-failed').length, 1)
+  assert.equal(auditRequests(tab).length, 0)
+})
+
+test('创作端其他作品只读访客无详情入口，管理员点击后才读取详情', async (t) => {
+  const record = {
+    ...stoppedProcess, outcome: 'success',
+    items: [{ id: 'read', kind: 'tool', toolName: 'readFile', status: 'completed', hasDetail: true }],
+  }
+  for (const userRole of ['user', 'admin']) {
+    const tab = mountChat(t, {
+      renderAudit: true,
+      user: { id: '789', userRole },
+      active: () => assert.fail('非作品所有者不应订阅生成任务'),
+      history: () => [{ ...row(2, 'ai', '已保存'), processRecord: record }, oldHistory[1]],
+      detail: (messageId, stepId) => auditResponse(messageId, stepId, auditTool('readFile', '{}', '历史读取成功')),
+    })
+    await flush()
+    const view = tab.auditView
+    assert.equal(tab.state.isOwner, false)
+    assert.equal(auditRequests(tab).length, 0)
+    if (userRole === 'user') {
+      assert.equal(view.byClass('step-toggle').length, 0)
+      assert.equal(tab.state.workspaceError, '你没有权限查看此作品的对话。')
+    } else {
+      view.byClass('process-toggle')[0].props.onClick()
+      await flush()
+      assert.equal(auditRequests(tab).length, 0)
+      view.byClass('step-toggle')[0].props.onClick()
+      await flush()
+      assert.equal(auditRequests(tab).length, 1)
+      assert.match(treeText(view.byClass('process-step-detail')[0]), /历史读取成功/)
+    }
+  }
+})
 
 test('刷新恢复提交阶段，运行中 Enter 保留草稿，提交阶段禁止取消', async (t) => {
   const taskId = 'committing-task'

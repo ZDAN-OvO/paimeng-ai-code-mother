@@ -1,13 +1,12 @@
 <script lang="ts">
-import type { FoldViewModel } from '@/utils/processFold'
+import type { ProcessAuditState } from '@/utils/processAudit'
 
-export interface ChatHistoryMessage {
+export interface ChatHistoryMessage extends ProcessAuditState {
   key: string
   type: 'user' | 'ai'
   content: string
   attachments?: API.ChatImageAttachment[] | null
   allowImageRequests?: boolean
-  process?: FoldViewModel
   processOpen?: boolean
   error?: string
 }
@@ -17,9 +16,72 @@ export interface ChatHistoryMessage {
 import AgentProcessFold from '@/components/AgentProcessFold.vue'
 import MarkdownRenderer from '@/components/MarkdownRenderer.vue'
 import MessageImageGrid from '@/components/MessageImageGrid.vue'
+import { getProcessStepDetail } from '@/api/chatHistoryController'
+import type { FoldStep } from '@/utils/processFold'
 
-defineProps<{ messages: readonly Message[]; restricted?: boolean }>()
+const props = defineProps<{
+  messages: readonly Message[]
+  restricted?: boolean
+  canViewDetails?: boolean
+  appId?: string
+  auditSignal?: AbortSignal
+}>()
 const emit = defineEmits<{ 'update:process-open': [entry: Message, open: boolean] }>()
+
+async function loadStepDetail(entry: Message, step: FoldStep, retry?: boolean) {
+  const { appId, auditSignal } = props
+  if (
+    !props.canViewDetails ||
+    !appId ||
+    !entry.messageId ||
+    !step.hasDetail ||
+    auditSignal?.aborted
+  )
+    return
+  const messageId = entry.messageId
+  const { id: stepId, status } = step
+  entry.stepDetails ??= new Map()
+  const cache = entry.stepDetails
+  const cached = cache.get(stepId)
+  if (cached?.request && (!retry || cached.request === 'loading' || cached.request === 'ready'))
+    return
+  cache.set(stepId, { status, detail: cached?.detail, request: 'loading' })
+  const pending = cache.get(stepId)
+  const isCurrent = () =>
+    !auditSignal?.aborted &&
+    props.canViewDetails &&
+    props.appId === appId &&
+    cache.get(stepId) === pending
+
+  try {
+    const {
+      data: { code, data },
+    } = await getProcessStepDetail(appId, messageId, stepId, auditSignal)
+    if (!isCurrent()) return
+    if ([40100, 40101, 40300].includes(code)) {
+      cache.set(stepId, { status, request: 'denied' })
+    } else if (
+      code === 0 &&
+      data &&
+      String(data.messageId) === messageId &&
+      data.stepId === stepId &&
+      data.kind === step.kind &&
+      data.detail?.kind === step.kind &&
+      data.status === status
+    ) {
+      cache.set(stepId, { status, detail: data.detail, request: 'ready' })
+    } else {
+      cache.set(stepId, { status, request: 'error' })
+    }
+  } catch (error) {
+    if (!isCurrent()) return
+    const httpStatus = (error as { response?: { status?: number } } | null)?.response?.status
+    cache.set(stepId, {
+      status,
+      request: httpStatus === 401 || httpStatus === 403 ? 'denied' : 'error',
+    })
+  }
+}
 </script>
 
 <template>
@@ -43,6 +105,9 @@ const emit = defineEmits<{ 'update:process-open': [entry: Message, open: boolean
             :restricted="restricted"
             :open="entry.processOpen ?? false"
             :show-divider="Boolean(entry.content.trim() || entry.error)"
+            :audit="entry"
+            :can-view-details="canViewDetails"
+            :load-step-detail="(step, retry) => loadStepDetail(entry, step, retry)"
             @update:open="emit('update:process-open', entry, $event)"
           />
           <MarkdownRenderer

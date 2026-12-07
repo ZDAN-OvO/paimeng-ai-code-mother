@@ -2,6 +2,19 @@
 /* eslint-disable */
 import request from '@/request'
 
+export function getProcessStepDetail(
+  appId: string,
+  messageId: string,
+  stepId: string,
+  signal?: AbortSignal,
+) {
+  const messagePath = `/chatHistory/app/${encodeURIComponent(appId)}/messages/${encodeURIComponent(messageId)}`
+  return request<API.ChatTaskResponse<API.ProcessStepDetailResponse>>(
+    `${messagePath}/process-steps/${encodeURIComponent(stepId)}`,
+    { method: 'GET', signal },
+  )
+}
+
 /** 此处后端没有提供注释 POST /chatHistory/admin/list/page/vo */
 export async function listAllChatHistoryByPageForAdmin(
   body: API.ChatHistoryQueryRequest,
