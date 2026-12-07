@@ -21,12 +21,12 @@ import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
 import net from 'node:net'
-import { acquireLifecycleLock, lifecycleLockPort } from './paimeng-lifecycle-lock.mjs'
+import { acquireLifecycleLock, lifecycleLockAddress } from './paimeng-lifecycle-lock.mjs'
 import { openServiceLog } from './paimeng-service-log.mjs'
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const LOG_DIR = join(ROOT, 'tmp', 'logs')
-const LOCK_PORT = lifecycleLockPort(ROOT)
+const LOCK_ADDRESS = lifecycleLockAddress(ROOT)
 const IS_WIN = process.platform === 'win32'
 const COMPOSE_FILE = join(ROOT, 'deploy', 'compose.local.yml')
 const COMPOSE_PROJECT = 'paimeng-dev-' + createHash('sha256').update(ROOT.toLowerCase()).digest('hex').slice(0, 12)
@@ -142,7 +142,7 @@ function serviceState(service) {
 }
 
 async function withLifecycleLock(action) {
-  const lock = await acquireLifecycleLock({ port: LOCK_PORT })
+  const lock = await acquireLifecycleLock(LOCK_ADDRESS)
   try {
     return await action()
   } finally {
