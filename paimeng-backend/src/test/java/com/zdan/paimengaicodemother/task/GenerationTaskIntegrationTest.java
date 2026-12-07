@@ -2,6 +2,7 @@ package com.zdan.paimengaicodemother.task;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import com.zaxxer.hikari.HikariConfig;
@@ -51,6 +52,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -113,6 +115,8 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
+import static com.zdan.paimengaicodemother.task.ProcessDetailBudgetTest.audit;
+import static com.zdan.paimengaicodemother.task.ProcessDetailBudgetTest.build;
 
 @EnabledIfEnvironmentVariable(named = "PG_TEST_JDBC_URL", matches = "jdbc:postgresql:.+")
 @EnabledIfEnvironmentVariable(named = "TASK_REDIS_URL", matches = "rediss?://.+/2")
@@ -1378,6 +1382,259 @@ class GenerationTaskIntegrationTest {
     }
 
     @Test
+    void deferredToolStartSurvivesRestartAndReplayUsesOriginalCursorAndBuildReservation() throws Exception {
+        var task = seedTask();
+        var snapshot = new ProcessSnapshot(Instant.now());
+        store.ownDelivery(app, session -> session.start(task.id()));
+        var lease = events.acquire(app, task.id());
+        assertThat(lease).isNotNull();
+        String stream = prefix + "stream:" + task.id();
+        for (int i = 1; i <= 500; i++) {
+            appendAuditStatus(lease, snapshot, mapper.createObjectNode().put("phase", "process_reply")
+                    .put("itemId", "reply-" + i).put("text", "实时过程"));
+        }
+        String control = Character.toString(1);
+        var oneTooLarge = ProcessDetailBudgetTest.status(audit("tc-oversized", "completed",
+                control.repeat(65536), control.repeat(24000)));
+        assertThat(ProcessRecord.bytes(oneTooLarge.path("detail"))).isGreaterThan(ProcessRecord.MAX_DETAIL_BYTES);
+        var prior = redis.<String, String>opsForStream().reverseRange(stream, Range.unbounded(),
+                org.springframework.data.redis.connection.Limit.limit().count(1)).getFirst().getId().getValue();
+        appendAuditStatus(lease, snapshot, oneTooLarge);
+        var limited = mapper.readTree(events.read(task.id(), prior).getFirst().getValue().get("data"));
+        assertThat(limited.path("detailDeferred").booleanValue()).isTrue();
+        assertThat(limited.has("detail")).isFalse();
+        assertThat(redis.hasKey(stream + ":detail-budget")).isFalse();
+        String args = "\\".repeat(65536);
+        String output = "\"".repeat(24000);
+        var started = ProcessDetailBudgetTest.status(audit("tc-sampling", "running", args, null));
+        var finished = ProcessDetailBudgetTest.status(audit("tc-sampling", "completed", args, output));
+        int startBytes = ProcessRecord.bytes(started.path("detail"));
+        int finishBytes = ProcessRecord.bytes(finished.path("detail"));
+        int used = 0;
+        int sequence = 0;
+        while (used + startBytes + finishBytes <= TaskEventStreamService.TOOL_DETAIL_BUDGET) {
+            String itemId = "tc-" + ++sequence;
+            appendAuditStatus(lease, snapshot, started.deepCopy().put("itemId", itemId));
+            appendAuditStatus(lease, snapshot, finished.deepCopy().put("itemId", itemId));
+            used += startBytes + finishBytes;
+        }
+        while (used + startBytes <= TaskEventStreamService.TOOL_DETAIL_BUDGET) {
+            appendAuditStatus(lease, snapshot, started.deepCopy().put("itemId", "tc-extra-" + ++sequence));
+            used += startBytes;
+        }
+        assertThat(redis.opsForHash().get(stream + ":detail-budget", "tools")).isEqualTo(Integer.toString(used));
+        var records = redis.<String, String>opsForStream().reverseRange(stream, Range.unbounded(),
+                org.springframework.data.redis.connection.Limit.limit().count(1));
+        String cursor = records.getFirst().getId().getValue();
+        assertThat(redis.getExpire(stream)).isEqualTo(-1);
+        assertThat(redis.getExpire(stream + ":recovery")).isEqualTo(-1);
+        assertThat(redis.getExpire(stream + ":detail-budget")).isEqualTo(-1);
+
+        var running = started.deepCopy().put("itemId", "tc-stopped");
+        var stale = new TaskEventStreamService.Lease(app, task.id(), "stale-token");
+        long lengthBefore = redis.opsForStream().size(stream);
+        var staleSnapshot = new ProcessSnapshot(Instant.now());
+        assertThat(events.appendStatus(stale, running, staleSnapshot.accept(running))).isFalse();
+        assertThat(redis.opsForStream().size(stream)).isEqualTo(lengthBefore);
+        assertThat(redis.opsForHash().get(stream + ":detail-budget", "total")).isEqualTo(Integer.toString(used));
+        appendAuditStatus(lease, snapshot, running);
+        String log = "\"".repeat(204800);
+        var buildDone = ProcessDetailBudgetTest.status(build(1, "completed", log));
+        appendAuditStatus(lease, snapshot, ProcessDetailBudgetTest.status(build(1, "running", null)));
+        appendAuditStatus(lease, snapshot, buildDone);
+        appendAuditStatus(lease, snapshot, ProcessDetailBudgetTest.status(build(2, "running", null)));
+        for (int i = 1; i <= 35; i++) {
+            appendAuditStatus(lease, snapshot, finished.deepCopy().put("itemId", "tc-overflow-" + i));
+        }
+        assertThat(ProcessRecord.bytes(snapshot.finish("cancelled"))).isLessThanOrEqualTo(ProcessRecord.MAX_BYTES);
+        var recoveryFields = redis.<String, String>opsForHash().entries(stream + ":recovery");
+        assertThat(recoveryFields).containsKeys("step:tc-stopped", "step:tc-1", "step:bld-1")
+                .doesNotContainKey("step:reply-1");
+        long recoveryBytes = recoveryFields.entrySet().stream()
+                .mapToLong(entry -> ProcessRecord.utf8(entry.getKey()) + ProcessRecord.utf8(entry.getValue())).sum();
+        assertThat(recoveryBytes).isLessThanOrEqualTo(ProcessRecord.MAX_BYTES);
+        store.ownDelivery(app, session -> assertThat(session.requestCancel(task.id())).isTrue());
+        events.release(app, task.id());
+        var recovery = coordinator(mock(GenerationRateLimitService.class));
+        recovery.runOrRecover(task.id(), app);
+        assertThat(runs.get()).isZero();
+        var persisted = committed.get(task.id().toString()).path("processRecord");
+        var savedItems = new java.util.HashMap<String, JsonNode>();
+        persisted.path("items").forEach(item -> savedItems.put(item.path("id").asText(), item));
+        assertThat(savedItems).hasSize(500).containsKey("reply-500").doesNotContainKey("reply-1");
+        assertThat(persisted.path("truncated").booleanValue()).isTrue();
+        assertThat(savedItems.get("tc-1").at("/detail/truncated").booleanValue()).isTrue();
+        assertThat(savedItems.get("tc-overflow-35").at("/detail/output").asText()).isEqualTo(output);
+        assertThat(savedItems.get("tc-stopped").path("status").asText()).isEqualTo("cancelled");
+        assertThat(savedItems.get("tc-stopped").at("/detail/arguments").asText()).isEqualTo(args);
+        assertThat(savedItems.get("tc-stopped").at("/detail/output").isNull()).isTrue();
+        assertThat(savedItems.get("bld-1").at("/detail/log").asText()).isEqualTo(log);
+        assertThat(savedItems.get("bld-2").path("status").asText()).isEqualTo("cancelled");
+        assertThat(savedItems.get("bld-2").path("hasDetail").booleanValue()).isFalse();
+        assertThat(savedItems.get("bld-2").path("detail").isNull()).isTrue();
+        var replay = events.read(task.id(), cursor);
+        var deferred = mapper.readTree(replay.getFirst().getValue().get("data"));
+        assertThat(deferred.path("itemId").asText()).isEqualTo("tc-stopped");
+        assertThat(deferred.path("phase").asText()).isEqualTo("tool_running");
+        assertThat(deferred.path("hasDetail").booleanValue()).isTrue();
+        assertThat(deferred.path("detailDeferred").booleanValue()).isTrue();
+        assertThat(deferred.has("detail")).isFalse();
+        assertThat(mapper.readTree(replay.get(2).getValue().get("data")).path("detail"))
+                .isEqualTo(buildDone.path("detail"));
+        assertThat(events.contains(task.id(), cursor)).isTrue();
+        for (String key : List.of(stream, stream + ":terminal", stream + ":detail-budget", stream + ":recovery")) {
+            assertThat(redis.getExpire(key)).isBetween(1790L, 1800L);
+        }
+
+        var subscriptions = subscriptions(recovery);
+        try {
+            var owner = new AtomicReference<>(User.builder().id(user).credentialVersion(0L).build());
+            var sse = cancellationMvc(recovery, owner, subscriptions)
+                    .perform(get("/app/chat/tasks/{taskId}/events", task.id()).header("Last-Event-ID", cursor)).andReturn();
+            String body = responseStream(sse);
+            assertThat(body).contains("id:" + replay.getFirst().getId().getValue(), "\"detailDeferred\":true",
+                    ProcessRecord.compact(buildDone.path("detail")), "event:cancelled").doesNotContain("id:" + cursor + "\n");
+        } finally {
+            subscriptions.shutdown();
+        }
+        assertTerminalMatchesCommit(task.id(), "cancelled");
+    }
+
+    private void appendAuditStatus(TaskEventStreamService.Lease lease, ProcessSnapshot snapshot, ObjectNode payload) {
+        assertThat(events.renew(lease)).isTrue();
+        assertThat(events.appendStatus(lease, payload, snapshot.accept(payload))).isTrue();
+    }
+
+    @Test
+    void commitsNearEightMebibytesAndBroadcastsOnlyTheLightProcess() throws Exception {
+        var task = seedTask();
+        var record = overBudgetProcess("success");
+        runScript.set((exchange, request) -> {
+            startEvents(exchange);
+            Files.writeString(staging(request).resolve("index.html"), NEW);
+            var latest = audit("tc-latest", "completed", "{}", "实时输出");
+            send(exchange, "tool_start", ProcessDetailBudgetTest.status(audit("tc-latest", "running", "{}", null)));
+            send(exchange, "tool_result", ProcessDetailBudgetTest.status(latest));
+            send(exchange, "completed", Map.of("content", BODY, "processRecord", record));
+        });
+        coordinator(mock(GenerationRateLimitService.class)).runOrRecover(task.id(), app);
+
+        assertThat(store.byId(task.id()).status()).isEqualTo(GenerationTask.Status.SUCCEEDED);
+        var persisted = committed.get(task.id().toString()).path("processRecord");
+        assertThat(ProcessRecord.bytes(persisted)).isBetween(ProcessRecord.MAX_BYTES - 190000, ProcessRecord.MAX_BYTES);
+        assertThat(persisted.path("truncated").booleanValue()).isTrue();
+        assertThat(persisted.path("items")).hasSize(record.path("items").size());
+        assertThat(persisted.at("/items/0/detail/log").asText()).isEqualTo("构建日志");
+        assertThat(persisted.at("/items/1/detail/truncated").booleanValue()).isTrue();
+        assertThat(persisted.path("items").get(persisted.path("items").size() - 1).at("/detail/output").asText())
+                .isEqualTo("\"".repeat(24000));
+        var realtime = mapper.readTree(events.read(task.id(), "0-0").get(1).getValue().get("data"));
+        assertThat(realtime.at("/detail/output").asText()).isEqualTo("实时输出");
+        assertTerminalMatchesCommit(task.id(), "done");
+    }
+
+    private static ObjectNode overBudgetProcess(String outcome) {
+        var record = ProcessDetailBudgetTest.record(outcome);
+        String args = "\\".repeat(65536);
+        String output = "\"".repeat(24000);
+        var items = record.withArray("items").add(build(1, "completed", "构建日志"));
+        int bytes = ProcessRecord.bytes(record);
+        while (bytes <= ProcessRecord.MAX_BYTES) {
+            var item = audit("tc-" + items.size(), "completed", args, output);
+            items.add(item);
+            bytes += ProcessRecord.bytes(item) + 1;
+        }
+        assertThat(ProcessRecord.bytes(record)).isGreaterThan(ProcessRecord.MAX_BYTES);
+        return record;
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void rebudgetsSavedCandidateBeforeRecoverySubmitsIt(boolean cancellation) throws Exception {
+        var task = seedTask();
+        String outcome = cancellation ? "cancelled" : "failed";
+        var record = overBudgetProcess(outcome);
+        String original = mapper.writeValueAsString(new PythonAgentClient.CommitResult(
+                task.id().toString(), outcome, BODY, null, record));
+        store.ownDelivery(app, session -> {
+            if (cancellation) {
+                assertThat(session.requestCancel(task.id())).isTrue();
+                session.prepareCancel(task.id(), original, Map.of());
+            } else {
+                session.prepareCommit(task.id(), original, "TEST", "待恢复", null, List.of(), false, List.of());
+            }
+        });
+        var engine = coordinator(mock(GenerationRateLimitService.class));
+        engine.runOrRecover(task.id(), app);
+        var submitted = committed.get(task.id().toString()).path("processRecord");
+        assertThat(ProcessRecord.bytes(submitted)).isLessThanOrEqualTo(ProcessRecord.MAX_BYTES);
+        assertThat(submitted.path("truncated").booleanValue()).isTrue();
+        assertThat(submitted.at("/items/0/detail/log").asText()).isEqualTo("构建日志");
+        assertThat(submitted.path("items")).hasSize(record.path("items").size());
+        assertThat(runs.get()).isZero();
+        assertTerminalMatchesCommit(task.id(), cancellation ? "cancelled" : "business-error");
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {499, 500})
+    void memorySettlementPreservesAllAuditStepsAtTheCapacityBoundary(int auditCount) throws Exception {
+        addMemoryUser();
+        var task = seedTask(List.of(), "audit-memory", Mode.ENABLED);
+        var record = ProcessDetailBudgetTest.record("success");
+        for (int i = 1; i <= auditCount; i++) {
+            record.withArray("items").add(audit("tc-" + i, "completed", "{}", "输出"));
+        }
+        runScript.set((exchange, request) -> {
+            startEvents(exchange);
+            Files.writeString(staging(request).resolve("index.html"), NEW);
+            for (int i = 0; i < 3; i++) {
+                send(exchange, "memory-staged", Map.of("region", "userPreference", "operation", "evict",
+                        "hasDetail", false));
+            }
+            send(exchange, "completed", Map.of("content", BODY, "processRecord", record));
+        });
+        coordinator(mock(GenerationRateLimitService.class)).runOrRecover(task.id(), app);
+        var items = committed.get(task.id().toString()).at("/processRecord/items");
+        assertThat(items).hasSize(500);
+        for (int i = 0; i < auditCount; i++) {
+            assertThat(items.get(i)).isEqualTo(record.withArray("items").get(i));
+        }
+        if (auditCount == 499) {
+            assertThat(items.get(499).path("id").asText()).isEqualTo("agent-memory-3");
+            assertThat(items.get(499).path("hasDetail").booleanValue()).isFalse();
+            assertThat(items.get(499).has("detail")).isFalse();
+        }
+        assertTerminalMatchesCommit(task.id(), "done");
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {201, 500})
+    void recoversPersistedDeliveryAndCancellationCandidatesWithLegacySteps(int count) throws Exception {
+        for (boolean cancellation : List.of(false, true)) {
+            var task = seedTask(List.of(), "audit-recovery-" + cancellation);
+            String outcome = cancellation ? "cancelled" : "failed";
+            var record = ProcessDetailBudgetTest.record(outcome);
+            for (int i = 1; i <= count; i++) {
+                record.withArray("items").addObject().put("kind", "reply").put("id", "reply-" + i).put("text", "原有记录");
+            }
+            var candidate = new PythonAgentClient.CommitResult(task.id().toString(), outcome, BODY, null, record);
+            String encoded = mapper.writeValueAsString(candidate);
+            store.ownDelivery(app, session -> {
+                if (cancellation) {
+                    assertThat(session.requestCancel(task.id())).isTrue();
+                    session.prepareCancel(task.id(), encoded, Map.of());
+                } else {
+                    session.prepareCommit(task.id(), encoded, "TEST", "待恢复", null, List.of(), false, List.of());
+                }
+            });
+            coordinator(mock(GenerationRateLimitService.class)).runOrRecover(task.id(), app);
+            assertThat(committed.get(task.id().toString())).isEqualTo(mapper.readTree(encoded));
+            assertTerminalMatchesCommit(task.id(), cancellation ? "cancelled" : "business-error");
+        }
+        assertThat(runs.get()).isZero();
+    }
+
+    @Test
     void failedCandidatePersistsReasonAlongsideModelOutput() throws Exception {
         GenerationTask task = seedTask();
         runScript.set((exchange, request) -> {
@@ -1495,13 +1752,13 @@ class GenerationTaskIntegrationTest {
         assertThat(saved.path("outcome").asText()).isEqualTo("failed");
         assertThat(saved.path("durationMs").longValue()).isPositive();
         var items = saved.path("items");
-        assertThat(items).hasSize(200);
+        assertThat(items).hasSize(202);
         assertThat(items.get(0).path("id").asText()).isEqualTo("tc-first");
         assertThat(items.get(0).path("status").asText()).isEqualTo("completed");
         assertThat(items.get(0).path("target").asText()).isEqualTo("index.html");
         assertThat(items.get(0).path("summary").asText()).isEqualTo("字".repeat(500));
         assertThat(items.get(1).path("text").asText()).isEqualTo("😀".repeat(2000));
-        assertThat(items.get(199).path("id").asText()).isEqualTo("reply-199");
+        assertThat(items.get(201).path("id").asText()).isEqualTo("reply-201");
         assertThat(runs.get()).isZero();
     }
 
@@ -2387,9 +2644,13 @@ class GenerationTaskIntegrationTest {
             assertThat(terminal.has("content")).isFalse();
         }
         assertThat(history.has("memoryChanges") || history.has("chatOnly")).isFalse();
-        for (String field : List.of("processRecord", "buildResult")) {
-            assertThat(terminal.path(field)).isEqualTo(history.path(field)).isEqualTo(saved.path(field));
+        assertThat(terminal.path("buildResult")).isEqualTo(history.path("buildResult")).isEqualTo(saved.path("buildResult"));
+        assertThat(history.path("processRecord")).isEqualTo(saved.path("processRecord"));
+        var expectedBrowser = saved.path("processRecord").deepCopy();
+        for (var item : expectedBrowser.path("items")) {
+            ((ObjectNode) item).remove("detail");
         }
+        assertThat(terminal.path("processRecord")).isEqualTo(expectedBrowser);
     }
 
     private void assertRejectedProcess(UUID taskId) throws IOException {

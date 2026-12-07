@@ -321,6 +321,16 @@ public class GenerationTaskStore {
             }
         }
 
+        void updateRecoveredPayload(UUID id, String payload) {
+            if (jdbc.update("""
+                    UPDATE generation_task SET commit_payload = CAST(? AS jsonb)
+                    WHERE task_id = ? AND commit_payload IS NOT NULL AND NOT result_committed
+                      AND (status = 'COMMITTING' OR (status = 'RUNNING' AND cancel_requested_at IS NOT NULL))
+                    """, payload, id) != 1) {
+                throw new IllegalStateException("无法保存恢复后的结果载荷");
+            }
+        }
+
         void finishCancel(UUID id) {
             if (jdbc.update("""
                     UPDATE generation_task SET status = 'CANCELLED', finished_at = clock_timestamp(),

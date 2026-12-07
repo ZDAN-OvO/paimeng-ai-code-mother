@@ -3,9 +3,12 @@ package com.zdan.paimengaicodemother.task;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 import java.util.function.Consumer;
 import org.springframework.beans.factory.annotation.Qualifier;
@@ -26,6 +29,7 @@ import org.springframework.stereotype.Service;
 @Service
 public class TaskEventStreamService {
     static final Duration RETENTION = Duration.ofMinutes(30);
+    static final int TOOL_DETAIL_BUDGET = ProcessRecord.MAX_BYTES - 6 * ProcessRecord.MAX_DETAIL_BYTES;
 
     private static final DefaultRedisScript<Long> ACQUIRE = script("""
             if redis.call('EXISTS', KEYS[1]) ~= 0 then return 0 end
@@ -48,10 +52,42 @@ public class TaskEventStreamService {
                 if ARGV[5] ~= '' then return 1 end
                 return 0
             end
-            local id = redis.call('XADD', KEYS[3], '*', 'event', ARGV[3], 'data', ARGV[4])
+            -- 详情预算和恢复差量随同状态事件一次写入。恢复数据不依赖浏览器载荷是否省略详情。
+            local data = ARGV[4]
+            local size = tonumber(ARGV[6])
+            local is_tool = ARGV[7] == 'tool'
+            if ARGV[12] ~= '' then
+                local snapshot_type = redis.call('TYPE', KEYS[6]).ok
+                if snapshot_type ~= 'none' and snapshot_type ~= 'hash' then
+                    return redis.error_reply('WRONGTYPE process recovery snapshot')
+                end
+            end
+            if size > 0 then
+                local total = tonumber(redis.call('HGET', KEYS[5], 'total') or '0')
+                local tools = tonumber(redis.call('HGET', KEYS[5], 'tools') or '0')
+                if size > tonumber(ARGV[9]) or total + size > tonumber(ARGV[10])
+                        or (is_tool and tools + size > tonumber(ARGV[11])) then
+                    data = ARGV[8]
+                    size = 0
+                end
+            end
+            local id = redis.call('XADD', KEYS[3], '*', 'event', ARGV[3], 'data', data)
+            if size > 0 then
+                redis.call('HINCRBY', KEYS[5], 'total', size)
+                if is_tool then redis.call('HINCRBY', KEYS[5], 'tools', size) end
+            end
+            if ARGV[12] ~= '' then
+                redis.call('HSET', KEYS[6], 'truncated', ARGV[12])
+                if ARGV[13] ~= '' then redis.call('HSET', KEYS[6], 'buildResult', ARGV[13]) end
+                local last_removal = 14 + tonumber(ARGV[14])
+                for i = 15, last_removal do redis.call('HDEL', KEYS[6], ARGV[i]) end
+                for i = last_removal + 1, #ARGV, 2 do redis.call('HSET', KEYS[6], ARGV[i], ARGV[i + 1]) end
+            end
             if ARGV[5] ~= '' then
                 redis.call('PSETEX', KEYS[4], ARGV[5], id)
                 redis.call('PEXPIRE', KEYS[3], ARGV[5])
+                redis.call('PEXPIRE', KEYS[5], ARGV[5])
+                redis.call('PEXPIRE', KEYS[6], ARGV[5])
             end
             return 1
             """);
@@ -60,6 +96,8 @@ public class TaskEventStreamService {
             local id = redis.call('XADD', KEYS[1], '*', 'event', ARGV[1], 'data', ARGV[2])
             redis.call('PSETEX', KEYS[2], ARGV[3], id)
             redis.call('PEXPIRE', KEYS[1], ARGV[3])
+            redis.call('PEXPIRE', KEYS[3], ARGV[3])
+            redis.call('PEXPIRE', KEYS[4], ARGV[3])
             return 1
             """);
     private static final DefaultRedisScript<Long> RELEASE = script("""
@@ -111,13 +149,56 @@ public class TaskEventStreamService {
 
     boolean append(Lease lease, String type, Object payload, boolean terminal) {
         try {
-            var keys = leaseKeys(lease.appId());
-            return redis.execute(APPEND, List.of(keys.get(0), keys.get(1), streamKey(lease.taskId()),
-                            streamKey(lease.taskId()) + ":terminal"), lease.taskId().toString(), lease.token(),
-                    type, mapper.writeValueAsString(payload), terminal ? Long.toString(RETENTION.toMillis()) : "") == 1;
+            return append(lease, type, mapper.writeValueAsString(payload), terminal, 0, "", "", null);
         } catch (JsonProcessingException e) {
             throw new IllegalStateException("任务事件序列化失败", e);
         }
+    }
+
+    boolean appendStatus(Lease lease, ObjectNode payload, ProcessSnapshot.Delta snapshot) {
+        JsonNode detail = payload.path("detail");
+        if (!detail.isObject()) {
+            return append(lease, "status", ProcessRecord.compact(payload), false, 0, "", "", snapshot);
+        }
+        var deferred = payload.deepCopy().put("hasDetail", true).put("detailDeferred", true);
+        deferred.remove("detail");
+        return append(lease, "status", ProcessRecord.compact(payload), false, ProcessRecord.bytes(detail),
+                detail.path("kind").asText(), ProcessRecord.compact(deferred), snapshot);
+    }
+
+    private boolean append(Lease lease, String type, String payload, boolean terminal, int detailBytes,
+                           String detailKind, String deferred, ProcessSnapshot.Delta snapshot) {
+        var keys = leaseKeys(lease.appId());
+        String stream = streamKey(lease.taskId());
+        var args = new ArrayList<>(List.of(lease.taskId().toString(), lease.token(), type, payload,
+                terminal ? Long.toString(RETENTION.toMillis()) : "", Integer.toString(detailBytes),
+                detailKind, deferred, Integer.toString(ProcessRecord.MAX_DETAIL_BYTES),
+                Integer.toString(ProcessRecord.MAX_BYTES), Integer.toString(TOOL_DETAIL_BUDGET)));
+        if (snapshot == null) {
+            args.add("");
+        } else {
+            args.add(Boolean.toString(snapshot.truncated()));
+            args.add(snapshot.buildResult() == null ? "" : ProcessRecord.compact(snapshot.buildResult()));
+            args.add(Integer.toString(snapshot.removed().size()));
+            snapshot.removed().forEach(id -> args.add(ProcessSnapshot.STEP_KEY_PREFIX + id));
+            snapshot.updated().forEach(entry -> {
+                var step = entry.step().deepCopy();
+                args.add(ProcessSnapshot.STEP_KEY_PREFIX + step.remove("id").textValue());
+                args.add(entry.order() + "\n" + ProcessRecord.compact(step));
+            });
+        }
+        return redis.execute(APPEND,
+                List.of(keys.get(0), keys.get(1), stream, stream + ":terminal", stream + ":detail-budget",
+                        stream + ":recovery"), args.toArray()) == 1;
+    }
+
+    boolean restoreSnapshot(UUID taskId, ProcessSnapshot snapshot) {
+        Map<String, String> fields = redis.<String, String>opsForHash().entries(streamKey(taskId) + ":recovery");
+        if (fields.isEmpty()) {
+            return false;
+        }
+        snapshot.restore(fields, mapper);
+        return true;
     }
 
     void appendPersistedTerminal(GenerationTask task, Object payload) {
@@ -132,7 +213,8 @@ public class TaskEventStreamService {
         };
         try {
             String stream = streamKey(task.id());
-            redis.execute(APPEND_PERSISTED_TERMINAL, List.of(stream, stream + ":terminal"),
+            redis.execute(APPEND_PERSISTED_TERMINAL,
+                    List.of(stream, stream + ":terminal", stream + ":detail-budget", stream + ":recovery"),
                     type, mapper.writeValueAsString(payload), Long.toString(RETENTION.toMillis()));
         } catch (JsonProcessingException error) {
             throw new IllegalStateException("终态事件序列化失败", error);

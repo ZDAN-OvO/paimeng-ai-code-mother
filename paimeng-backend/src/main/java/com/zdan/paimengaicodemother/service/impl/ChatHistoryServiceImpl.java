@@ -1,6 +1,7 @@
 package com.zdan.paimengaicodemother.service.impl;
 
 import cn.hutool.core.util.StrUtil;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.mybatisflex.core.paginate.Page;
 import com.mybatisflex.core.query.QueryColumn;
 import com.mybatisflex.core.query.QueryWrapper;
@@ -25,6 +26,7 @@ import org.springframework.stereotype.Service;
 
 import java.time.LocalDateTime;
 import java.util.Set;
+import java.util.regex.Pattern;
 
 import static com.zdan.paimengaicodemother.service.impl.PostgresQueryConditions.containsIgnoringCase;
 import static com.zdan.paimengaicodemother.service.impl.PostgresQueryConditions.equalIgnoringCaseAndTrailingSpaces;
@@ -40,6 +42,7 @@ public class ChatHistoryServiceImpl extends ServiceImpl<ChatHistoryMapper, ChatH
 
     private static final Set<String> SORTABLE_FIELDS = Set.of(
             "id", "message", "messageType", "appId", "userId", "createTime", "updateTime");
+    private static final Pattern PROCESS_STEP_ID = Pattern.compile("[A-Za-z0-9._:-]{1,128}");
 
     private final AppService appService;
     private final PythonAgentClient agent;
@@ -58,17 +61,37 @@ public class ChatHistoryServiceImpl extends ServiceImpl<ChatHistoryMapper, ChatH
                 ErrorCode.PARAMS_ERROR, "消息游标需要有效的 ID 和创建时间");
         ThrowUtils.throwIf(loginUser == null, ErrorCode.NOT_LOGIN_ERROR);
 
-        App app = appService.getById(appId);
-        ThrowUtils.throwIf(app == null, ErrorCode.NOT_FOUND_ERROR, "应用不存在");
-        boolean isAdmin = UserConstant.ADMIN_ROLE.equals(loginUser.getUserRole());
-        boolean isCreator = app.getUserId().equals(loginUser.getId());
-        ThrowUtils.throwIf(!isAdmin && !isCreator, ErrorCode.NO_AUTH_ERROR, "无权查看该应用的对话历史");
+        requireHistoryAccess(appId, loginUser);
 
         try {
             return page(1, pageSize, agent.appHistory(appId, pageSize, lastCreateTime, lastId));
         } catch (AgentException error) {
             throw translateAgentError(error);
         }
+    }
+
+    @Override
+    public JsonNode getProcessStepDetail(Long appId, Long messageId, String stepId, User loginUser) {
+        ThrowUtils.throwIf(loginUser == null, ErrorCode.NOT_LOGIN_ERROR);
+        ThrowUtils.throwIf(appId == null || appId <= 0 || messageId == null || messageId <= 0
+                || stepId == null || !PROCESS_STEP_ID.matcher(stepId).matches(), ErrorCode.PARAMS_ERROR);
+        requireHistoryAccess(appId, loginUser);
+        try {
+            return agent.processStepDetail(appId, messageId, stepId);
+        } catch (AgentException error) {
+            if (error.status() == 404) {
+                throw new BusinessException(ErrorCode.NOT_FOUND_ERROR, "消息步骤或审计详情不存在");
+            }
+            throw translateAgentError(error);
+        }
+    }
+
+    private void requireHistoryAccess(Long appId, User loginUser) {
+        App app = appService.getById(appId);
+        ThrowUtils.throwIf(app == null, ErrorCode.NOT_FOUND_ERROR, "应用不存在");
+        boolean isAdmin = UserConstant.ADMIN_ROLE.equals(loginUser.getUserRole());
+        boolean isCreator = app.getUserId().equals(loginUser.getId());
+        ThrowUtils.throwIf(!isAdmin && !isCreator, ErrorCode.NO_AUTH_ERROR, "无权查看该应用的对话历史");
     }
 
     @Override

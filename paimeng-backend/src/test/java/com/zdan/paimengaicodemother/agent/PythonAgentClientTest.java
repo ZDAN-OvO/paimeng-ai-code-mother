@@ -30,6 +30,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -74,6 +75,32 @@ class PythonAgentClientTest {
     @AfterEach
     void stop() {
         server.stop(0);
+    }
+
+    @Test
+    void encodesStepIdAndPreservesPythonStatusAndResponse() throws Exception {
+        var status = new AtomicInteger(200);
+        var paths = new ArrayList<String>();
+        var response = """
+                {"messageId":"1900000000000000002","stepId":"tc:1._-","kind":"tool","status":"completed",
+                "detail":{"kind":"tool","arguments":"{}","output":"完成"}}
+                """;
+        server.createContext("/internal/v1/apps/" + APP + "/messages/" + USER + "/process-steps/", exchange -> {
+            paths.add(exchange.getRequestURI().getRawPath());
+            assertThat(exchange.getRequestMethod()).isEqualTo("GET");
+            assertThat(exchange.getRequestHeaders().getFirst("X-Internal-Token")).isEqualTo(TOKEN);
+            respond(exchange, status.get(), response);
+        });
+
+        assertThat(client.processStepDetail(APP, USER, "tc:1._-")).isEqualTo(mapper.readTree(response));
+        for (int code : List.of(404, 422)) {
+            status.set(code);
+            assertThatThrownBy(() -> client.processStepDetail(APP, USER, "tc:1._-"))
+                    .isInstanceOfSatisfying(PythonAgentClient.AgentException.class,
+                            error -> assertThat(error.status()).isEqualTo(code));
+        }
+        assertThat(paths).hasSize(3).allMatch(path -> path.equals(
+                "/internal/v1/apps/" + APP + "/messages/" + USER + "/process-steps/tc%3A1._-"));
     }
 
     @Test
