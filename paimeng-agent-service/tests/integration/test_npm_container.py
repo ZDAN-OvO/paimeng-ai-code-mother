@@ -55,11 +55,16 @@ fs.writeFileSync('/workspace/' + process.argv[2], 'isolated')
 
 
 async def test_npm_lifecycle_and_build_only_see_task_files_and_safe_env(tmp_path, monkeypatch):
-    workspace = tmp_path / "current"
-    workspace.mkdir()
+    staging = tmp_path / "code_staging"
+    workspace = staging / "current"
+    workspace.mkdir(mode=0o700, parents=True)
+    monkeypatch.setenv("PAIMENG_WORKSPACE_ROOT", str(tmp_path))
+    monkeypatch.setenv("PAIMENG_DOCKER_STAGING_HOST", str(staging))
     formal = tmp_path / "formal"
     formal.mkdir()
-    (formal / "host-only.txt").write_text("outside", encoding="utf-8")
+    outside = formal / "host-only.txt"
+    outside.write_text("outside", encoding="utf-8")
+    outside_before = outside.stat()
     (workspace / "visible.txt").write_text("current-task", encoding="utf-8")
     (workspace / "check.cjs").write_text(CHECK_SCRIPT, encoding="utf-8")
     (workspace / "build.cjs").write_text(
@@ -76,6 +81,13 @@ async def test_npm_lifecycle_and_build_only_see_task_files_and_safe_env(tmp_path
             "build": "node check.cjs build.txt && node build.cjs",
         },
     }), encoding="utf-8")
+    lockfile = workspace / "package-lock.json"
+    lockfile.write_text(json.dumps({
+        "name": "fixture", "version": "1.0.0", "lockfileVersion": 3, "packages": {},
+    }), encoding="utf-8")
+    lockfile.chmod(0o600)
+    if os.name == "posix" and os.geteuid() == 0:
+        os.chown(lockfile, 1017, 1018)
     for key in ("PYTHON_PG_PASSWORD", "MODEL_API_KEY", "INTERNAL_API_TOKEN", "MEMORY_REDIS_URL"):
         monkeypatch.setenv(key, "host-fixture")
 
@@ -111,7 +123,11 @@ async def test_npm_lifecycle_and_build_only_see_task_files_and_safe_env(tmp_path
     second = await builder.build(workspace)
     assert second.success, second
     assert (workspace / "dist" / "index.html").read_text(encoding="utf-8") == "<html>passed</html>"
-    assert (formal / "host-only.txt").read_text(encoding="utf-8") == "outside"
+    assert outside.read_text(encoding="utf-8") == "outside"
+    outside_after = outside.stat()
+    assert (outside_after.st_mode, outside_after.st_uid, outside_after.st_gid) == (
+        outside_before.st_mode, outside_before.st_uid, outside_before.st_gid,
+    )
     assert networks == ["bridge", "none", "none", "none"]
 
 

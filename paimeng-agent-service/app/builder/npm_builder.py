@@ -6,6 +6,7 @@ import logging
 import os
 import re
 import shutil
+import stat
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -22,6 +23,8 @@ from app.tools.workspace_tools import WorkspaceError, resolve_safe_path, scan_wo
 
 logger = logging.getLogger(__name__)
 NODE_IMAGE = "node:22.22.0-bookworm-slim@sha256:dd9d21971ec4395903fa6143c2b9267d048ae01ca6d3ea96f16cb30df6187d94"
+NODE_UID = 1000
+NODE_GID = 1000
 INSTALL_TIMEOUT = 300
 BUILD_TIMEOUT = 180
 MAX_BUILD_LOG = 4000
@@ -159,15 +162,44 @@ async def _create_container(arguments: list[str], log: _ChunkSink, deadline: flo
         raise
 
 
+def _staging_relative(workspace: Path) -> Path:
+    staging = Path(os.environ["PAIMENG_WORKSPACE_ROOT"]).resolve(strict=True) / "code_staging"
+    relative = workspace.resolve(strict=True).relative_to(staging)
+    if not relative.parts:
+        raise ValueError("构建容器只能挂载本轮临时目录")
+    return relative
+
+
+def _prepare_workspace_owner(workspace: Path) -> None:
+    if os.name != "posix" or os.geteuid() != 0 or not os.environ.get("PAIMENG_DOCKER_STAGING_HOST"):
+        return
+    # Windows 本地 Java 以 umask 077 创建任务目录，Agent 写入的文件也可能归 root 所有。
+    # 只把已通过 scan_workspace 的本轮目录交给 Node 用户，保留所属组和普通读写执行权限。
+    _staging_relative(workspace)
+    if workspace.absolute() != workspace.resolve(strict=True):
+        raise WorkspaceError("本轮临时目录经过链接")
+
+    def fail_walk(error: OSError) -> None:
+        raise error
+
+    try:
+        for _, _, files, fd in os.fwalk(workspace, onerror=fail_walk, follow_symlinks=False):
+            if os.fstat(fd).st_uid != NODE_UID:
+                os.fchown(fd, NODE_UID, -1)
+            for name in files:
+                info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                if stat.S_ISREG(info.st_mode) and info.st_uid != NODE_UID:
+                    os.chown(name, NODE_UID, -1, dir_fd=fd, follow_symlinks=False)
+    except OSError as error:
+        raise WorkspaceError("无法把本轮临时目录交给构建用户") from error
+
+
 def _mount(workspace: Path) -> str:
     source = str(workspace)
     host_staging = os.environ.get("PAIMENG_DOCKER_STAGING_HOST")
     if host_staging:
         # Docker Desktop 按 Windows 宿主机路径挂载本轮目录。
-        staging = (Path(os.environ["PAIMENG_WORKSPACE_ROOT"]) / "code_staging").resolve(strict=True)
-        relative = workspace.resolve(strict=True).relative_to(staging)
-        if not relative.parts:
-            raise ValueError("构建容器只能挂载本轮临时目录")
+        relative = _staging_relative(workspace)
         source = PureWindowsPath(host_staging).joinpath(*relative.parts).as_posix()
     result = io.StringIO()
     csv.writer(result, lineterminator="").writerow(
@@ -182,7 +214,7 @@ async def _run_container(
     audit_log: BuildAuditLog | None = None,
 ) -> BuildResult:
     name = f"paimeng-npm-{uuid4().hex}"
-    user = "1000:1000"
+    user = f"{NODE_UID}:{NODE_GID}"
     if os.name == "posix" and os.geteuid() != 0:
         user = f"{os.geteuid()}:{os.getegid()}"
     # Docker CLI 可以把本机配置的代理 URL 自动注入容器，其中可能带认证信息。
@@ -265,6 +297,7 @@ class NpmBuilder:
             return BuildResult(False, "install", "缺少 package.json，请补齐项目依赖和 build 脚本")
 
         scan_workspace(workspace)
+        _prepare_workspace_owner(workspace)
         audit.stage = "install"
         signature = self._dependency_signature(workspace, package)
         if signature != self._installed_signature:
