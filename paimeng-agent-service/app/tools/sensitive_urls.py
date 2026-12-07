@@ -2,18 +2,31 @@ import re
 from html import unescape
 from urllib.parse import unquote
 
+from app.tools.text_normalization import normalize_text
+
 REDACTED = "[私有图片地址已隐藏]"
 PRIVATE_IMAGE = re.compile(
     r"/(?:api/)?app/chat/images/[^/\s]+/content\b|(?:^|/)chat-attachments/"
-    r"|\bq-(?:sign-algorithm|ak|sign-time|key-time|header-list|url-param-list|signature)=",
+    r"|\bq-(?:sign-algorithm|ak|sign-time|key-time|header-list|url-param-list|signature)\s*=",
     re.IGNORECASE,
 )
-_URL_TOKEN = re.compile(r"[^\s<>\"'`(){}\[\]]+")
+_URL_TOKEN = re.compile(
+    r"(?:\\(?:u\{[0-9a-fA-F]{1,6}\}|␍?\n|\r\n|[0-9a-fA-F]{1,6}[ \t\r\n\f␌␍]?)|[^\s<>\"'\x60(){}])+",
+    re.IGNORECASE,
+)
 _ESCAPE = re.compile(
-    r"\\(?:u\{([\da-f]{1,6})\}|u([\da-f]{4})|x([\da-f]{2})|([\da-f]{1,6})[ \t\r\n\f]?|(/)|\r?\n)",
+    r"\\(?:u\{([\da-f]{1,6})\}|u([\da-f]{4})|x([\da-f]{2})|([\da-f]{1,6})[ \t\r\n\f␌␍]?|(/)|(?:\r|␍)?\n)",
     re.IGNORECASE | re.ASCII,
 )
 _ASCII_TOKEN_CHAR = re.compile(r"[!-~\x00-\x1f]")
+_ESCAPE_START = re.compile(r"[%&\\]")
+_WHITESPACE = re.compile(r"\s")
+_CSS_SPACE = re.compile(r"\\[0-9a-fA-F]{1,6}[ \t\r\n\f␌␍]\Z")
+_CONTINUED_LINE = re.compile(r"\\(?:\r|␍)?\n\Z")
+
+
+def has_text_escapes(text: str) -> bool:
+    return bool(_ESCAPE_START.search(text))
 
 
 def _decode_escape(match: re.Match[str]) -> str:
@@ -24,6 +37,47 @@ def _decode_escape(match: re.Match[str]) -> str:
         return ""
     codepoint = int(digits, 16)
     return chr(codepoint) if 0 < codepoint <= 0x10FFFF else "\ufffd"
+
+
+def _decode_for_matching(value: str) -> str:
+    decoded = normalize_text(unquote(unescape(value)))
+    return _ESCAPE.sub(_decode_escape, decoded)
+
+
+def _ends_at_boundary(prefix: str) -> bool:
+    # 检查每层解码结果。转义可由 URL 编码或 HTML 实体还原后才出现。
+    for _ in range(8):
+        decoded = normalize_text(unquote(unescape(prefix)))
+        if not decoded or not decoded[-1].isspace() or _may_consume_tail(decoded[-8:]):
+            return False
+        decoded = _ESCAPE.sub(_decode_escape, decoded)
+        if decoded == prefix:
+            return True
+        prefix = decoded
+    return False
+
+
+def _may_consume_tail(tail: str) -> bool:
+    return bool(_CSS_SPACE.search(tail) or _CONTINUED_LINE.search(tail))
+
+
+def safe_text_end(text: str) -> int:
+    """找到读到一半时可安全释放的规范化文本前缀。"""
+    escape = _ESCAPE_START.search(text)
+    examined = 0
+    for index in range(len(text) - 1, -1, -1):
+        if not text[index].isspace():
+            continue
+        end = index + 1
+        if escape is None or index < escape.start():
+            return end
+        if not _may_consume_tail(text[max(0, end - 8):end]) and _ends_at_boundary(text[:end]):
+            return end
+        examined += 1
+        if examined == 16:
+            # 连续转义可能覆盖大量空白，回退到第一个转义之前的已知边界。
+            return max((match.end() for match in _WHITESPACE.finditer(text, 0, escape.start())), default=0)
+    return 0
 
 
 class SensitiveURLs:
@@ -38,6 +92,7 @@ class SensitiveURLs:
 
     def contains(self, value: str) -> bool:
         for _ in range(8):
+            value = normalize_text(value)
             lower = value.lower()
             if (
                 PRIVATE_IMAGE.search(value)
@@ -45,7 +100,7 @@ class SensitiveURLs:
                 or any(url in lower for url in self._registered)
             ):
                 return True
-            decoded = _ESCAPE.sub(_decode_escape, unquote(unescape(value)))
+            decoded = _decode_for_matching(value)
             if decoded == value:
                 return False
             value = decoded

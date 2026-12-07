@@ -15,6 +15,7 @@ from app.agent.run_registry import RunRegistry
 from app.agent.runner import GenerationRunner
 from app.api.dependencies import get_history
 from app.builder import npm_builder
+from app.builder.audit_log import BuildAuditLog
 from app.builder.npm_builder import NpmBuilder, _run_container
 from app.db.history_repository import HistorySnapshot
 from app.main import create_app
@@ -147,11 +148,18 @@ async def test_container_diagnostics_redacted_and_daemon_logs_disabled(tmp_path,
 
     monkeypatch.setattr(npm_builder, "_docker", read_after_attach)
     (tmp_path / "log.cjs").write_text(
-        f"process.stderr.write('error: fixture {signed}'); process.exitCode = 1", encoding="utf-8",
+        r"process.stdout.write('x'.repeat(12000) + '\n');"
+        f"process.stderr.write('error: fixture {signed}'); process.exitCode = 1",
+        encoding="utf-8",
     )
-    result = await _run_container(tmp_path, "build", ["node", "log.cjs"], 60, sensitive_urls=urls)
+    audit = BuildAuditLog(urls)
+    result = await _run_container(tmp_path, "build", ["node", "log.cjs"], 60, sensitive_urls=urls, audit_log=audit)
     assert not result.success and result.step == "build"
     assert f"error: fixture {REDACTED}" in result.log and signed not in result.log
+    assert "x" * 1001 not in result.log
+    detail = audit.detail("build")
+    assert "x" * 12_000 in detail["log"] and f"error: fixture {REDACTED}" in detail["log"]
+    assert signed not in detail["log"] and not detail["truncated"]
     [docker_logs] = daemon_logs
     assert docker_logs.returncode != 0 and b"does not support reading" in docker_logs.stderr
     assert signed.encode() not in docker_logs.stdout + docker_logs.stderr
@@ -309,7 +317,8 @@ async def test_cancel_running_vue_waits_for_real_build_container_exit(tmp_path, 
         cancelled = json.loads(data.removeprefix("data: "))
         assert cancelled["buildResult"] is None
         build = cancelled["processRecord"]["items"][-1]
-        assert build["kind"] == "build" and build["status"] == "failed"
+        assert build["kind"] == "build" and build["status"] == "cancelled"
+        assert build["summary"] == "已停止" and build["hasDetail"] is False and build["detail"] is None
         assert await npm_builder._task_containers(task_id) == []
         assert workspace.is_dir()
     finally:

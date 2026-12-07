@@ -127,7 +127,7 @@ async def test_cancelling_started_stream_stops_model_and_preserves_completed_bui
     assert kind == "cancelled" and terminal["content"] == "已停止生成"
     process = terminal["processRecord"]
     assert process["outcome"] == "cancelled" and process["durationMs"] >= 0
-    assert [item["id"] for item in process["items"]] == ["reply-1", "tc-exit", "bld-1"]
+    assert [item["id"] for item in process["items"]] == ["reply-1", "tc-1", "bld-1"]
     built = [frame["buildResult"] for name, frame in events if name == "build_status" and "buildResult" in frame]
     assert built == [terminal["buildResult"]] == [
         {"attempt": 1, "success": False, "step": "build", "log": "修正测试项目"},
@@ -294,3 +294,53 @@ async def test_asgi_disconnect_only_stops_before_terminal(cancellation, terminal
     else:
         assert disconnected.is_set()
         cleanup.assert_not_awaited()
+
+
+@pytest.mark.parametrize("operation", ["readFile", "exit", "build"])
+async def test_cancel_running_steps_retains_only_audited_tool_arguments(cancellation, monkeypatch, operation):
+    app, body, _, _, _, _, _, build = cancellation
+    entered = asyncio.Event()
+    stopped = asyncio.Event()
+
+    async def block(*_args, **_kwargs):
+        entered.set()
+        try:
+            await asyncio.Future()
+        finally:
+            stopped.set()
+
+    if operation == "build":
+        build.side_effect = block
+    else:
+        from app.tools.dispatcher import ToolDispatcher
+
+        model = app.state.generation.model
+        original_stream = model.stream
+
+        async def stream(turn, items, schemas):
+            async for text in original_stream(turn, items, schemas):
+                yield text
+            if operation == "readFile":
+                turn.calls[0] = FunctionCall("read", "readFile", '{"relativeFilePath":"package.json"}')
+
+        model.stream = stream
+        monkeypatch.setattr(ToolDispatcher, "call", block)
+
+    async with api(app) as client, asyncio.TaskGroup() as group:
+        response = group.create_task(client.post(RUN, json=body))
+        await asyncio.wait_for(entered.wait(), 2)
+        assert (await client.post(f"{RUN}/{body['taskId']}/cancel")).json() == {"status": "pending"}
+        await asyncio.wait_for(stopped.wait(), 2)
+        events = frames(await asyncio.wait_for(response, 2))
+    assert events[-1][0] == "cancelled"
+    step = events[-1][1]["processRecord"]["items"][-1]
+    assert step["status"] == "cancelled" and step["summary"] == "已停止"
+    running = next(frame for kind, frame in events if frame.get("itemId") == step["id"])
+    assert running["hasDetail"] is (operation != "exit")
+    assert step["hasDetail"] is (operation == "readFile")
+    if operation == "readFile":
+        assert step["detail"] == running["detail"]
+        assert json.loads(step["detail"]["arguments"]) == {"relativeFilePath": "package.json"}
+        assert step["detail"]["output"] is None
+    else:
+        assert step["detail"] is None

@@ -2,15 +2,18 @@ import json
 import ntpath
 import os
 import stat
-from dataclasses import dataclass
+from codecs import getincrementaldecoder
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from app.agent.reasoning import THINK_TAG
+from app.process_record import MAX_TOOL_OUTPUT
 from app.routing.type_router import CodeGenType
-from app.tools.sensitive_urls import SensitiveURLs
+from app.tools.sensitive_urls import SensitiveURLs, safe_text_end
+from app.tools.text_normalization import TextNormalizer
+from app.tools.tool_output import OUTPUT_CUT, ToolResult, prepare_tool_output, read_boundary, safe_text
 
 PROTECTED_NAMES = frozenset({
     "package.json", "package-lock.json", "yarn.lock", "pnpm-lock.yaml",
@@ -23,7 +26,7 @@ IGNORED_NAMES = frozenset({
     ".mvn", ".idea", ".vscode", "coverage",
 })
 IGNORED_EXTENSIONS = frozenset({".log", ".tmp", ".cache", ".lock"})
-MAX_TOOL_OUTPUT = 24_000
+FILE_PROBE_BYTES = 65_536
 
 
 class WorkspaceError(ValueError):
@@ -134,17 +137,35 @@ HTML_TOOLS = frozenset({"writeFile", "readFile", "modifyFile", "exit"})
 MUTATION_TOOLS = frozenset({"writeFile", "modifyFile", "deleteFile"})
 
 
-@dataclass(frozen=True)
-class ToolResult:
-    output: str
-    message: str
-    is_error: bool = False
-
-
-def _bounded(text: str) -> str:
-    if len(text) <= MAX_TOOL_OUTPUT:
-        return text
-    return text[:MAX_TOOL_OUTPUT] + "\n…（输出已截断）"
+def _read_file_text(path: Path) -> tuple[str, str]:
+    decoder = getincrementaldecoder("utf-8")()
+    normalizer = TextNormalizer()
+    pieces = []
+    remaining = MAX_TOOL_OUTPUT
+    with path.open("rb") as file:
+        while remaining:
+            chunk = file.read(remaining)
+            text = decoder.decode(chunk, final=len(chunk) < remaining)
+            pieces.append(normalizer.push(text))
+            if len(chunk) < remaining:
+                return "".join(pieces) + normalizer.finish(), ""
+            remaining -= len(text)
+        initial = "".join(pieces)
+        minimum_boundary = safe_text_end(initial)
+        remaining = FILE_PROBE_BYTES
+        while remaining:
+            size = min(4096, remaining)
+            chunk = file.read(size)
+            text = decoder.decode(chunk, final=len(chunk) < size)
+            pieces.append(normalizer.push(text))
+            if len(chunk) < size:
+                return "".join(pieces) + normalizer.finish(), ""
+            visible = "".join(pieces)
+            if safe_text_end(visible) > minimum_boundary:
+                # 已找到越过原读界的分隔符，后面的未闭合字符不再用于展示。
+                return read_boundary(visible, limited=True)
+            remaining -= len(chunk)
+    return read_boundary("".join(pieces), limited=True)
 
 
 def _check_file_text(text: str) -> None:
@@ -172,6 +193,10 @@ class WorkspaceTools:
         return TOOL_SCHEMAS
 
     def call(self, name: str, raw_arguments: str) -> ToolResult:
+        result = self._call(name, raw_arguments)
+        return prepare_tool_output(name, result, self.sensitive_urls)
+
+    def _call(self, name: str, raw_arguments: str) -> ToolResult:
         try:
             if name not in TOOL_ARGUMENTS:
                 raise WorkspaceError("未知工具")
@@ -198,7 +223,8 @@ class WorkspaceTools:
             return ToolResult("不要继续调用工具，可以输出最终结果了", "已结束文件操作")
         if isinstance(arguments, _DirectoryArguments):
             target = resolve_safe_path(self.workspace, arguments.relativeDirPath or "")
-            return ToolResult(self._directory(target), f"已读取目录 {arguments.relativeDirPath or '.'}")
+            output, truncated = self._directory(target)
+            return ToolResult(output, f"已读取目录 {arguments.relativeDirPath or '.'}", truncated=truncated)
         assert isinstance(arguments, _FileArguments)
         relative = arguments.relativeFilePath
         if self.mode == "html" and PurePosixPath(relative.replace("\\", "/")).as_posix() != "index.html":
@@ -215,9 +241,10 @@ class WorkspaceTools:
         if not target.is_file():
             raise WorkspaceError("指定路径不存在或不是文件")
         if name == "readFile":
-            with target.open(encoding="utf-8", newline="") as file:
-                text = self.sensitive_urls.redact(file.read(MAX_TOOL_OUTPUT + 1))
-                return ToolResult(_bounded(text), f"已读取文件 {relative}")
+            text, suffix = _read_file_text(target)
+            return prepare_tool_output(
+                name, ToolResult(text, f"已读取文件 {relative}"), self.sensitive_urls, suffix=suffix,
+            )
         if name == "deleteFile":
             source_name = PureWindowsPath(relative).name.lower()
             if source_name in PROTECTED_NAMES or target.name.lower() in PROTECTED_NAMES:
@@ -236,7 +263,7 @@ class WorkspaceTools:
         message = f"文件修改成功：{relative}"
         return ToolResult(message, message)
 
-    def _directory(self, target: Path) -> str:
+    def _directory(self, target: Path) -> tuple[str, bool]:
         if not target.is_dir():
             raise WorkspaceError("指定路径不存在或不是目录")
         paths = ["项目目录结构："]
@@ -249,9 +276,11 @@ class WorkspaceTools:
             for name in sorted(folders + filenames):
                 if name.lower() in IGNORED_NAMES or Path(name).suffix.lower() in IGNORED_EXTENSIONS:
                     continue
-                path = (directory / name).relative_to(target).as_posix()
+                path = safe_text((directory / name).relative_to(target).as_posix(), self.sensitive_urls)
+                if size + len(path) + 1 > MAX_TOOL_OUTPUT:
+                    while size + len(OUTPUT_CUT) > MAX_TOOL_OUTPUT:
+                        size -= len(paths.pop()) + 1
+                    return "\n".join(paths) + OUTPUT_CUT, True
                 paths.append(path)
                 size += len(path) + 1
-                if size > MAX_TOOL_OUTPUT:
-                    return _bounded("\n".join(paths))
-        return "\n".join(paths)
+        return "\n".join(paths), False

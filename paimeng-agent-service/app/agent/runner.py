@@ -3,7 +3,7 @@ import json
 import logging
 from collections.abc import AsyncIterator
 from contextlib import aclosing
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from time import monotonic_ns
@@ -17,21 +17,28 @@ from app.agent.context_budget import ContextBudgetError, RequestBudget, estimate
 from app.agent.long_term_memory import (
     MEMORY_TOOL_INSTRUCTIONS, MEMORY_TOOL_NAMES, MEMORY_TOOL_SCHEMAS, MemoryContext, MemoryUpdates,
 )
+from app.agent.process_audit import (
+    DEFAULT_MAX_PROCESS_ITEMS, fit_record_budget, step_priority, tool_metadata, tool_result_detail, tool_start_detail,
+)
 from app.agent.responses import FunctionCall, ResponsesError, ResponsesModel, ResponsesTurn
 from app.agent.run_registry import RunHandle
 from app.agent.session_context import (
     HISTORY_PROMPT, SessionCompactor, context_item, history_blocks, history_item, history_message, user_text,
 )
+from app.builder.audit_log import BuildAuditLog
 from app.builder.npm_builder import BuildResult, NpmBuilder
 from app.db.history_repository import CONTEXT_MESSAGE_LIMIT, SummaryRow, message_cursor
 from app.db.models import GenerationStatus, HistoryMessage, ImageAttachment
 from app.guardrail.input_safety import validate_input
 from app.history import HistoryService
+from app.process_record import MAX_PROCESS_REPLY, MAX_STEP_SUMMARY, has_process_detail
 from app.routing.type_router import CodeGenType
 from app.tools.dispatcher import AsyncTools, ToolDispatcher
 from app.tools.image_publisher import ImageAttachmentClient, ImageCallbackError, ImageExecution
 from app.tools.sensitive_urls import SensitiveStream, SensitiveURLs
 from app.tools.static_validator import validate_public_assets, validate_static
+from app.tools.text_normalization import normalize_text
+from app.tools.tool_output import prepare_tool_output
 from app.tools.workspace_tools import WorkspaceError, WorkspaceTools, generation_workspace, scan_workspace
 
 logger = logging.getLogger(__name__)
@@ -43,9 +50,6 @@ SYSTEM_PROMPTS = {
 }
 MAX_BUILDS = 3
 MAX_STATIC_CHECKS = 3
-MAX_PROCESS_ITEMS = 200
-MAX_PROCESS_REPLY = 2000
-MAX_STEP_SUMMARY = 500
 TOOL_LABELS = {
     "writeFile": "写入文件",
     "readFile": "读取文件",
@@ -113,7 +117,7 @@ def _timestamp(value: datetime) -> str:
 
 
 def _step_text(value: str) -> str:
-    return value[:MAX_STEP_SUMMARY].encode("utf-8", errors="replace").decode().replace("\x00", "")
+    return normalize_text(value)[:MAX_STEP_SUMMARY]
 
 
 def _tool_target(call: FunctionCall) -> str:
@@ -129,11 +133,11 @@ def _tool_target(call: FunctionCall) -> str:
             if parsed.scheme not in {"http", "https"} or not parsed.hostname:
                 return ""
             # 查询参数、片段和用户信息只供工具处理。
-            return _step_text(parsed.netloc.rsplit("@", 1)[-1])
+            return parsed.netloc.rsplit("@", 1)[-1]
         for key in ("relativeFilePath", "relativeDirPath", "query", "imageId"):
             if isinstance(value := args.get(key), str):
-                return _step_text(value)
-    except ValueError:
+                return value
+    except (ValueError, RecursionError):
         pass
     return ""
 
@@ -146,27 +150,47 @@ class _Progress:
     call_ids: set[str] = field(default_factory=set)
     steps: dict[str, dict] = field(default_factory=dict)
     replies: int = 0
+    tool_steps: int = 0
+    max_process_items: int = DEFAULT_MAX_PROCESS_ITEMS
+    truncated: bool = False
     started_at: datetime = field(default_factory=lambda: datetime.now(UTC))
     started_ns: int = field(default_factory=monotonic_ns)
 
     def record_step(self, step: dict) -> None:
         item_id = step["id"]
-        if item_id in self.steps or len(self.steps) < MAX_PROCESS_ITEMS:
-            self.steps[item_id] = step
+        if item_id not in self.steps and len(self.steps) >= self.max_process_items:
+            self.truncated = True
+            priority = step_priority(step)
+            candidate = min(
+                (existing for existing in self.steps.values() if existing["kind"] != "build"),
+                key=step_priority, default=None,
+            )
+            if candidate is None or step_priority(candidate) > priority:
+                return
+            del self.steps[candidate["id"]]
+        self.steps[item_id] = step
 
     def reply(self, text: str) -> GenerationEvent | None:
         if not text.strip():
             return None
         self.replies += 1
         item_id = f"reply-{self.replies}"
-        text = text[:MAX_PROCESS_REPLY]
-        self.record_step({"id": item_id, "kind": "reply", "text": text})
-        return GenerationEvent("process_reply", {"itemId": item_id, "text": text})
+        text = normalize_text(text)[:MAX_PROCESS_REPLY]
+        reply = {"text": text, "hasDetail": False}
+        self.record_step({"id": item_id, "kind": "reply", **reply})
+        return GenerationEvent("process_reply", {"itemId": item_id, **reply})
 
     def terminal(self, outcome: GenerationStatus, *, code: str | None = None, message: str | None = None) -> GenerationEvent:
         for step in self.steps.values():
             if step.get("status") == "running":
-                step.update(status="failed", summary="执行未完成")
+                if outcome == "cancelled":
+                    step.update(status="cancelled", summary="已停止")
+                    if step["kind"] == "tool" and has_process_detail(step):
+                        step["detail"] = {**step["detail"], "output": None}
+                    else:
+                        step.update(hasDetail=False, detail=None)
+                else:
+                    step.update(status="failed", summary="执行未完成")
         process_record = {
             "version": 1,
             "startedAt": _timestamp(self.started_at),
@@ -175,12 +199,21 @@ class _Progress:
             "outcome": outcome,
             "items": list(self.steps.values()),
         }
+        if self.truncated:
+            process_record["truncated"] = True
+        fit_record_budget(process_record)
         data = {"content": self.content, "buildResult": self.build_result, "processRecord": process_record}
         if outcome == "cancelled":
             return GenerationEvent("cancelled", {**data, "content": "已停止生成"})
         if code:
             return GenerationEvent("failed", {**data, "code": code, "message": message})
         return GenerationEvent("completed", data)
+
+
+def _redact_terminal(event: GenerationEvent, urls: SensitiveURLs) -> GenerationEvent:
+    # 步骤已经按各自的格式做过脱敏和预算计量。
+    data = urls.redact_json({key: value for key, value in event.data.items() if key != "processRecord"})
+    return GenerationEvent(event.type, {**data, "processRecord": event.data["processRecord"]})
 
 
 class GenerationRunner:
@@ -192,6 +225,7 @@ class GenerationRunner:
         external_tools: AsyncTools,
         *,
         max_tool_calls: int,
+        max_process_items: int = DEFAULT_MAX_PROCESS_ITEMS,
         private_image_bucket: str | None = None,
         image_client: ImageAttachmentClient | None = None,
     ):
@@ -200,6 +234,7 @@ class GenerationRunner:
         self.context_tokens = context_tokens
         self.external_tools = external_tools
         self.max_tool_calls = max_tool_calls
+        self.max_process_items = max_process_items
         self.private_image_bucket = private_image_bucket
         self.image_client = image_client
 
@@ -274,7 +309,7 @@ class GenerationRunner:
     async def events(
         self, run: GenerationRun, history: HistoryService, handle: RunHandle,
     ) -> AsyncIterator[GenerationEvent]:
-        progress = _Progress()
+        progress = _Progress(max_process_items=self.max_process_items)
         urls = SensitiveURLs(self.private_image_bucket)
         output: asyncio.Queue[GenerationEvent | None] = asyncio.Queue(maxsize=1)
 
@@ -300,7 +335,7 @@ class GenerationRunner:
             await handle.wait()
             if await handle.clean_containers():
                 terminal = progress.terminal("cancelled")
-                yield GenerationEvent(terminal.type, urls.redact_json(terminal.data))
+                yield _redact_terminal(terminal, urls)
         else:
             worker.result()
 
@@ -332,8 +367,8 @@ class GenerationRunner:
             conversation = await self._context(run, history, schemas, urls)
             async with aclosing(self._generate(dispatcher, conversation, progress, run.task_id, schemas, updates)) as events:
                 async for event in events:
-                    # 流式正文已在完整处理跨分片匹配后脱敏。
-                    yield event if event.type == "delta" else GenerationEvent(event.type, urls.redact_json(event.data))
+                    # 正文及步骤已分别在完整边界脱敏。
+                    yield GenerationEvent(event.type, urls.redact_json(event.data)) if event.type == "memory-staged" else event
         except WorkspaceError as exc:
             terminal = progress.terminal("failed", code="INVALID_WORKSPACE", message=str(exc))
         except ContextBudgetError as exc:
@@ -353,7 +388,7 @@ class GenerationRunner:
                 terminal.data["chatOnly"] = True
             if updates is not None and (candidates := updates.candidates()):
                 terminal.data["memoryChanges"] = candidates
-        yield GenerationEvent(terminal.type, urls.redact_json(terminal.data))
+        yield _redact_terminal(terminal, urls)
 
     @staticmethod
     def _with_images(item: dict, signed: list[str]) -> dict:
@@ -517,7 +552,7 @@ class GenerationRunner:
             call_ids = {call.call_id for call in calls}
             if len(progress.call_ids) + len(calls) > self.max_tool_calls:
                 raise _GenerationFailure("TOOL_LIMIT", "已达到本轮工具调用次数上限")
-            if progress.call_ids.intersection(call_ids):
+            if len(call_ids) != len(calls) or progress.call_ids.intersection(call_ids):
                 raise ResponsesError("模型重复使用了工具调用标识")
             progress.call_ids.update(call_ids)
 
@@ -537,29 +572,38 @@ class GenerationRunner:
                             output = str(exc)
                         else:
                             for operation in operations:
-                                yield GenerationEvent("memory-staged", operation)
+                                yield GenerationEvent("memory-staged", {**operation, "hasDetail": False})
                     items.append({"type": "function_call_output", "call_id": call.call_id, "output": output})
                     continue
-                item_id = f"tc-{call.call_id}"
+                progress.tool_steps += 1
+                item_id = f"tc-{progress.tool_steps}"
+                name, target, truncated = tool_metadata(
+                    call.name, "" if call.call_id in blocked else _tool_target(call), urls,
+                )
+                detail = tool_start_detail(call.name, call.arguments, urls, truncated=truncated)
+                if truncated and detail is None:
+                    progress.truncated = True
                 metadata = {
-                    "toolName": call.name, "label": TOOL_LABELS.get(call.name, "调用工具"),
-                    "target": "" if call.call_id in blocked else _tool_target(call),
+                    "toolName": name, "label": TOOL_LABELS.get(call.name, "调用工具"), "target": target,
                 }
                 step = {"id": item_id, "kind": "tool", **metadata}
                 data = {"itemId": item_id, "toolCallId": call.call_id, **metadata}
-                progress.record_step({**step, "status": "running", "summary": ""})
+                audit = {"hasDetail": detail is not None, "detail": detail}
+                progress.record_step({**step, **audit, "status": "running", "summary": ""})
                 yield GenerationEvent("tool_start", {
-                    **data, "summary": "", "message": f"正在调用 {call.name}", "isError": False,
+                    **data, **audit, "summary": "", "message": f"正在调用 {name}", "isError": False,
                 })
-                result = await dispatcher.call(call.name, call.arguments)
-                items.append({"type": "function_call_output", "call_id": call.call_id, "output": urls.redact(result.output)})
+                result = prepare_tool_output(call.name, await dispatcher.call(call.name, call.arguments), urls)
+                items.append({"type": "function_call_output", "call_id": call.call_id, "output": result.output})
                 if call.name == "exit" and not result.is_error:
                     exited = True
                 status = "failed" if result.is_error else "completed"
-                summary = _step_text(urls.redact(result.message))
-                progress.record_step({**step, "status": status, "summary": summary})
+                summary = _step_text(result.message)
+                if detail is not None:
+                    audit = {**audit, "detail": tool_result_detail(detail, call.arguments, result, urls)}
+                progress.record_step({**step, **audit, "status": status, "summary": summary})
                 yield GenerationEvent("tool_result", {
-                    **data, "summary": summary, "message": summary, "isError": result.is_error,
+                    **data, **audit, "summary": summary, "message": summary, "isError": result.is_error,
                 })
             conversation.tool_batches.append(range(start, len(items)))
             if exited:
@@ -573,21 +617,37 @@ class GenerationRunner:
         phase = "building" if attempt == 1 else "repairing"
         message = "正在构建 Vue 项目" if attempt == 1 else f"正在验证第 {attempt - 1} 次自动修复"
         label = "构建项目" if attempt == 1 else "验证构建修复"
-        step = {"id": item_id, "kind": "build", "attempt": attempt, "label": label}
-        data = {"itemId": item_id, "attempt": attempt, "phase": phase, "label": label}
-        progress.record_step({**step, "status": "running", "summary": ""})
-        yield GenerationEvent("build_status", {**data, "status": "running", "summary": "", "message": message})
+        step = {"id": item_id, "kind": "build", "attempt": attempt, "label": label, "hasDetail": True}
+        data = {"itemId": item_id, "attempt": attempt, "phase": phase, "label": label, "hasDetail": True}
+        running = {"status": "running", "summary": "", "detail": {
+            "kind": "build", "stage": None, "log": None, "truncated": False,
+        }}
+        progress.record_step({**step, **running})
+        yield GenerationEvent("build_status", {**data, **running, "message": message})
+        audit = BuildAuditLog(urls)
         try:
             validate_public_assets(workspace, sensitive_urls=urls, excluded_directories=frozenset({"node_modules", ".git"}))
-            result = await builder.build(workspace)
+            result = await builder.build(workspace, audit_log=audit)
             if result.success:
                 validate_public_assets(workspace / "dist", sensitive_urls=urls)
         except WorkspaceError as exc:
+            audit.exception(exc, stage="workspace")
             result = BuildResult(False, "workspace", str(exc))
-        progress.build_result = {"attempt": attempt, **urls.redact_json(asdict(result))}
+        except Exception as exc:
+            audit.exception(exc)
+            failed = {"status": "failed", "summary": "构建失败", "detail": audit.detail(audit.stage)}
+            progress.record_step({**step, **failed})
+            yield GenerationEvent("build_status", {**data, **failed, "message": "构建失败"})
+            raise
+        if not result.success and not audit.failure_recorded:
+            audit.failure(result.step, result.log)
+        progress.build_result = {
+            "attempt": attempt, "success": result.success, "step": result.step, "log": urls.redact(result.log),
+        }
         status = "completed" if result.success else "failed"
         summary = "构建成功" if result.success else "构建失败"
-        progress.record_step({**step, "status": status, "summary": summary})
+        finished = {"status": status, "summary": summary, "detail": audit.detail(result.step)}
+        progress.record_step({**step, **finished})
         yield GenerationEvent("build_status", {
-            **data, "status": status, "summary": summary, "message": summary, "buildResult": progress.build_result,
+            **data, **finished, "message": summary, "buildResult": progress.build_result,
         })

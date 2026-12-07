@@ -13,7 +13,8 @@ from pydantic import SecretStr
 
 from app.config import Settings
 from app.tools.external_tools import ExternalTools
-from app.tools.sensitive_urls import SensitiveURLs
+from app.tools.sensitive_urls import REDACTED, SensitiveURLs
+from app.tools.tool_output import OUTPUT_CUT, UNSAFE_TAIL
 
 
 def _tools(settings, handler, **overrides):
@@ -107,6 +108,21 @@ async def test_invalid_arguments_soft_degrade(settings, name, arguments):
     _assert_soft_error(result, "参数格式错误")
 
 
+async def test_search_json_redacts_signature_whitespace_before_serialization(settings):
+    def handler(_request):
+        return httpx.Response(200, json={"results": [{
+            "title": "COS q-ak = example", "url": "https://page.test/", "content": "公开说明",
+        }]})
+
+    result = await _tools(settings, handler).call("searchWeb", '{"query":"COS 签名说明"}')
+
+    assert not result.is_error and result.output_format == "json"
+    [row] = json.loads(result.output)["results"]
+    assert row["title"] == REDACTED
+    assert row["url"] == "https://page.test/"
+    assert not SensitiveURLs().contains(result.output)
+
+
 @pytest.mark.parametrize(("requested", "expected"), [(12, 5), (-3, 1)])
 async def test_search_web_limits_and_trims_results(settings, requested, expected):
     def handler(request):
@@ -128,7 +144,7 @@ async def test_search_web_limits_and_trims_results(settings, requested, expected
     assert result.message == f"找到 {expected} 条网页结果"
     rows = json.loads(result.output)["results"]
     assert len(rows) == expected
-    assert rows[0] == {"title": "条目 0", "url": "https://page.test/0", "snippet": "文" * 300}
+    assert rows[0] == {"title": "条目 0", "url": "https://page.test/0", "snippet": "文" * (300 - len(OUTPUT_CUT)) + OUTPUT_CUT}
 
 
 @pytest.mark.parametrize(("name", "reason"), [
@@ -290,7 +306,9 @@ async def test_fetch_truncates_body_to_8000_characters(settings, dns):
     body = "文" * 8000 + "超限"
     result = await _fetch(_tools(settings, lambda _: _text_response(body.encode())))
     assert not result.is_error
-    assert result.output.splitlines()[-2] == "文" * 8000
+    body = "文" * (8000 - len(OUTPUT_CUT)) + OUTPUT_CUT
+    assert result.output.endswith(f"{body}\n</external_untrusted_content>")
+    assert result.truncated
 
 
 async def test_fetch_stops_stream_at_2mb(settings, dns):
@@ -309,7 +327,9 @@ async def test_fetch_stops_stream_at_2mb(settings, dns):
     response = httpx.Response(200, headers={"Content-Type": "text/plain"}, stream=stream)
     result = await _fetch(_tools(settings, lambda _: response))
     assert not result.is_error
-    assert result.output.splitlines()[-2] == "AB"
+    assert "AB" not in result.output
+    assert result.output.endswith(f"{UNSAFE_TAIL}\n</external_untrusted_content>")
+    assert result.truncated
     assert stream.closed
 
 
@@ -329,17 +349,28 @@ async def test_fetch_rejects_binary_and_compressed_body(settings, dns, headers, 
 
 async def test_fetch_uses_one_deadline_for_dns_redirect_and_body(settings, monkeypatch):
     stages = []
+    deadlines = []
+    loop = asyncio.get_running_loop()
+    original_timeout = asyncio.timeout
+    timeout_scope = None
+
+    def record_timeout(seconds):
+        nonlocal timeout_scope
+        assert timeout_scope is None
+        timeout_scope = original_timeout(seconds)
+        return timeout_scope
 
     async def resolve(host, port, **_kwargs):
         stages.append(host)
-        await asyncio.sleep(0.12)
+        deadlines.append(timeout_scope.when())
         return _dns_answers(["8.8.8.8"], port)
 
     class SlowBody(httpx.AsyncByteStream):
         async def __aiter__(self):
             stages.append("body")
-            await asyncio.sleep(0.32)
-            yield b"finished"
+            deadlines.append(timeout_scope.when())
+            timeout_scope.reschedule(loop.time())
+            yield await loop.create_future()
 
         async def aclose(self):
             stages.append("closed")
@@ -349,10 +380,12 @@ async def test_fetch_uses_one_deadline_for_dns_redirect_and_body(settings, monke
             return httpx.Response(302, headers={"Location": "https://second.test/"})
         return httpx.Response(200, headers={"Content-Type": "text/plain"}, stream=SlowBody())
 
-    monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", resolve)
-    result = await _fetch(_tools(settings, handler, external_tool_timeout_seconds=0.45))
+    monkeypatch.setattr(loop, "getaddrinfo", resolve)
+    monkeypatch.setattr("app.tools.external_tools.asyncio.timeout", record_timeout)
+    result = await _fetch(_tools(settings, handler, external_tool_timeout_seconds=10))
     _assert_soft_error(result, "请求超时")
     assert stages == ["page.test", "second.test", "body", "closed"]
+    assert deadlines[0] is not None and deadlines == [deadlines[0]] * 3
 
 
 async def test_fetch_tls_redirect_rechecks_hostname_and_ignores_environment_proxy(settings, dns, monkeypatch):
@@ -447,3 +480,49 @@ async def test_pexels_returns_only_official_images_with_credit(settings, request
     if expected > 1:
         assert images[1]["url"] == "https://images.pexels.com/photos/2/large2x.jpg"
         assert images[1]["orientation"] == "portrait"
+
+
+async def test_search_controls_are_normalized_inside_json_and_before_snippet_cut(settings):
+    private = "/api/app/chat/ima\x1b[0mges/42/content"
+    def search(_):
+        return httpx.Response(200, json={"results": [{
+            "title": "\x1b[32m标题\x1b[0m\x00",
+            "url": "https://example.test/" + private,
+            "content": "x" * 280 + " " + private + " " + "后" * 30,
+        }]})
+    result = await _tools(settings, search).call("searchWeb", '{"query":"测试"}')
+    [row] = json.loads(result.output)["results"]
+    assert result.output_format == "json" and result.truncated
+    assert row["title"] == "标题␀" and row["url"] == REDACTED
+    assert row["snippet"].endswith(OUTPUT_CUT) and len(row["snippet"]) == 300
+    assert "/api/app/chat" not in result.output
+
+
+@pytest.mark.parametrize("name", ["searchWeb", "searchImages"])
+async def test_search_wide_fields_share_the_total_limit(settings, name):
+    giant = "标题" * 13000
+    settings.pexels_api_key = SecretStr("test-pexels")
+    def search(_):
+        if name == "searchWeb":
+            return httpx.Response(200, json={"results": [{"title": giant, "url": "https://page.test/"}]})
+        return httpx.Response(200, json={"photos": [{
+            "alt": giant, "src": {"large": "https://images.pexels.com/photos/42.jpeg"},
+            "width": 1200, "height": 800,
+        }]})
+    result = await _tools(settings, search).call(name, '{"query":"测试"}')
+    assert result.output_format == "text" and result.truncated
+    assert len(result.output) == 24_000 and result.output.endswith(OUTPUT_CUT)
+
+
+async def test_fetch_redacts_across_html_title_and_body_cuts(settings, dns):
+    private = r"/api/app/chat/\69 mages/42/content"
+    html = f"<title>{'a' * 287} {private} {'b' * 30}</title><p>{'c' * 7987} {private} {'d' * 30}</p>"
+    response = _text_response(html.encode(), "text/html; charset=utf-8")
+    result = await _fetch(_tools(settings, lambda _: response))
+    assert result.truncated and result.output_format == "text"
+    assert "/api/app/chat" not in result.output
+    title, title_marker, body, marker = result.output.splitlines()[3:-1]
+    assert title.startswith("标题：" + "a" * 287)
+    assert len(title.removeprefix("标题：") + "\n" + title_marker) == 300
+    assert len(body + "\n" + marker) == 8000
+    assert title_marker == marker == OUTPUT_CUT.removeprefix("\n")

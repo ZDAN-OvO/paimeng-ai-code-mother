@@ -1,4 +1,5 @@
 from pathlib import Path
+from typing import Literal
 
 from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -25,6 +26,7 @@ class Settings(BaseSettings):
     paimeng_workspace_root: Path | None = None
     generation_context_tokens: int = Field(default=16_000, ge=1_000)
     max_tool_calls: int = Field(default=150, ge=1, le=1_000_000)
+    max_process_items: Literal[200, 500] = 500
     internal_api_token: SecretStr
     java_backend_base_url: str = Field(default="http://localhost:8123/api", min_length=1)
     cos_private_client_bucket: str | None = None
@@ -33,6 +35,15 @@ class Settings(BaseSettings):
     external_tool_timeout_seconds: float = Field(default=10.0, gt=0, allow_inf_nan=False)
     web_fetch_max_bytes: int = Field(default=2_000_000, gt=0, le=2_000_000)
     web_fetch_max_chars: int = Field(default=8_000, gt=0, le=8_000)
+
+    @field_validator("max_process_items", mode="before")
+    @classmethod
+    def parse_max_process_items(cls, value: object) -> int:
+        if isinstance(value, str) and value.strip() in ("200", "500"):
+            return int(value)
+        if type(value) is int and value in (200, 500):
+            return value
+        raise ValueError("过程步骤上限必须为 200 或 500")
 
     @field_validator("searxng_base_url")
     @classmethod
