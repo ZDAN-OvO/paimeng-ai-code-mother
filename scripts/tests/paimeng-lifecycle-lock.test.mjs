@@ -9,7 +9,7 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import test from 'node:test'
 
-import { acquireLifecycleLock, lifecycleLockPort } from '../paimeng-lifecycle-lock.mjs'
+import { acquireLifecycleLock, lifecycleLockPort, lifecycleLockAddress } from '../paimeng-lifecycle-lock.mjs'
 import { openServiceLog } from '../paimeng-service-log.mjs'
 
 const MODULE_URL = pathToFileURL(
@@ -103,3 +103,43 @@ test('the operating system releases the port after the owner process exits', { t
   const lock = await acquireLifecycleLock({ port })
   await lock.release()
 })
+
+test('Windows lifecycle locks use a deterministic pipe instead of a TCP port', () => {
+  const one = lifecycleLockAddress('C:/Users/fixture/one', 'win32')
+  assert.ok(one.path.startsWith('\\\\.\\pipe\\paimeng-lifecycle-'))
+  assert.equal(one.port, undefined)
+  assert.deepEqual(one, lifecycleLockAddress('c:/users/fixture/ONE', 'win32'))
+  assert.notDeepEqual(one, lifecycleLockAddress('C:/Users/fixture/two', 'win32'))
+  assert.deepEqual(lifecycleLockAddress('/fixture/one', 'linux'), {
+    host: '127.0.0.1', port: lifecycleLockPort('/fixture/one'),
+  })
+})
+
+if (process.platform === 'win32') {
+  test('the production Windows pipe excludes another process and releases after exit', { timeout: 15_000 }, async () => {
+    const address = lifecycleLockAddress('C:/fixture/pipe-lock-' + process.pid, 'win32')
+    const code = `
+      import { acquireLifecycleLock } from ${JSON.stringify(MODULE_URL)};
+      await acquireLifecycleLock(${JSON.stringify(address)});
+      console.log('LOCK_READY');
+      setInterval(() => {}, 1000);
+    `
+    const child = spawn(process.execPath, ['--input-type=module', '--eval', code], {
+      stdio: ['ignore', 'pipe', 'inherit'],
+    })
+    try {
+      let output = ''
+      for await (const chunk of child.stdout) {
+        output += chunk
+        if (output.includes('LOCK_READY')) break
+      }
+      assert.match(output, /LOCK_READY/)
+      await assert.rejects(() => acquireLifecycleLock(address), /另一个启停或构建命令正在运行/)
+    } finally {
+      child.kill()
+      if (child.exitCode === null && child.signalCode === null) await once(child, 'exit')
+    }
+    const lock = await acquireLifecycleLock(address)
+    await lock.release()
+  })
+}
