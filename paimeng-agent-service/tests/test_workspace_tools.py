@@ -5,6 +5,7 @@ from uuid import uuid4
 
 import pytest
 
+from app.tools.sensitive_urls import REDACTED
 from app.tools.static_validator import validate_static
 from app.tools.workspace_tools import WorkspaceError, WorkspaceTools, generation_workspace, resolve_safe_path, scan_workspace
 
@@ -138,3 +139,53 @@ def test_scan_accepts_hardlinks_only_when_all_names_are_in_the_workspace(tmp_pat
     (tmp_path / "outside.bin").hardlink_to(original)
     with pytest.raises(WorkspaceError, match="目录外的硬链接"):
         scan_workspace(workspace)
+
+
+def test_read_file_redacts_before_the_original_read_boundary(tmp_path):
+    from app.tools.workspace_tools import MAX_TOOL_OUTPUT, WorkspaceTools
+
+    path = tmp_path / "sample.js"
+    path.write_text("a " * 11992 + "/api/app/chat/images/42/content", encoding="utf-8")
+    output = WorkspaceTools(tmp_path).call("readFile", '{"relativeFilePath":"sample.js"}').output
+    assert "/api/app/chat" not in output
+    assert len(output) <= MAX_TOOL_OUTPUT
+
+
+@pytest.mark.parametrize("private_path", [
+    "/api/app/chat/ima" + chr(92) + "\nges/42/content",
+    r"/api/app/chat/\69 mages/42/content",
+    r"/api/app/chat/\69" + "\fmages/42/content",
+    r"/api/app/chat/ima\u001b[0mges/42/content",
+])
+def test_read_file_normalizes_display_without_decoding_source(tmp_path, private_path):
+    literal = r"const sample = '\x41';"
+    prefix = literal + "\n" + "a " * 11980
+    (tmp_path / "source.js").write_bytes((prefix + private_path).encode())
+    result = WorkspaceTools(tmp_path).call("readFile", '{"relativeFilePath":"source.js"}')
+    assert not result.is_error and result.output_format == "code"
+    assert result.output.startswith(literal + "\n")
+    assert "/api/app/chat/" not in result.output and REDACTED in result.output
+    assert "\x1b" not in result.output and "\x0c" not in result.output
+
+
+def test_read_file_replaces_unclosed_tail_at_the_probe_budget(tmp_path):
+    from app.tools.tool_output import UNSAFE_TAIL
+    from app.tools.workspace_tools import FILE_PROBE_BYTES, MAX_TOOL_OUTPUT
+
+    content = "x " * 11990 + r"/api/app/chat/\69 " + "a" * (FILE_PROBE_BYTES + 1) + "/42/content"
+    (tmp_path / "large.js").write_text(content, encoding="utf-8")
+    result = WorkspaceTools(tmp_path).call("readFile", '{"relativeFilePath":"large.js"}')
+    assert result.truncated and len(result.output) <= MAX_TOOL_OUTPUT
+    assert result.output.endswith(UNSAFE_TAIL)
+    assert "/api/app/chat/" not in result.output and "/42/content" not in result.output
+
+
+def test_read_dir_cuts_only_between_visible_entries(tmp_path, monkeypatch):
+    from app.tools.tool_output import OUTPUT_CUT
+
+    monkeypatch.setattr("app.tools.workspace_tools.MAX_TOOL_OUTPUT", 35)
+    for name in ["a" * 12, "b" * 12, "c" * 12]:
+        (tmp_path / name).touch()
+    result = WorkspaceTools(tmp_path).call("readDir", "{}")
+    assert result.output == "项目目录结构：\n" + "a" * 12 + OUTPUT_CUT
+    assert result.truncated and len(result.output) <= 35

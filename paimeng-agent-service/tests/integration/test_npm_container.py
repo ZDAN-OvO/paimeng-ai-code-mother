@@ -15,6 +15,7 @@ from app.agent.run_registry import RunRegistry
 from app.agent.runner import GenerationRunner
 from app.api.dependencies import get_history
 from app.builder import npm_builder
+from app.builder.audit_log import BuildAuditLog
 from app.builder.npm_builder import NpmBuilder, _run_container
 from app.db.history_repository import HistorySnapshot
 from app.main import create_app
@@ -54,11 +55,16 @@ fs.writeFileSync('/workspace/' + process.argv[2], 'isolated')
 
 
 async def test_npm_lifecycle_and_build_only_see_task_files_and_safe_env(tmp_path, monkeypatch):
-    workspace = tmp_path / "current"
-    workspace.mkdir()
+    staging = tmp_path / "code_staging"
+    workspace = staging / "current"
+    workspace.mkdir(mode=0o700, parents=True)
+    monkeypatch.setenv("PAIMENG_WORKSPACE_ROOT", str(tmp_path))
+    monkeypatch.setenv("PAIMENG_DOCKER_STAGING_HOST", str(staging))
     formal = tmp_path / "formal"
     formal.mkdir()
-    (formal / "host-only.txt").write_text("outside", encoding="utf-8")
+    outside = formal / "host-only.txt"
+    outside.write_text("outside", encoding="utf-8")
+    outside_before = outside.stat()
     (workspace / "visible.txt").write_text("current-task", encoding="utf-8")
     (workspace / "check.cjs").write_text(CHECK_SCRIPT, encoding="utf-8")
     (workspace / "build.cjs").write_text(
@@ -75,6 +81,13 @@ async def test_npm_lifecycle_and_build_only_see_task_files_and_safe_env(tmp_path
             "build": "node check.cjs build.txt && node build.cjs",
         },
     }), encoding="utf-8")
+    lockfile = workspace / "package-lock.json"
+    lockfile.write_text(json.dumps({
+        "name": "fixture", "version": "1.0.0", "lockfileVersion": 3, "packages": {},
+    }), encoding="utf-8")
+    lockfile.chmod(0o600)
+    if os.name == "posix" and os.geteuid() == 0:
+        os.chown(lockfile, 1017, 1018)
     for key in ("PYTHON_PG_PASSWORD", "MODEL_API_KEY", "INTERNAL_API_TOKEN", "MEMORY_REDIS_URL"):
         monkeypatch.setenv(key, "host-fixture")
 
@@ -110,7 +123,11 @@ async def test_npm_lifecycle_and_build_only_see_task_files_and_safe_env(tmp_path
     second = await builder.build(workspace)
     assert second.success, second
     assert (workspace / "dist" / "index.html").read_text(encoding="utf-8") == "<html>passed</html>"
-    assert (formal / "host-only.txt").read_text(encoding="utf-8") == "outside"
+    assert outside.read_text(encoding="utf-8") == "outside"
+    outside_after = outside.stat()
+    assert (outside_after.st_mode, outside_after.st_uid, outside_after.st_gid) == (
+        outside_before.st_mode, outside_before.st_uid, outside_before.st_gid,
+    )
     assert networks == ["bridge", "none", "none", "none"]
 
 
@@ -147,11 +164,18 @@ async def test_container_diagnostics_redacted_and_daemon_logs_disabled(tmp_path,
 
     monkeypatch.setattr(npm_builder, "_docker", read_after_attach)
     (tmp_path / "log.cjs").write_text(
-        f"process.stderr.write('error: fixture {signed}'); process.exitCode = 1", encoding="utf-8",
+        r"process.stdout.write('x'.repeat(12000) + '\n');"
+        f"process.stderr.write('error: fixture {signed}'); process.exitCode = 1",
+        encoding="utf-8",
     )
-    result = await _run_container(tmp_path, "build", ["node", "log.cjs"], 60, sensitive_urls=urls)
+    audit = BuildAuditLog(urls)
+    result = await _run_container(tmp_path, "build", ["node", "log.cjs"], 60, sensitive_urls=urls, audit_log=audit)
     assert not result.success and result.step == "build"
     assert f"error: fixture {REDACTED}" in result.log and signed not in result.log
+    assert "x" * 1001 not in result.log
+    detail = audit.detail("build")
+    assert "x" * 12_000 in detail["log"] and f"error: fixture {REDACTED}" in detail["log"]
+    assert signed not in detail["log"] and not detail["truncated"]
     [docker_logs] = daemon_logs
     assert docker_logs.returncode != 0 and b"does not support reading" in docker_logs.stderr
     assert signed.encode() not in docker_logs.stdout + docker_logs.stderr
@@ -309,7 +333,8 @@ async def test_cancel_running_vue_waits_for_real_build_container_exit(tmp_path, 
         cancelled = json.loads(data.removeprefix("data: "))
         assert cancelled["buildResult"] is None
         build = cancelled["processRecord"]["items"][-1]
-        assert build["kind"] == "build" and build["status"] == "failed"
+        assert build["kind"] == "build" and build["status"] == "cancelled"
+        assert build["summary"] == "已停止" and build["hasDetail"] is False and build["detail"] is None
         assert await npm_builder._task_containers(task_id) == []
         assert workspace.is_dir()
     finally:

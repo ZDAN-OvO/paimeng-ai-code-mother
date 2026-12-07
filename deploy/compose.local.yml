@@ -17,10 +17,8 @@ services:
     ports:
       - "127.0.0.1:8123:8123"
     volumes:
-      - ../tmp/code_output:/workspace/code_output
-      - ../tmp/code_staging:/workspace/code_staging
-      - ../tmp/code_deploy:/workspace/code_deploy
-      - ../tmp/screenshots:/workspace/screenshots
+      # 临时目录、正式目录和备份必须在同一挂载内，保证交付与回退可原子重命名。
+      - ../tmp:/workspace
       - type: bind
         source: ${PAIMENG_LOCAL_JAR:-../paimeng-backend/target/paimeng-ai-code-mother-0.0.1-SNAPSHOT.jar}
         target: /opt/paimeng/app.jar

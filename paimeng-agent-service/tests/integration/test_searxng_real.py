@@ -1,5 +1,6 @@
 import json
 import os
+import socket
 
 import pytest
 
@@ -25,8 +26,13 @@ async def test_running_service(tools):
     assert all(row["title"] and row["url"].startswith(("http://", "https://")) for row in rows)
 
 
-async def test_stopped_service_soft_degrades(tools):
-    result = await tools.call("searchWeb", '{"query":"OpenAI"}')
+async def test_stopped_service_soft_degrades(settings):
+    # 保持端口被占用但不监听，真实 CLI 或其他测试无法抢先启动此地址。
+    with socket.socket() as stopped:
+        stopped.bind(("127.0.0.1", 0))
+        url = f"http://127.0.0.1:{stopped.getsockname()[1]}"
+        tools = ExternalTools(settings.model_copy(update={"searxng_base_url": url}))
+        result = await tools.call("searchWeb", '{"query":"OpenAI"}')
 
     assert result.is_error
     assert result.message == "无法连接外部服务"

@@ -6,20 +6,25 @@ import logging
 import os
 import re
 import shutil
+import stat
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path, PureWindowsPath
 from time import monotonic
+from typing import Protocol
 from uuid import UUID, uuid4
 
 from anyio import CancelScope
 
+from app.builder.audit_log import BuildAuditLog
 from app.tools.sensitive_urls import SensitiveURLs
 from app.tools.workspace_tools import WorkspaceError, resolve_safe_path, scan_workspace
 
 logger = logging.getLogger(__name__)
 NODE_IMAGE = "node:22.22.0-bookworm-slim@sha256:dd9d21971ec4395903fa6143c2b9267d048ae01ca6d3ea96f16cb30df6187d94"
+NODE_UID = 1000
+NODE_GID = 1000
 INSTALL_TIMEOUT = 300
 BUILD_TIMEOUT = 180
 MAX_BUILD_LOG = 4000
@@ -78,7 +83,22 @@ class _CommandLog:
         return (errors[-3000:] + "\n…\n" + tail[-990:]).strip()
 
 
-async def _docker(arguments: list[str], log: _CommandLog) -> int:
+class _ChunkSink(Protocol):
+    def push(self, chunk: bytes) -> None: ...
+
+
+class _BuildCommandOutput:
+    def __init__(self, excerpt: _CommandLog, audit: BuildAuditLog | None):
+        self.excerpt = excerpt
+        self.audit = audit
+
+    def push(self, chunk: bytes) -> None:
+        self.excerpt.push(chunk)
+        if self.audit is not None:
+            self.audit.push(chunk)
+
+
+async def _docker(arguments: list[str], log: _ChunkSink) -> int:
     return await _docker_output(arguments, log.push)
 
 
@@ -127,7 +147,7 @@ async def stop_task_containers(task_id: UUID) -> bool:
         return False
 
 
-async def _create_container(arguments: list[str], log: _CommandLog, deadline: float) -> int:
+async def _create_container(arguments: list[str], log: _ChunkSink, deadline: float) -> int:
     async def create() -> int:
         async with asyncio.timeout_at(deadline):
             return await _docker(arguments, log)
@@ -142,15 +162,44 @@ async def _create_container(arguments: list[str], log: _CommandLog, deadline: fl
         raise
 
 
+def _staging_relative(workspace: Path) -> Path:
+    staging = Path(os.environ["PAIMENG_WORKSPACE_ROOT"]).resolve(strict=True) / "code_staging"
+    relative = workspace.resolve(strict=True).relative_to(staging)
+    if not relative.parts:
+        raise ValueError("构建容器只能挂载本轮临时目录")
+    return relative
+
+
+def _prepare_workspace_owner(workspace: Path) -> None:
+    if os.name != "posix" or os.geteuid() != 0 or not os.environ.get("PAIMENG_DOCKER_STAGING_HOST"):
+        return
+    # Windows 本地 Java 以 umask 077 创建任务目录，Agent 写入的文件也可能归 root 所有。
+    # 只把已通过 scan_workspace 的本轮目录交给 Node 用户，保留所属组和普通读写执行权限。
+    _staging_relative(workspace)
+    if workspace.absolute() != workspace.resolve(strict=True):
+        raise WorkspaceError("本轮临时目录经过链接")
+
+    def fail_walk(error: OSError) -> None:
+        raise error
+
+    try:
+        for _, _, files, fd in os.fwalk(workspace, onerror=fail_walk, follow_symlinks=False):
+            if os.fstat(fd).st_uid != NODE_UID:
+                os.fchown(fd, NODE_UID, -1)
+            for name in files:
+                info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                if stat.S_ISREG(info.st_mode) and info.st_uid != NODE_UID:
+                    os.chown(name, NODE_UID, -1, dir_fd=fd, follow_symlinks=False)
+    except OSError as error:
+        raise WorkspaceError("无法把本轮临时目录交给构建用户") from error
+
+
 def _mount(workspace: Path) -> str:
     source = str(workspace)
     host_staging = os.environ.get("PAIMENG_DOCKER_STAGING_HOST")
     if host_staging:
         # Docker Desktop 按 Windows 宿主机路径挂载本轮目录。
-        staging = (Path(os.environ["PAIMENG_WORKSPACE_ROOT"]) / "code_staging").resolve(strict=True)
-        relative = workspace.resolve(strict=True).relative_to(staging)
-        if not relative.parts:
-            raise ValueError("构建容器只能挂载本轮临时目录")
+        relative = _staging_relative(workspace)
         source = PureWindowsPath(host_staging).joinpath(*relative.parts).as_posix()
     result = io.StringIO()
     csv.writer(result, lineterminator="").writerow(
@@ -162,9 +211,10 @@ def _mount(workspace: Path) -> str:
 async def _run_container(
     workspace: Path, step: str, command: list[str], timeout: int, *, network: bool = False,
     sensitive_urls: SensitiveURLs | None = None, task_id: UUID | None = None,
+    audit_log: BuildAuditLog | None = None,
 ) -> BuildResult:
     name = f"paimeng-npm-{uuid4().hex}"
-    user = "1000:1000"
+    user = f"{NODE_UID}:{NODE_GID}"
     if os.name == "posix" and os.geteuid() != 0:
         user = f"{os.geteuid()}:{os.getegid()}"
     # Docker CLI 可以把本机配置的代理 URL 自动注入容器，其中可能带认证信息。
@@ -184,17 +234,30 @@ async def _run_container(
     log = _CommandLog(sensitive_urls)
     try:
         deadline = asyncio.get_running_loop().time() + timeout
-        if await _create_container(create, log, deadline) != 0:
+        if await _create_container(create, _BuildCommandOutput(log, audit_log), deadline) != 0:
+            if audit_log is not None:
+                audit_log.failure("container", "无法创建构建容器")
             return BuildResult(False, "container", log.excerpt() or "无法创建构建容器")
+        if audit_log is not None:
+            audit_log.command_boundary()
         log = _CommandLog(sensitive_urls)
         async with asyncio.timeout_at(deadline):
-            code = await _docker(["start", "--attach", name], log)
+            code = await _docker(["start", "--attach", name], _BuildCommandOutput(log, audit_log))
+            if audit_log is not None:
+                if code:
+                    audit_log.failure(step, f"退出码 {code}")
+                else:
+                    audit_log.command_boundary()
             return BuildResult(code == 0, step, "" if code == 0 else log.excerpt() or f"退出码 {code}")
     except TimeoutError:
         detail = log.excerpt()
         timing = f"{step} 超过 {timeout} 秒，已停止本次构建"
+        if audit_log is not None:
+            audit_log.failure(step, timing, interrupted=True)
         return BuildResult(False, step, (timing + "\n" + detail)[:MAX_BUILD_LOG].rstrip())
     except OSError:
+        if audit_log is not None:
+            audit_log.failure("container", "无法启动 Docker CLI", interrupted=True)
         return BuildResult(False, "container", "无法启动 Docker CLI")
     finally:
         with CancelScope(shield=True):
@@ -214,12 +277,28 @@ class NpmBuilder:
         self.task_id = task_id
         self._installed_signature: tuple[bytes, bytes | None] | None = None
 
-    async def build(self, workspace: Path) -> BuildResult:
+    async def build(self, workspace: Path, audit_log: BuildAuditLog | None = None) -> BuildResult:
+        audit = audit_log if audit_log is not None else BuildAuditLog(self.sensitive_urls)
+        try:
+            result = await self._build(workspace, audit)
+        except WorkspaceError as exc:
+            audit.exception(exc, stage="workspace")
+            raise
+        except Exception as exc:
+            audit.exception(exc)
+            raise
+        if not result.success and not audit.failure_recorded:
+            audit.failure(result.step, result.log)
+        return result
+
+    async def _build(self, workspace: Path, audit: BuildAuditLog) -> BuildResult:
         package = resolve_safe_path(workspace, "package.json")
         if not package.is_file():
             return BuildResult(False, "install", "缺少 package.json，请补齐项目依赖和 build 脚本")
 
         scan_workspace(workspace)
+        _prepare_workspace_owner(workspace)
+        audit.stage = "install"
         signature = self._dependency_signature(workspace, package)
         if signature != self._installed_signature:
             # 仅依赖下载使用网络，项目生命周期和构建脚本都在断网容器内运行。
@@ -228,6 +307,7 @@ class NpmBuilder:
                 workspace, "install",
                 ["npm", "install", "--ignore-scripts", "--no-audit", "--no-fund"],
                 INSTALL_TIMEOUT, network=True, sensitive_urls=self.sensitive_urls, task_id=self.task_id,
+                audit_log=audit,
             )
             if not install.success:
                 return install
@@ -238,6 +318,7 @@ class NpmBuilder:
             rebuild = await _run_container(
                 workspace, "install", ["npm", "rebuild", "--offline"], remaining,
                 sensitive_urls=self.sensitive_urls, task_id=self.task_id,
+                audit_log=audit,
             )
             if not rebuild.success:
                 return rebuild
@@ -245,6 +326,7 @@ class NpmBuilder:
             self._installed_signature = self._dependency_signature(workspace, package)
 
         # 续改复制过来的 dist 不能被当成本次构建产物。
+        audit.stage = "build"
         dist = workspace / "dist"
         if dist.is_symlink() or dist.is_junction():
             raise WorkspaceError("构建产物目录不能是链接")
@@ -255,6 +337,7 @@ class NpmBuilder:
         result = await _run_container(
             workspace, "build", ["npm", "run", "build"], BUILD_TIMEOUT,
             sensitive_urls=self.sensitive_urls, task_id=self.task_id,
+            audit_log=audit,
         )
         scan_workspace(workspace)
         if not result.success:

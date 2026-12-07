@@ -39,6 +39,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             config.generation_context_tokens,
             ExternalTools(config),
             max_tool_calls=config.max_tool_calls,
+            max_process_items=config.max_process_items,
             private_image_bucket=config.cos_private_client_bucket,
             image_client=ImageAttachmentClient(config),
         )

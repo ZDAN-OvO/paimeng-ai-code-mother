@@ -11,10 +11,12 @@ from fastapi.testclient import TestClient
 from langchain_openai import ChatOpenAI
 
 from app.api.dependencies import get_history
+from app.builder.audit_log import BuildAuditLog
 from app.builder.npm_builder import BuildResult, _CommandLog
 from app.db.history_repository import GenerationTaskNotFound, HistorySnapshot, MessageConflict, SummaryHistory
 from app.db.models import ImageAttachment
 from app.main import create_app
+from app.process_record import strip_process_details
 from app.tools.sensitive_urls import REDACTED
 from app.tools.workspace_tools import ToolResult
 
@@ -79,7 +81,10 @@ def _events(response):
 @pytest.fixture
 def generation(settings, tmp_path, monkeypatch, make_message, request):
     if hasattr(request, "param"):
-        settings.max_tool_calls = request.param
+        if isinstance(request.param, tuple):
+            settings.max_tool_calls, settings.generation_context_tokens = request.param
+        else:
+            settings.max_tool_calls = request.param
     current = make_message(34)
     history = AsyncMock()
     requests = []
@@ -324,7 +329,7 @@ def test_signed_url_in_built_candidate_refuses_delivery(generation, monkeypatch)
     )
     turns.append([*_call(0, "exit", "exit", {}), _finish()])
 
-    async def build(_builder, _workspace):
+    async def build(_builder, _workspace, audit_log=None):
         (workspace / "dist").mkdir()
         (workspace / "dist" / "index.html").write_text(f'<img src="{signed}">', encoding="utf-8")
         return BuildResult(True, "build")
@@ -371,12 +376,12 @@ def test_static_generation_separates_process_from_final_summary(generation, mode
     record = completed["processRecord"]
     assert record["version"] == 1 and record["outcome"] == "success"
     assert record["durationMs"] >= 0 and record["startedAt"] <= record["finishedAt"]
-    assert [item["id"] for item in record["items"]] == ["reply-1", "tc-search", "tc-write", "tc-exit"]
-    assert record["items"][0] == {"id": "reply-1", "kind": "reply", "text": "\n先查阅资料。"}
-    assert events[0] == ("process_reply", {"itemId": "reply-1", "text": "\n先查阅资料。"})
+    assert [item["id"] for item in record["items"]] == ["reply-1", "tc-1", "tc-2", "tc-3"]
+    assert record["items"][0] == {"id": "reply-1", "kind": "reply", "hasDetail": False, "text": "\n先查阅资料。"}
+    assert events[0] == ("process_reply", {"itemId": "reply-1", "hasDetail": False, "text": "\n先查阅资料。"})
     search_start, search_result = events[1:3]
     assert search_start[0] == "tool_start" and search_result[0] == "tool_result"
-    assert search_start[1]["itemId"] == search_result[1]["itemId"] == "tc-search"
+    assert search_start[1]["itemId"] == search_result[1]["itemId"] == "tc-1"
     assert search_result[1]["isError"] and record["items"][1]["status"] == "failed"
     assert search_result[1]["target"] == "咖啡馆" and "未配置" in search_result[1]["summary"]
     assert (workspace / "index.html").read_text(encoding="utf-8") == html
@@ -421,7 +426,7 @@ def test_enhanced_chat_reads_memory_and_reports_writes_through_internal_events(g
     staged = [data for kind, data in events if kind == "memory-staged"]
     if memory_mode == "enabled":
         assert write_tools == {"updateAppMemory", "updateUserPreference", "updateUserPortrait"}
-        assert staged == [{"region": "userPreference", "operation": "add"}]
+        assert staged == [{"region": "userPreference", "operation": "add", "hasDetail": False}]
         assert events[-1][1]["memoryChanges"] == [
             {"region": "userPreference", "version": 5, "text": candidate},
         ]
@@ -485,7 +490,7 @@ def test_multi_file_requests_repair_for_missing_references(generation, existing)
     assert [data["text"] for kind, data in events if kind == "delta"] == ["已补齐页面样式和脚本。"]
     assert events[-1][0] == "completed"
     if existing:
-        assert events[0] == ("process_reply", {"itemId": "reply-1", "text": "现有页面已符合要求。"})
+        assert events[0] == ("process_reply", {"itemId": "reply-1", "hasDetail": False, "text": "现有页面已符合要求。"})
     assert (workspace / "assets/site style.css").read_text(encoding="utf-8") == "body { color: blue; }"
     assert (workspace / "app.js").read_text(encoding="utf-8") == "console.log('ready');"
 
@@ -629,14 +634,16 @@ def test_vue_tool_errors_and_split_args_are_returned_by_call_id(generation, monk
     assert source.read_text(encoding="utf-8") == "新文本"
     assert events[-1][0] == "completed"
     assert events[-1][1]["content"] == "已更新。"
-    assert events[0] == ("process_reply", {"itemId": "reply-1", "text": "先检查文件。"})
+    assert events[0] == ("process_reply", {"itemId": "reply-1", "hasDetail": False, "text": "先检查文件。"})
     assert [(kind, data.get("itemId")) for kind, data in events][-4:] == [
         ("build_status", "bld-1"), ("build_status", "bld-1"), ("delta", None), ("completed", None),
     ]
     assert events[-1][1]["processRecord"]["items"][-1]["status"] == "completed"
     assert events[-3][1]["buildResult"] == events[-1][1]["buildResult"]
     assert "buildResult" not in events[-4][1]
-    build.assert_awaited_once_with(workspace)
+    audit = build.await_args.kwargs["audit_log"]
+    assert isinstance(audit, BuildAuditLog)
+    build.assert_awaited_once_with(workspace, audit_log=audit)
     history.commit_generation_result.assert_not_called()
 
 
@@ -672,8 +679,235 @@ def test_vue_repair_stops_after_three_builds(generation, monkeypatch, succeeds):
     assert [item["status"] for item in events[-1][1]["processRecord"]["items"] if item["kind"] == "build"] == [
         *["failed"] * (len(results) - 1), "completed" if succeeds else "failed",
     ]
-    assert "error: fix" not in json.dumps(events[-1][1]["processRecord"])
+    record = events[-1][1]["processRecord"]
+    assert "error: fix" in record["items"][1]["detail"]["log"]
+    assert "error: fix" not in json.dumps(strip_process_details(record))
     assert [data["text"] for kind, data in events if kind == "delta"] == (["完成第 2 轮修改。"] if succeeds else [])
     assert "error: fix this fixture" in requests[2]["input"][-1]["content"]
     assert (workspace / "fix.txt").read_text(encoding="utf-8") == str(len(results) - 1)
     history.commit_generation_result.assert_not_called()
+
+
+def test_failed_workspace_build_keeps_prior_audit_output(generation, monkeypatch):
+    client, _, turns, _, start = generation
+    workspace, request = start("vue_project")
+    (workspace / "dist").mkdir()
+    turns.extend([[*_call(0, "done", "exit", {}), _finish()]])
+
+    async def build(_builder, root, audit_log=None):
+        if audit_log is not None:
+            audit_log.push(b"npm previously succeeded\n")
+        (root / "dist" / "index.html").write_text("/api/app/chat/images/42/content", encoding="utf-8")
+        return BuildResult(True, "build")
+
+    monkeypatch.setattr("app.agent.runner.NpmBuilder.build", build)
+    events = _events(client.post(RUN_URL, json=request, headers=HEADERS))
+    builds = [body for kind, body in events if kind == "build_status"]
+    assert builds[0]["detail"] == {"kind": "build", "stage": None, "log": None, "truncated": False}
+    assert builds[1]["detail"]["stage"] == "workspace"
+    assert "npm previously succeeded" in builds[1]["detail"]["log"]
+    assert events[-1][1]["code"] == "BUILD_FAILED"
+
+
+@pytest.mark.parametrize("generation", [(50, 180_000)], indirect=True)
+def test_nine_standard_tools_emit_safe_details_equal_to_model_outputs(generation, monkeypatch):
+    from app.process_record import AUDIT_TOOLS
+
+    client, _, turns, requests, start = generation
+    workspace, request = start("multi_file")
+    (workspace / "discard.txt").write_text("旧文件", encoding="utf-8")
+    mock_output = {
+        "searchWeb": json.dumps({"title": "\x1b[31m搜索\x1b[0m\x00"}),
+        "fetchWebPage": "<external_untrusted_content>正文</external_untrusted_content>",
+        "searchImages": json.dumps({"title": "超长" * 12400}, ensure_ascii=False),
+    }
+
+    async def external(_self, name, _args, **_kwargs):
+        return ToolResult(mock_output[name], "外部输出")
+
+    monkeypatch.setattr("app.tools.external_tools.ExternalTools.call", external)
+    monkeypatch.setattr(
+        "app.tools.image_publisher.ImageAttachmentClient.publish",
+        AsyncMock(return_value=ToolResult("/public-assets/fixture.png", "预留完成")),
+    )
+    html = "<html>内容</html>"
+    arguments = {
+        "writeFile": {"relativeFilePath": "index.html", "content": html},
+        "readFile": {"relativeFilePath": "index.html"},
+        "modifyFile": {"relativeFilePath": "index.html", "oldContent": "内容", "newContent": "更新"},
+        "deleteFile": {"relativeFilePath": "discard.txt"},
+        "readDir": {},
+        "searchWeb": {"query": "文字"},
+        "fetchWebPage": {"url": "https://example.test/"},
+        "searchImages": {"query": "图片"},
+        "publishImage": {"imageId": "42"},
+        "exit": {},
+    }
+    turns.extend([
+        [*(frame for i, (name, args) in enumerate(arguments.items())
+           for frame in _call(i, f"model_id_{i}", name, args)), _finish()],
+        [_text("已完成。"), _finish()],
+    ])
+    events = _events(client.post(RUN_URL, json=request, headers=HEADERS))
+    assert events[-1][0] == "completed"
+    starts = {frame["toolName"]: frame for event, frame in events if event == "tool_start"}
+    finishes = {frame["toolName"]: frame for event, frame in events if event == "tool_result"}
+    assert set(starts) == set(finishes) == {*AUDIT_TOOLS, "exit"}
+    model_outputs = {
+        item["call_id"]: item["output"] for item in requests[-1]["input"] if item.get("type") == "function_call_output"
+    }
+    committed_steps = {item["toolName"]: item for item in events[-1][1]["processRecord"]["items"]}
+    for index, name in enumerate(arguments, 1):
+        before, after = starts[name], finishes[name]
+        assert before["itemId"] == after["itemId"] == f"tc-{index}"
+        assert before["toolCallId"] == after["toolCallId"] == f"model_id_{index - 1}"
+        assert before["hasDetail"] == after["hasDetail"] == (name != "exit")
+        assert after["detail"] == committed_steps[name]["detail"]
+        if name == "exit":
+            assert before["detail"] is None and after["detail"] is None
+            continue
+        assert json.loads(before["detail"]["arguments"]) == arguments[name]
+        assert before["detail"]["output"] is None
+        assert not after["isError"]
+        assert after["detail"]["output"] == model_outputs[after["toolCallId"]]
+        assert after["detail"]["outputFormat"] == {"readFile": "code", "searchWeb": "json"}.get(name, "text")
+
+    assert json.loads(finishes["searchWeb"]["detail"]["output"])["title"] == "搜索␀"
+    assert len(finishes["searchImages"]["detail"]["output"]) == 24_000
+    assert finishes["searchImages"]["detail"]["truncated"]
+    assert finishes["readFile"]["detail"]["filePath"] == "index.html"
+    assert finishes["readFile"]["detail"]["output"] == html
+
+
+def test_blocked_private_argument_is_redacted_in_both_events_and_history(generation):
+    client, _, turns, requests, start = generation
+    workspace, request = start()
+    (workspace / "index.html").write_text("<p>原内容</p>", encoding="utf-8")
+    private = "/api/app/chat/ima\x1b[0mges/42/content"
+    turns.extend([
+        [*_call(0, "blocked", "writeFile", {"relativeFilePath": "index.html", "content": private}), _finish()],
+        [_text("保留页面。"), _finish()],
+    ])
+    events = _events(client.post(RUN_URL, json=request, headers=HEADERS))
+    start_event = next(frame for name, frame in events if name == "tool_start")
+    result_event = next(frame for name, frame in events if name == "tool_result")
+    assert start_event["target"] == "" and start_event["hasDetail"]
+    assert json.loads(start_event["detail"]["arguments"])["content"] == REDACTED
+    assert result_event["isError"] and result_event["detail"]["outputFormat"] == "text"
+    assert "工具参数含私有图片地址" in result_event["detail"]["output"]
+    assert result_event["detail"] == events[-1][1]["processRecord"]["items"][0]["detail"]
+    call = next(item for item in requests[-1]["input"] if item.get("type") == "function_call")
+    assert call["arguments"] == "{}"
+    assert (workspace / "index.html").read_text(encoding="utf-8") == "<p>原内容</p>"
+
+
+def test_long_audit_strings_and_unknown_tool_name_are_bounded(generation, monkeypatch):
+    from app.process_record import MAX_TOOL_ARGUMENT_BYTES, MAX_TOOL_PATH_BYTES
+
+    client, _, turns, requests, start = generation
+    workspace, request = start()
+    (workspace / "index.html").write_text("<p>原内容</p>", encoding="utf-8")
+    client.app.state.generation.context_tokens = 250_000
+    weird_name = "陌" * 129
+    path = "中" * 600
+    content = "源" * 23_000
+
+    async def fake_tools(_self, name, _arguments):
+        return ToolResult("完成", "读取完成") if name == "readFile" else ToolResult("失败", "未知工具", True)
+
+    monkeypatch.setattr("app.tools.dispatcher.ToolDispatcher.call", fake_tools)
+    turns.extend([[
+        *_call(0, "read", "readFile", {"relativeFilePath": path, "content": content}),
+        *_call(1, "weird", weird_name, {"query": "另一个超长目标" * 512}),
+        _finish(),
+    ], [_text("保留页面。"), _finish()]])
+    events = _events(client.post(RUN_URL, json=request, headers=HEADERS))
+    results = [frame for name, frame in events if name == "tool_result"]
+    assert len(results) == 2
+    assert results[0]["detail"]["truncated"] and results[0]["detail"]["outputFormat"] == "code"
+    assert len(results[0]["detail"]["arguments"].encode()) <= MAX_TOOL_ARGUMENT_BYTES
+    assert len(results[0]["detail"]["filePath"].encode()) <= MAX_TOOL_PATH_BYTES
+    assert all(len(result["target"].encode()) <= 1024 for result in results)
+    assert len(results[1]["toolName"]) == 128 and results[1]["toolName"].endswith("…")
+    assert results[1]["hasDetail"] is False and events[-1][1]["processRecord"]["truncated"]
+    assert any(content in item.get("arguments", "") for item in requests[-1]["input"])
+
+
+@pytest.mark.parametrize("generation", [(1000, 300_000)], indirect=True)
+@pytest.mark.parametrize(("configured", "count", "retained"), [(None, 201, 201), (None, 501, 500), ("200", 201, 200)])
+def test_task_capacity_uses_app_setting_and_commit_stays_compatible(
+    generation, configured, count, retained, settings, monkeypatch, make_message,
+):
+    client, history, turns, _, start = generation
+    if configured is None:
+        assert client.app.state.settings.max_process_items == 500
+    else:
+        monkeypatch.setenv("MAX_PROCESS_ITEMS", configured)
+        from app.config import Settings
+        values = settings.model_dump(exclude={"max_process_items"})
+        compatible_app = create_app(Settings(_env_file=None, **values))
+        compatible_app.dependency_overrides[get_history] = lambda: history
+        with TestClient(compatible_app) as compatible:
+            compatible.app.state.execution_authorizer.transport = httpx.MockTransport(lambda _: httpx.Response(204))
+            _check_capacity(compatible, start, turns, count, retained)
+            history.commit_generation_result.return_value = make_message(45, "ai")
+            items = [{"kind": "tool", "id": f"tc-{i}"} for i in range(501)]
+            for size in (201, 500, 501):
+                process = {
+                    "version": 1, "outcome": "success", "durationMs": 2, "items": items[:size],
+                    "startedAt": "2026-12-07T00:00:00Z", "finishedAt": "2026-12-07T00:00:00Z",
+                }
+
+
+                history.commit_generation_result.reset_mock()
+                response = compatible.post(COMMIT_URL, headers=HEADERS, json={
+                    "taskId": str(uuid4()), "status": "success", "content": "完成",
+                    "processRecord": process, "buildResult": None,
+                })
+                if size == 501:
+                    assert response.status_code == 422
+                    history.commit_generation_result.assert_not_awaited()
+                else:
+                    assert response.status_code == 200
+                    assert history.commit_generation_result.await_args.args[-1] == process
+        return
+    _check_capacity(client, start, turns, count, retained)
+
+
+def _check_capacity(client, start, turns, count, retained):
+    workspace, request = start()
+    (workspace / "index.html").write_text("<p>现有内容</p>", encoding="utf-8")
+    turns.extend([
+        [*(frame for i in range(count) for frame in _call(i, f"read_{i}", "readFile", {
+            "relativeFilePath": "index.html",
+        })), _finish()], [_text("保留页面。"), _finish()],
+    ])
+    events = _events(client.post(RUN_URL, headers=HEADERS, json=request))
+    assert events[-1][0] == "completed"
+    record = events[-1][1]["processRecord"]
+    assert record.get("truncated", False) is (retained != count)
+    assert [step["id"] for step in record["items"]] == [f"tc-{i}" for i in range(count - retained + 1, count + 1)]
+    assert sum(1 for kind, _ in events if kind == "tool_start") == count
+
+
+def test_unexpected_build_exception_emits_detail_and_retains_error_classification(generation, monkeypatch):
+    client, _, turns, _, start = generation
+    _, request = start("vue_project")
+    turns.append([*_call(0, "done", "exit", {}), _finish()])
+    failure = OSError("文件系统不可读")
+
+    async def build(_builder, _root, audit_log=None):
+        audit_log.stage = "install"
+        audit_log.push(b"npm install output\n")
+        raise failure
+
+    monkeypatch.setattr("app.agent.runner.NpmBuilder.build", build)
+    events = _events(client.post(RUN_URL, json=request, headers=HEADERS))
+    terminal, body = events[-1]
+    assert terminal == "failed" and body["code"] == "GENERATION_FAILED"
+    assert body["buildResult"] is None
+    assert events[-2][0] == "build_status" and events[-2][1]["status"] == "failed"
+    detail = events[-2][1]["detail"]
+    assert detail == body["processRecord"]["items"][-1]["detail"]
+    assert detail["stage"] == "install"
+    assert "npm install output\n" in detail["log"] and str(failure) in detail["log"]

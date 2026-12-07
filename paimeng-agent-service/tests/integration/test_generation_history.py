@@ -241,7 +241,7 @@ async def test_generation_sse_commit_and_history_preserve_one_record(service, re
         assert event == "completed" and terminal["content"] == f"已完成咖啡馆页面。 {REDACTED}"
         process = terminal["processRecord"]
         assert process["outcome"] == "success"
-        assert [item["id"] for item in process["items"]] == ["reply-1", "tc-search", "tc-edit", "tc-exit"]
+        assert [item["id"] for item in process["items"]] == ["reply-1", "tc-1", "tc-2", "tc-3"]
         assert process["items"][1]["status"] == "completed"
         assert process["items"][0]["text"] == f"先查询咖啡馆资料。 {REDACTED}"
         assert len(outgoing) == 1 and outgoing[0].params["q"] == "咖啡"
