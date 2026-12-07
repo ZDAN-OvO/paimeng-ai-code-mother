@@ -107,6 +107,13 @@ public class PythonAgentClient {
         return json("admin/messages/page", "POST", body, HistoryPage.class);
     }
 
+    public JsonNode processStepDetail(long appId, long messageId, String stepId) {
+        String path = UriComponentsBuilder.newInstance()
+                .path(appPath(appId)).pathSegment("messages", "{messageId}", "process-steps", "{stepId}")
+                .encode().buildAndExpand(messageId, stepId).toUriString();
+        return json(path, "GET", null, JsonNode.class);
+    }
+
     public void deleteHistory(long appId) {
         json(appPath(appId) + "/history", "DELETE", null, Void.class);
     }

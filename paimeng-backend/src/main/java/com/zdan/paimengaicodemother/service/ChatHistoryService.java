@@ -1,5 +1,6 @@
 package com.zdan.paimengaicodemother.service;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import com.mybatisflex.core.paginate.Page;
 import com.mybatisflex.core.query.QueryWrapper;
 import com.mybatisflex.core.service.IService;
@@ -31,6 +32,8 @@ public interface ChatHistoryService extends IService<ChatHistory> {
                                                User loginUser);
 
     Page<ChatHistory> listAdminChatHistoryByPage(ChatHistoryQueryRequest query);
+
+    JsonNode getProcessStepDetail(Long appId, Long messageId, String stepId, User loginUser);
 
     /**
      * 获取查询包装类

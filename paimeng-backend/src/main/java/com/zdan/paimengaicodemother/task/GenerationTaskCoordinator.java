@@ -38,7 +38,6 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.EnumMap;
 import java.util.EnumSet;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -57,14 +56,14 @@ import org.springframework.context.event.EventListener;
 import org.springframework.data.redis.listener.RedisMessageListenerContainer;
 import org.springframework.stereotype.Service;
 
+import static com.zdan.paimengaicodemother.task.ProcessSnapshot.copyFields;
+import static com.zdan.paimengaicodemother.task.ProcessSnapshot.limitText;
+
 @Slf4j
 @Service
 public class GenerationTaskCoordinator {
     private static final String CANCELLED_MESSAGE = "已停止生成";
     private static final Duration CANCEL_WATCH_INTERVAL = Duration.ofMillis(250);
-    private static final int MAX_PROCESS_ITEMS = 200;
-    private static final int MAX_REPLY_CODE_POINTS = 2000;
-    private static final int MAX_SUMMARY_CODE_POINTS = 500;
 
     private final GenerationTaskStore store;
     private final TaskEventStreamService events;
@@ -413,7 +412,7 @@ public class GenerationTaskCoordinator {
                 if (!events.renew(lease)) {
                     return null;
                 }
-                Candidate failed = failure(id, "", process.buildResult, process.finish("failed"),
+                Candidate failed = failure(id, "", process.buildResult(), process.finish("failed"),
                         "GENERATION_INTERRUPTED", "生成任务中断，请重新提交");
                 persistCandidate(session, task, failed);
                 return new RunDecision(null, finishCommit(session, session.byId(id), lease));
@@ -471,8 +470,12 @@ public class GenerationTaskCoordinator {
                         "WORKSPACE_FAILED", "准备生成工作区失败");
             } catch (AgentException error) {
                 log.debug("Python 生成流提前结束，taskId={}，{}", task.id(), error.getMessage());
-                result.candidate = failure(task.id(), result.content.toString(), result.process.buildResult,
+                result.candidate = failure(task.id(), result.content.toString(), result.process.buildResult(),
                         result.process.finish("failed"), "GENERATION_FAILED", "生成任务提前中断");
+            } catch (ProcessRecord.Invalid error) {
+                log.warn("Python 执行过程不符合记录契约，taskId={}，{}", task.id(), error.getMessage());
+                result.candidate = failure(task.id(), result.content.toString(), result.process.buildResult(),
+                        result.process.finish("failed"), "INVALID_PROCESS_RECORD", "生成过程记录无效");
             } catch (LostLease error) {
                 return;
             }
@@ -574,7 +577,9 @@ public class GenerationTaskCoordinator {
     private ProcessSnapshot replayProcess(GenerationTask task, GenerationTaskStore.Session session) {
         Instant startedAt = task.started() ? session.startedAt(task.id()) : task.cancelRequestedAt();
         var process = new ProcessSnapshot(startedAt);
-        events.replayStatuses(task.id(), process::accept);
+        if (!events.restoreSnapshot(task.id(), process)) {
+            events.replayStatuses(task.id(), process::accept);
+        }
         return process;
     }
 
@@ -588,7 +593,7 @@ public class GenerationTaskCoordinator {
             session.prepareCancel(task.id(), encode(result), outcomes);
             task = session.byId(task.id());
         }
-        commitHistory(task, decode(task.commitPayload()));
+        commitHistory(task, recoverCandidate(session, task));
         session.finishCancel(task.id());
         return session.byId(task.id());
     }
@@ -602,7 +607,7 @@ public class GenerationTaskCoordinator {
         ProcessSnapshot process = output == null ? replayProcess(task, session) : output.process;
         JsonNode build = output != null && output.candidate != null ? output.candidate.result().buildResult() : null;
         return new CommitResult(task.id().toString(), "cancelled", CANCELLED_MESSAGE,
-                build == null ? process.buildResult : build, process.finish("cancelled"));
+                build == null ? process.buildResult() : build, process.finish("cancelled"));
     }
 
     private CommitResult withMemoryOutcome(GenerationTask task, CommitResult result, Map<Region, Outcome> outcomes) {
@@ -614,16 +619,12 @@ public class GenerationTaskCoordinator {
         JsonNode originalItems = record.path("items");
         var items = record.putArray("items");
         var stages = task.memoryStages();
-        int existingLimit = MAX_PROCESS_ITEMS - Math.min(MAX_PROCESS_ITEMS, stages.size());
         for (var item : originalItems) {
-            if (items.size() == existingLimit) {
-                break;
-            }
             if (!"agentMemory".equals(item.path("toolName").asText())) {
                 items.add(item);
             }
         }
-        for (int i = Math.max(0, stages.size() - MAX_PROCESS_ITEMS); i < stages.size(); i++) {
+        for (int i = 0; i < stages.size(); i++) {
             Stage stage = stages.get(i);
             Outcome outcome = outcomes.get(stage.region());
             items.add(memoryStep(stage, memoryOutcomeText(outcome)).put("id", memoryItemId(i + 1)).put("kind", "tool")
@@ -636,11 +637,12 @@ public class GenerationTaskCoordinator {
             return entry.getKey().label() + "（" + operations + "）" + memoryOutcomeText(entry.getValue()) + "。";
         }).collect(Collectors.joining("\n"));
         String content = result.content().isBlank() ? summary : result.content() + "\n\n" + summary;
-        return new CommitResult(result.taskId(), result.status(), content, result.buildResult(), record);
+        return bounded(new CommitResult(result.taskId(), result.status(), content, result.buildResult(), record));
     }
 
     private ObjectNode memoryStep(Stage stage, String message) {
-        return mapper.createObjectNode().put("toolName", "agentMemory").put("target", stage.region().wireValue())
+        return mapper.createObjectNode().put("toolName", "agentMemory").put("hasDetail", false)
+                .put("target", stage.region().wireValue())
                 .put("label", stage.region().label()).put("summary", stage.operation().label() + " · " + message);
     }
 
@@ -661,7 +663,7 @@ public class GenerationTaskCoordinator {
         events.release(task.appId(), task.id());
         CommitResult result = decode(task.commitPayload());
         var payload = mapper.createObjectNode().put("taskId", task.id().toString()).put("status", result.status());
-        payload.set("processRecord", result.processRecord());
+        payload.set("processRecord", ProcessRecord.lightCopy(result.processRecord()));
         payload.set("buildResult", result.buildResult());
         if (task.memoryMode() != Mode.LEGACY) {
             payload.put("content", result.content());
@@ -693,7 +695,7 @@ public class GenerationTaskCoordinator {
     }
 
     private GenerationTask finishCommit(GenerationTaskStore.Session session, GenerationTask task, Lease lease) {
-        CommitResult result = decode(task.commitPayload());
+        CommitResult result = task.resultCommitted() ? decode(task.commitPayload()) : recoverCandidate(session, task);
         boolean success = result.status().equals("success");
         events.append(lease, "status", Map.of("taskId", task.id().toString(), "phase", "committing",
                 "message", "正在提交生成结果"), false);
@@ -815,9 +817,23 @@ public class GenerationTaskCoordinator {
                 .put("durationMs", Math.max(0, Duration.between(startedAt, finishedAt).toMillis()));
     }
 
+    private static CommitResult bounded(CommitResult result) {
+        return new CommitResult(result.taskId(), result.status(), result.content(), result.buildResult(),
+                ProcessRecord.bound(result.processRecord(), result.status()));
+    }
+
+    private CommitResult recoverCandidate(GenerationTaskStore.Session session, GenerationTask task) {
+        CommitResult stored = decode(task.commitPayload());
+        CommitResult result = bounded(stored);
+        if (!result.equals(stored)) {
+            session.updateRecoveredPayload(task.id(), encode(result));
+        }
+        return result;
+    }
+
     private String encode(CommitResult result) {
         try {
-            return mapper.writeValueAsString(result);
+            return mapper.writeValueAsString(bounded(result));
         } catch (JsonProcessingException error) {
             throw new IllegalStateException("无法保存生成结果", error);
         }
@@ -901,26 +917,31 @@ public class GenerationTaskCoordinator {
                     emit("message", Map.of("taskId", id.toString(), "d", chunk));
                     content.append(chunk);
                 }
-                case "process_reply" -> status("process_reply", data, "itemId", "text");
+                case "process_reply" -> status("process_reply", data, "itemId", "text", "hasDetail");
                 case "tool_start", "tool_result" -> {
                     boolean error = data.path("isError").asBoolean();
                     String phase = event.type().equals("tool_start") ? "tool_running"
                             : error ? "tool_failed" : "tool_completed";
                     status(phase, data, "itemId", "toolName", "toolCallId", "label", "target", "summary",
-                            "isError", "message");
+                            "isError", "message", "hasDetail", "detail");
                 }
                 case "build_status" -> {
                     int attempt = data.path("attempt").asInt(1);
-                    String phase = data.path("phase").asText(attempt <= 1 ? "building" : "repairing");
-                    status(phase, data, "itemId", "attempt", "label", "status", "summary", "message", "buildResult");
+                    String phase = attempt <= 1 ? "building" : "repairing";
+                    status(phase, data, "itemId", "attempt", "label", "status", "summary", "message", "buildResult",
+                            "hasDetail", "detail");
                 }
                 case "memory-staged" -> stageMemory(data);
                 case "cancelled" -> {
                     JsonNode authoritative = data.get("processRecord");
-                    JsonNode cancelledProcess = authoritative instanceof ObjectNode record
-                            ? record.deepCopy().put("outcome", "cancelled") : process.finish("cancelled");
-                    JsonNode build = data.has("buildResult") ? data.get("buildResult") : process.buildResult;
-                    cancelled = new CommitResult(id.toString(), "cancelled", CANCELLED_MESSAGE, build, cancelledProcess);
+                    if (authoritative == null || authoritative.isNull()) {
+                        authoritative = process.finish("cancelled");
+                    } else if (authoritative instanceof ObjectNode record) {
+                        authoritative = stoppedProcess(record);
+                    }
+                    JsonNode build = data.has("buildResult") ? data.get("buildResult") : process.buildResult();
+                    cancelled = bounded(new CommitResult(id.toString(), "cancelled", CANCELLED_MESSAGE, build,
+                            authoritative));
                 }
                 case "completed", "failed" -> {
                     JsonNode build = data.path("buildResult");
@@ -937,6 +958,7 @@ public class GenerationTaskCoordinator {
                     if (authoritative == null || authoritative.isNull()) {
                         authoritative = process.finish(outcome);
                     }
+                    authoritative = ProcessRecord.bound(authoritative, outcome);
                     candidate = success
                             ? new Candidate(new CommitResult(id.toString(), outcome, full, build, authoritative), null, null)
                             : failure(id, full, build, authoritative, data.path("code").asText("GENERATION_FAILED"),
@@ -946,14 +968,30 @@ public class GenerationTaskCoordinator {
             }
         }
 
+        private ObjectNode stoppedProcess(ObjectNode authoritative) {
+            var record = authoritative.deepCopy();
+            for (var step : record.path("items")) {
+                if (step instanceof ObjectNode item && ("running".equals(item.path("status").asText())
+                        || (!item.has("hasDetail") && "failed".equals(item.path("status").asText())
+                            && "执行未完成".equals(item.path("summary").asText())))) {
+                    ProcessRecord.stop(item);
+                }
+            }
+            return record;
+        }
+
         private void stageMemory(JsonNode data) {
-            if (memory == null || memory.mode() != Mode.ENABLED || !data.isObject() || data.size() != 2
+            if (memory == null || memory.mode() != Mode.ENABLED || !data.isObject()
+                    || !(data.size() == 2 || (data.size() == 3 && data.path("hasDetail").isBoolean()
+                            && !data.path("hasDetail").booleanValue()))
                     || !data.path("region").isTextual() || !data.path("operation").isTextual()) {
                 return;
             }
             Stage stage;
             try {
-                stage = mapper.treeToValue(data, Stage.class);
+                var operation = mapper.createObjectNode();
+                copyFields(data, operation, "region", "operation");
+                stage = mapper.treeToValue(operation, Stage.class);
             } catch (JsonProcessingException error) {
                 return;
             }
@@ -969,7 +1007,7 @@ public class GenerationTaskCoordinator {
                     throw new LostLease();
                 }
                 int sequence = session.appendMemoryStage(id, stage);
-                emit("status", memoryStep(stage, "已暂存，等待结算").put("taskId", id.toString())
+                emitStatus(memoryStep(stage, "已暂存，等待结算").put("taskId", id.toString())
                         .put("phase", "tool_running").put("itemId", memoryItemId(sequence)));
             });
         }
@@ -1014,103 +1052,28 @@ public class GenerationTaskCoordinator {
         private void status(String phase, JsonNode data, String... fields) {
             var payload = mapper.createObjectNode().put("taskId", id.toString()).put("phase", phase);
             copyFields(data, payload, fields);
-            limitText(payload, "text", MAX_REPLY_CODE_POINTS);
-            limitText(payload, "summary", MAX_SUMMARY_CODE_POINTS);
-            emit("status", payload);
-            process.accept(payload);
+            limitText(payload, "text", ProcessRecord.MAX_REPLY);
+            limitText(payload, "summary", ProcessRecord.MAX_SUMMARY);
+            if (payload.path("target").isTextual() && !payload.has("hasDetail")) {
+                payload.put("target", ProcessRecord.limitUtf8(payload.path("target").textValue(),
+                        ProcessRecord.MAX_TARGET_BYTES));
+            }
+            emitStatus(payload);
+        }
+
+        private void emitStatus(ObjectNode payload) {
+            var snapshot = process.accept(payload);
+            if (snapshot == null && payload.hasNonNull("detail")) {
+                throw new ProcessRecord.Invalid("审计事件缺少有效步骤标识");
+            }
+            if (!events.appendStatus(lease, payload, snapshot)) {
+                throw new LostLease();
+            }
         }
 
         private void emit(String type, Object payload) {
             if (!events.append(lease, type, payload, false)) {
                 throw new LostLease();
-            }
-        }
-    }
-
-    private final class ProcessSnapshot {
-        private final Instant startedAt;
-        private final Map<String, ObjectNode> items = new LinkedHashMap<>();
-        private JsonNode buildResult;
-
-        ProcessSnapshot(Instant startedAt) {
-            this.startedAt = startedAt;
-        }
-
-        void accept(JsonNode data) {
-            String phase = data.path("phase").asText();
-            String kind = switch (phase) {
-                case "process_reply" -> "reply";
-                case "tool_running", "tool_completed", "tool_failed" -> "tool";
-                case "building", "repairing" -> "build";
-                default -> null;
-            };
-            if (kind == null || "agentMemory".equals(data.path("toolName").asText())) {
-                return;
-            }
-            if (kind.equals("build") && data.path("buildResult").isObject()) {
-                buildResult = data.get("buildResult");
-            }
-            String id = data.path("itemId").asText("");
-            if (id.isBlank()) {
-                // 兼容升级前写入 Redis 的工具和构建事件。
-                id = switch (kind) {
-                    case "tool" -> data.hasNonNull("toolCallId") ? "tc-" + data.path("toolCallId").asText() : "";
-                    case "build" -> "bld-" + data.path("attempt").asInt(1);
-                    default -> "";
-                };
-            }
-            if (id.isBlank() || (!items.containsKey(id) && items.size() >= MAX_PROCESS_ITEMS)) {
-                return;
-            }
-            String itemId = id;
-            var item = items.computeIfAbsent(itemId,
-                    key -> mapper.createObjectNode().put("id", key).put("kind", kind));
-            switch (kind) {
-                case "reply" -> {
-                    copyFields(data, item, "text");
-                    limitText(item, "text", MAX_REPLY_CODE_POINTS);
-                }
-                case "tool" -> {
-                    copyFields(data, item, "toolName", "label", "target", "summary");
-                    item.put("status", phase.substring("tool_".length()));
-                }
-                case "build" -> {
-                    copyFields(data, item, "attempt", "label", "status", "summary");
-                    if (!item.hasNonNull("status")) {
-                        item.put("status", "running");
-                    }
-                }
-            }
-            limitText(item, "summary", MAX_SUMMARY_CODE_POINTS);
-        }
-
-        ObjectNode finish(String outcome) {
-            var process = mapper.createObjectNode().put("version", 1).put("startedAt", startedAt.toString());
-            var steps = process.putArray("items");
-            for (ObjectNode item : items.values()) {
-                if (outcome.equals("cancelled") && item.path("status").asText().equals("running")) {
-                    item = item.deepCopy().put("status", "failed").put("summary", "执行未完成");
-                }
-                steps.add(item);
-            }
-            return finishProcess(process, outcome, startedAt);
-        }
-    }
-
-    private static void copyFields(JsonNode source, ObjectNode target, String... fields) {
-        for (String field : fields) {
-            if (source.has(field)) {
-                target.set(field, source.get(field));
-            }
-        }
-    }
-
-    private static void limitText(ObjectNode node, String field, int maxCodePoints) {
-        JsonNode value = node.path(field);
-        if (value.isTextual()) {
-            String text = value.textValue();
-            if (text.codePointCount(0, text.length()) > maxCodePoints) {
-                node.put(field, text.substring(0, text.offsetByCodePoints(0, maxCodePoints)));
             }
         }
     }

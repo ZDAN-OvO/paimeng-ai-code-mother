@@ -1,10 +1,13 @@
 package com.zdan.paimengaicodemother.controller;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import com.mybatisflex.core.paginate.Page;
 import com.zdan.paimengaicodemother.annotation.AuthCheck;
 import com.zdan.paimengaicodemother.common.BaseResponse;
 import com.zdan.paimengaicodemother.common.ResultUtils;
 import com.zdan.paimengaicodemother.constant.UserConstant;
+import com.zdan.paimengaicodemother.exception.BusinessException;
+import com.zdan.paimengaicodemother.exception.ErrorCode;
 import com.zdan.paimengaicodemother.model.dto.chathistory.ChatHistoryQueryRequest;
 import com.zdan.paimengaicodemother.model.entity.ChatHistory;
 import com.zdan.paimengaicodemother.model.entity.User;
@@ -34,6 +37,22 @@ public class ChatHistoryController {
                                  UserService userService) {
         this.chatHistoryService = chatHistoryService;
         this.userService = userService;
+    }
+
+    @GetMapping("/app/{appId}/messages/{messageId}/process-steps/{stepId}")
+    public BaseResponse<JsonNode> getProcessStepDetail(@PathVariable String appId, @PathVariable String messageId,
+                                                      @PathVariable String stepId, HttpServletRequest request) {
+        User loginUser = userService.getLoginUser(request);
+        return ResultUtils.success(chatHistoryService.getProcessStepDetail(
+                parseId(appId), parseId(messageId), stepId, loginUser));
+    }
+
+    private static long parseId(String id) {
+        try {
+            return Long.parseLong(id);
+        } catch (NumberFormatException error) {
+            throw new BusinessException(ErrorCode.PARAMS_ERROR, "应用或消息 ID 无效");
+        }
     }
 
     /**
