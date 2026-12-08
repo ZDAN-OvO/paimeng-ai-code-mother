@@ -197,7 +197,10 @@ public class PythonAgentClient {
     }
 
     public void commitResult(long appId, CommitResult result) {
-        json(appPath(appId) + "/messages/commit-result", "POST", result, Void.class);
+        // Python 的历史接口沿用原有契约，终态事件标识由 Java 持久化和发送。
+        ObjectNode payload = mapper.valueToTree(result);
+        payload.remove("eventId");
+        json(appPath(appId) + "/messages/commit-result", "POST", payload, Void.class);
     }
 
     public CancelStatus cancelGeneration(String taskId) {
@@ -430,7 +433,11 @@ public class PythonAgentClient {
     @JsonInclude(JsonInclude.Include.NON_EMPTY)
     public record GenerationRequest(String appId, String userId, String taskId, String codeGenType, String message,
                                     List<ChatImageVO> attachments, String executionToken,
-                                    AgentMemory.Snapshot memory) {
+                                    AgentMemory.Snapshot memory, String workspaceMode) {
+        public GenerationRequest(String appId, String userId, String taskId, String codeGenType, String message,
+                                 List<ChatImageVO> attachments, String executionToken, AgentMemory.Snapshot memory) {
+            this(appId, userId, taskId, codeGenType, message, attachments, executionToken, memory, null);
+        }
         public GenerationRequest(String appId, String userId, String taskId, String codeGenType, String message,
                                  List<ChatImageVO> attachments, String executionToken) {
             this(appId, userId, taskId, codeGenType, message, attachments, executionToken, null);
@@ -445,7 +452,11 @@ public class PythonAgentClient {
     }
 
     @JsonInclude(JsonInclude.Include.ALWAYS)
-    public record CommitResult(String taskId, String status, String content, JsonNode buildResult, JsonNode processRecord) {
+    public record CommitResult(String taskId, String status, String content, JsonNode buildResult, JsonNode processRecord,
+                               @JsonInclude(JsonInclude.Include.NON_NULL) String eventId) {
+        public CommitResult(String taskId, String status, String content, JsonNode buildResult, JsonNode processRecord) {
+            this(taskId, status, content, buildResult, processRecord, null);
+        }
     }
 
     public static class AgentException extends RuntimeException {

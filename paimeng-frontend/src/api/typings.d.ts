@@ -125,6 +125,7 @@ declare namespace API {
 
   type ChatTaskTerminalEvent = {
     taskId: string
+    eventId?: string
     status: AgentProcessOutcome
     code?: string
     message?: string
@@ -159,6 +160,23 @@ declare namespace API {
     appName?: string
     cover?: string
     priority?: number
+  }
+
+  type WorkspaceStatus = {
+    repositoryState: 'uninitialized' | 'ready' | 'unknown'
+    headCommit: { shortHash: string; message: string } | null
+    hasUncommitted: boolean | null
+    stashCount: number | null
+    hasActiveTask: boolean
+    writerPending: boolean
+    deployable: boolean
+    reasonCode: string | null
+  }
+
+  type WorkspaceConflict = {
+    reasonCode?: string
+    data?: { reasonCode?: string } | null
+    message?: string
   }
 
   type AppDeployRequest = {

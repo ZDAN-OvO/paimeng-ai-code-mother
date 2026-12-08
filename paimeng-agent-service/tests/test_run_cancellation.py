@@ -414,3 +414,56 @@ async def test_cancel_after_external_tool_start_keeps_only_validated_arguments(c
         })
         assert commit.status_code == 200, commit.text
         assert history.commit_generation_result.await_args.args[-1] == record
+
+
+async def test_direct_writer_blocks_second_task_until_git_subprocess_exits(cancellation, monkeypatch):
+    from app.agent.workspace_callbacks import WorkspaceCallbacks
+    from app.tools.local_git import LocalGit
+
+    app, body, _, _, cleanup, _, _, _ = cancellation
+    body["workspaceMode"] = "direct"
+    workspace = app.state.generation.workspace_root / "code_output" / "vue_project_123"
+    workspace.mkdir(parents=True)
+    app.state.generation.workspace_callbacks = WorkspaceCallbacks(app.state.settings)
+    repo = LocalGit(workspace, vue=True)
+    await repo.init()
+    real_spawn = asyncio.create_subprocess_exec
+    started = asyncio.Event()
+    draining = asyncio.Event()
+    release = asyncio.Event()
+    commands = []
+
+    class DelayedExit:
+        returncode = None
+
+        async def communicate(self, _data=None):
+            started.set()
+            await release.wait()
+            self.returncode = -9
+            return b"", b""
+
+        def kill(self):
+            draining.set()
+
+    async def spawn(program, *args, **kwargs):
+        if "rev-parse" in args:
+            commands.append(args)
+            return DelayedExit()
+        return await real_spawn(program, *args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    async with api(app) as client, asyncio.TaskGroup() as group:
+        run = group.create_task(client.post(RUN, json=body))
+        await asyncio.wait_for(started.wait(), 6)
+        task = body["taskId"]
+        assert (await client.post(f"{RUN}/{task}/cancel")).json() == {"status": "pending"}
+        await asyncio.wait_for(draining.wait(), 2)
+        cleanup.assert_not_called()
+        assert (await client.post(RUN, json={**body, "taskId": str(uuid4())})).status_code == 409
+        assert (await client.post(f"{RUN}/{task}/cancel")).json() == {"status": "pending"}
+        release.set()
+        assert frames(await asyncio.wait_for(run, 3))[-1][0] == "cancelled"
+        assert (await client.post(f"{RUN}/{task}/cancel")).json() == {"status": "stopped"}
+
+    assert len(commands) == 1
+    assert app.state.runs.app_writers == set()

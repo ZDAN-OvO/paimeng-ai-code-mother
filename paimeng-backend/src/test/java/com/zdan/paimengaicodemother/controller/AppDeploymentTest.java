@@ -14,7 +14,7 @@ import com.zdan.paimengaicodemother.service.AppService;
 import com.zdan.paimengaicodemother.service.ScreenshotService;
 import com.zdan.paimengaicodemother.service.UserService;
 import com.zdan.paimengaicodemother.service.impl.AppServiceImpl;
-import com.zdan.paimengaicodemother.task.GenerationTaskStore;
+import com.zdan.paimengaicodemother.task.WorkspacePublicationService;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
@@ -23,13 +23,11 @@ import org.springframework.http.MediaType;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 import org.springframework.transaction.PlatformTransactionManager;
 
-import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
-import java.util.function.Supplier;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
@@ -59,11 +57,7 @@ class AppDeploymentTest {
         String oldCover = "https://cover.example.test/original.jpg";
         String nextCover = "https://cover.example.test/new.jpg";
         var workspace = workspace();
-        Path output = Files.createDirectories(workspace.getCodeOutputRootDir().resolve("html_42"));
-        Files.writeString(output.resolve("index.html"), "<h1>已发布</h1>");
-        var delivered = mock(GenerationTaskStore.class);
-        when(delivered.readDeliveredWorkspace(eq(42L), any())).thenAnswer(
-                call -> call.<Supplier<?>>getArgument(1).get());
+        var publications = mock(WorkspacePublicationService.class);
 
         var failedCover = new CompletableFuture<String>();
         var successfulCover = new CompletableFuture<String>();
@@ -89,21 +83,17 @@ class AppDeploymentTest {
 
         var owner = new User();
         owner.setId(7L);
+        when(publications.publish(42L, owner)).thenReturn(deployKey);
         var users = mock(UserService.class);
         when(users.getLoginUser(any())).thenReturn(owner);
         var app = App.builder().id(42L).userId(7L).deployKey(deployKey).codeGenType("html").cover(oldCover).build();
-        var apps = spy(new AppServiceImpl(users, screenshots, null, null, delivered, workspace,
+        var apps = spy(new AppServiceImpl(users, screenshots, null, null, publications,
                 new DeployProperties(base, "https://studio.example.test", "http://host.docker.internal"),
                 barrier, mock(PlatformTransactionManager.class)));
         doReturn(app).when(apps).getById(42L);
         doAnswer(call -> {
             App update = call.getArgument(0);
-            if (update.getCover() != null) {
-                app.setCover(update.getCover());
-            } else {
-                app.setDeployKey(update.getDeployKey());
-                app.setDeployedTime(update.getDeployedTime());
-            }
+            app.setCover(update.getCover());
             return true;
         }).when(apps).updateById(any(App.class));
 
@@ -115,15 +105,12 @@ class AppDeploymentTest {
         mvc.perform(post("/app/deploy").contentType(MediaType.APPLICATION_JSON).content(body)
                         .header("Host", "sites.example.test:8123"))
                 .andExpect(jsonPath("$.message").value("发布站点必须与平台 API 使用不同主机"));
-        verifyNoInteractions(delivered, screenshots, barrier);
+        verifyNoInteractions(publications, screenshots, barrier);
 
         try {
             mvc.perform(post("/app/deploy").contentType(MediaType.APPLICATION_JSON).content(body))
                     .andExpect(jsonPath("$.data").value(deployUrl));
-            assertThat(app.getDeployedTime()).isNotNull();
             assertThat(app.getCover()).isEqualTo(oldCover);
-            assertThat(Files.readString(workspace.getCodeDeployRootDir().resolve(deployKey).resolve("index.html")))
-                    .isEqualTo("<h1>已发布</h1>");
 
             failedCover.completeExceptionally(new IllegalStateException("模拟截图失败"));
             assertThat(failedClosed.await(5, TimeUnit.SECONDS)).isTrue();
@@ -135,10 +122,35 @@ class AppDeploymentTest {
             successfulCover.complete(nextCover);
             assertThat(successfulClosed.await(5, TimeUnit.SECONDS)).isTrue();
             assertThat(app.getCover()).isEqualTo(nextCover);
+            verify(publications, org.mockito.Mockito.times(2)).publish(42L, owner);
         } finally {
             failedCover.cancel(false);
             successfulCover.cancel(false);
         }
+    }
+
+    @Test
+    void reportsWorkspaceStatusAndTheSameReasonInARealConflictResponse() throws Exception {
+        var apps = mock(AppService.class);
+        var users = mock(UserService.class);
+        var owner = User.builder().id(7L).build();
+        when(users.getLoginUser(any())).thenReturn(owner);
+        when(apps.workspaceStatus(42L, owner)).thenReturn(new WorkspacePublicationService.Status(
+                "ready", null, false, 0, false, true, false, "WRITER_PENDING"));
+        when(apps.deployApp(eq(42L), eq(owner), any())).thenThrow(
+                new com.zdan.paimengaicodemother.task.WorkspaceConflict("WRITER_PENDING", "等待写入退出"));
+        var mvc = MockMvcBuilders.standaloneSetup(new AppController(apps, users, null, workspace(), null, null))
+                .setControllerAdvice(new GlobalExceptionHandler()).build();
+        mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get("/api/app/workspace/status")
+                        .contextPath("/api").param("appId", "42"))
+                .andExpect(jsonPath("$.data.repositoryState").value("ready"))
+                .andExpect(jsonPath("$.data.writerPending").value(true))
+                .andExpect(jsonPath("$.data.hasActiveTask").value(false))
+                .andExpect(jsonPath("$.data.reasonCode").value("WRITER_PENDING"));
+        mvc.perform(post("/api/app/deploy").contextPath("/api").contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"appId\":42}"))
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isConflict())
+                .andExpect(jsonPath("$.data.reasonCode").value("WRITER_PENDING"));
     }
 
     @Test

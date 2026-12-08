@@ -1,5 +1,7 @@
 # 生成任务支持运行中中断并引入独立 cancelled 终态
 
+新任务仍支持独立的取消终态。取消后保留代码和等待写入方退出的规则见 [ADR 0011](0011-use-one-application-workspace-with-local-git.md)。
+
 用户需要能在 Agent 执行期间随时停止生成，而不是等一轮长任务跑完。我们在任务状态机中新增独立终态 `cancelled`（已取消），与系统异常导致的 `failed` 区分；仅 `RUNNING` 阶段允许中断，进入 `COMMITTING`（目录切换与提交）后禁止中断，以维持 [ADR 0003](0003-decouple-task-submission-and-stream-replay.md) 与 [ADR 0004](0004-python-isolated-workspace-and-build-repair-loop.md) 的原子交付一致性。
 
 Java 在 `delivery:{appId}` 锁内先把取消意图写入 `generation_task.cancel_requested_at`，再通知 Python；内存运行句柄只用于加速中断，不作为事实来源。生成工作线程在交付前用同一把锁复查该字段，由锁决定取消或交付的胜负。重启后，已登记取消的 `RUNNING` 任务进入取消收尾，不按普通中断失败处理。

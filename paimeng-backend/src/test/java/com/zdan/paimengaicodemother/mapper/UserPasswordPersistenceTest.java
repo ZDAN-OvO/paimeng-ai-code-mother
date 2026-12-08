@@ -65,7 +65,8 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
         initializers = ConfigDataApplicationContextInitializer.class)
 @ActiveProfiles("test")
 @MockitoBean(types = {ScreenshotService.class, WorkspaceProperties.class, PythonAgentClient.class,
-        GenerationTaskCoordinator.class, GenerationTaskStore.class})
+        GenerationTaskCoordinator.class, GenerationTaskStore.class,
+        com.zdan.paimengaicodemother.task.WorkspacePublicationService.class})
 class UserPasswordPersistenceTest {
     private static final String OLD_PASSWORD = "fixture-original-91";
     private static final String NEW_PASSWORD = "fixture-replacement-43";

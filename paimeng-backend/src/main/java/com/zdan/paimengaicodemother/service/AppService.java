@@ -7,6 +7,7 @@ import com.zdan.paimengaicodemother.model.dto.app.AppQueryRequest;
 import com.zdan.paimengaicodemother.model.entity.App;
 import com.zdan.paimengaicodemother.model.entity.User;
 import com.zdan.paimengaicodemother.model.vo.AppVO;
+import com.zdan.paimengaicodemother.task.WorkspacePublicationService;
 
 import java.util.List;
 
@@ -34,6 +35,8 @@ public interface AppService extends IService<App> {
      * @return 应用访问 url
      */
     String deployApp(Long appId, User loginUser, String apiHost);
+
+    WorkspacePublicationService.Status workspaceStatus(Long appId, User loginUser);
 
     /**
      * 异步执行应用截图和更新封面

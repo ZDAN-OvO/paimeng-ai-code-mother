@@ -75,7 +75,7 @@ def prepare_tool_output(name: str, result: ToolResult, urls: SensitiveURLs, *, s
     if result.output_format is not None:
         return result
     structured = False
-    if name in JSON_TOOLS and not result.is_error:
+    if (name in JSON_TOOLS or name.startswith("git")) and not result.is_error:
         output, structured = safe_serialized_json(result.output, urls)
     else:
         output = safe_text(result.output, urls)

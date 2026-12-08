@@ -27,6 +27,7 @@ import com.zdan.paimengaicodemother.task.GenerationTaskCoordinator.Submission;
 import com.zdan.paimengaicodemother.task.GenerationTaskCoordinator.SubmitRequest;
 import com.zdan.paimengaicodemother.task.GenerationTaskCoordinator.Summary;
 import com.zdan.paimengaicodemother.task.TaskEventSubscriptions;
+import com.zdan.paimengaicodemother.task.WorkspacePublicationService;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import org.springframework.cache.annotation.Cacheable;
@@ -115,15 +116,34 @@ public class AppController {
      * @return 部署 URL
      */
     @PostMapping("/deploy")
-    public BaseResponse<String> deployApp(@RequestBody AppDeployRequest appDeployRequest, HttpServletRequest request) {
+    public ResponseEntity<BaseResponse<String>> deployApp(@RequestBody AppDeployRequest appDeployRequest,
+                                                          HttpServletRequest request) {
         ThrowUtils.throwIf(appDeployRequest == null, ErrorCode.PARAMS_ERROR);
         Long appId = appDeployRequest.getAppId();
         ThrowUtils.throwIf(appId == null || appId <= 0, ErrorCode.PARAMS_ERROR, "应用 ID 不能为空");
         // 获取当前登录用户
-        User loginUser = userService.getLoginUser(request);
-        // 调用服务部署应用
-        String deployUrl = appService.deployApp(appId, loginUser, request.getServerName());
-        return ResultUtils.success(deployUrl);
+        return workspaceResponse(() -> ResultUtils.success(appService.deployApp(appId, userService.getLoginUser(request),
+                request.getServerName())));
+    }
+
+    @GetMapping("/workspace/status")
+    public ResponseEntity<BaseResponse<WorkspacePublicationService.Status>> workspaceStatus(@RequestParam Long appId,
+                                                                                              HttpServletRequest request) {
+        return workspaceResponse(() -> ResultUtils.success(appService.workspaceStatus(appId,
+                userService.getLoginUser(request))));
+    }
+
+    private static <T> ResponseEntity<BaseResponse<T>> workspaceResponse(
+            java.util.function.Supplier<BaseResponse<T>> action) {
+        try {
+            return ResponseEntity.ok(action.get());
+        } catch (BusinessException error) {
+            if (error.getCode() == ErrorCode.NO_AUTH_ERROR.getCode()) {
+                return ResponseEntity.status(HttpStatus.FORBIDDEN)
+                        .body(new BaseResponse<>(error.getCode(), null, error.getMessage()));
+            }
+            throw error;
+        }
     }
 
     @PostMapping("/chat/tasks")

@@ -339,3 +339,116 @@ async def test_cancel_running_vue_waits_for_real_build_container_exit(tmp_path, 
         assert workspace.is_dir()
     finally:
         await npm_builder.stop_task_containers(task_id)
+
+
+async def test_direct_vue_checks_the_real_mount_and_shadows_private_paths(tmp_path, monkeypatch):
+    import hashlib
+    from pathlib import Path
+
+    from app.builder.direct_mounts import host_source
+    from app.tools.local_git import LocalGit
+
+    workspace = tmp_path / "code_output" / "vue_project_123"
+    workspace.mkdir(parents=True)
+    monkeypatch.setenv("PAIMENG_WORKSPACE_ROOT", str(tmp_path))
+    monkeypatch.setenv("PAIMENG_DOCKER_OUTPUT_HOST", str(workspace.parent))
+    (workspace / ".env.local").write_bytes(b"synthetic private data")
+    (workspace / "nested" / ".aws").mkdir(parents=True)
+    (workspace / "nested" / ".aws" / "credentials").write_bytes(b"synthetic private data")
+    (workspace / "package.json").write_text(json.dumps({
+        "name": "direct-fixture", "version": "1.0.0", "scripts": {"build": "node build.cjs"},
+    }), encoding="utf-8")
+    lock = json.dumps({
+        "name": "direct-fixture", "version": "1.0.0", "lockfileVersion": 3,
+        "packages": {"": {"name": "direct-fixture", "version": "1.0.0"}},
+    }).encode()
+    (workspace / "package-lock.json").write_bytes(lock)
+    (workspace / "build.cjs").write_text("""
+const assert = require('node:assert/strict')
+const fs = require('node:fs')
+assert.equal(fs.existsSync('.git/config'), false)
+assert.equal(fs.readFileSync('.env.local', 'utf8'), '')
+assert.equal(fs.existsSync('nested/.aws/credentials'), false)
+assert.throws(() => fs.writeFileSync('package.json', 'corrupt'), /EROFS|EACCES/)
+fs.writeFileSync('node_modules/from-build', 'dependency cache')
+assert.throws(() => fs.writeFileSync('from-build', 'corrupt'), /EROFS|EACCES/)
+fs.writeFileSync('dist/index.html', '<p>direct</p>')
+""", encoding="utf-8")
+    repo = LocalGit(workspace, vue=True)
+    await repo.init()
+    digest = hashlib.sha256()
+    tree = repo.work()
+    for relative in sorted(tree, key=lambda path: path.encode("utf-8")):
+        entry = tree[relative]
+        digest.update(f"{entry.mode} {entry.oid}\t{relative}\n".encode())
+    assert Path(host_source(workspace, workspace)) == workspace
+
+    task_id = uuid4()
+    result = await NpmBuilder(task_id=task_id).build(workspace, source_digest=digest.hexdigest())
+    assert result.success, result
+    assert (workspace / "package-lock.json").read_bytes() == lock
+    assert (workspace / "dist" / "index.html").read_bytes() == b"<p>direct</p>"
+    assert repo.work() == tree
+    assert await npm_builder.stop_task_containers(task_id)
+    result = await NpmBuilder(task_id=task_id).build(workspace, source_digest="0" * 64)
+    assert not result.success and "容器读取的源码" in result.log
+    assert not (workspace / "dist" / "index.html").exists()
+
+
+async def test_direct_build_cancellation_waits_for_docker(tmp_path, monkeypatch):
+    import hashlib
+
+    from app.tools.local_git import LocalGit
+
+    workspace = tmp_path / "code_output" / "vue_project_123"
+    workspace.mkdir(parents=True)
+    monkeypatch.setenv("PAIMENG_WORKSPACE_ROOT", str(tmp_path))
+    monkeypatch.setenv("PAIMENG_DOCKER_OUTPUT_HOST", str(workspace.parent))
+    (workspace / "package.json").write_text(json.dumps({
+        "name": "cancel-direct", "version": "1.0.0", "scripts": {"build": "node build.cjs"},
+    }), encoding="utf-8")
+    (workspace / "package-lock.json").write_text(json.dumps({
+        "name": "cancel-direct", "version": "1.0.0", "lockfileVersion": 3, "packages": {},
+    }), encoding="utf-8")
+    (workspace / "build.cjs").write_text(
+        "console.log('direct-build-running'); setInterval(() => {}, 1000)", encoding="utf-8",
+    )
+    repo = LocalGit(workspace, vue=True)
+    await repo.init()
+    tree = repo.work()
+    digest = hashlib.sha256()
+    for relative, entry in sorted(tree.items()):
+        digest.update(f"{entry.mode} {entry.oid}\t{relative}\n".encode())
+    task_id = uuid4()
+    running = asyncio.Event()
+    execute_docker = npm_builder._docker_output
+
+    async def watch(arguments, push):
+        seen = bytearray()
+
+        def observe(chunk):
+            if arguments[0] == "start" and not running.is_set():
+                seen.extend(chunk)
+                if b"direct-build-running" in seen:
+                    running.set()
+            push(chunk)
+
+        return await execute_docker(arguments, observe)
+
+    monkeypatch.setattr(npm_builder, "_docker_output", watch)
+    build = asyncio.create_task(NpmBuilder(task_id=task_id).build(workspace, source_digest=digest.hexdigest()))
+    waiter = asyncio.create_task(running.wait())
+    try:
+        done, _ = await asyncio.wait({waiter, build}, timeout=70, return_when=asyncio.FIRST_COMPLETED)
+        assert waiter in done, build.result() if build.done() else "未观测到构建容器开始运行"
+        assert len(await npm_builder._task_containers(task_id)) == 1
+        build.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await build
+        assert await npm_builder._task_containers(task_id) == []
+        assert repo.work() == tree and not (workspace / "dist" / "index.html").exists()
+    finally:
+        for pending in (build, waiter):
+            pending.cancel()
+        await asyncio.gather(build, waiter, return_exceptions=True)
+        await npm_builder.stop_task_containers(task_id)

@@ -4,6 +4,7 @@ from urllib.parse import unquote
 
 from app.routing.type_router import CodeGenType
 from app.tools.sensitive_urls import SensitiveURLs
+from app.tools.workspace_paths import workspace_entries
 from app.tools.workspace_tools import WorkspaceError, resolve_safe_path
 
 TEXT_SUFFIXES = frozenset({
@@ -30,27 +31,36 @@ class _AssetReferences(HTMLParser):
             self.files.add(path)
 
 
-def validate_public_assets(
-    workspace: Path, private_bucket: str | None = None, *,
-    sensitive_urls: SensitiveURLs | None = None, excluded_directories: frozenset[str] = frozenset(),
-) -> None:
-    urls = sensitive_urls or SensitiveURLs(private_bucket)
+def _text_paths(workspace: Path, excluded_directories: frozenset[str]):
     for directory, folders, names in workspace.walk(follow_symlinks=False):
         folders[:] = [
             name for name in folders
             if name.lower() not in excluded_directories and not (directory / name).is_junction()
         ]
-        for name in names:
-            path = directory / name
-            if path.suffix.lower() not in TEXT_SUFFIXES or not path.is_file():
-                continue
-            content = path.read_text(encoding="utf-8", errors="replace")
-            if urls.contains(content):
-                raise WorkspaceError("产物含私有图片地址或 COS 签名，请移除后重试")
+        yield from (directory / name for name in names)
+
+
+def validate_public_assets(
+    workspace: Path, private_bucket: str | None = None, *,
+    sensitive_urls: SensitiveURLs | None = None, excluded_directories: frozenset[str] = frozenset(),
+    source: bool = False, vue: bool = False, artifact: bool = False,
+) -> None:
+    urls = sensitive_urls or SensitiveURLs(private_bucket)
+    paths = (
+        (path for _, path, _ in workspace_entries(workspace, source=source, vue=vue))
+        if source or artifact else _text_paths(workspace, excluded_directories)
+    )
+    for path in paths:
+        if path.suffix.lower() not in TEXT_SUFFIXES or not path.is_file():
+            continue
+        content = path.read_text(encoding="utf-8", errors="replace")
+        if urls.contains(content):
+            raise WorkspaceError("产物含私有图片地址或 COS 签名，请移除后重试")
 
 
 def validate_static(
-    workspace: Path, mode: CodeGenType, private_bucket: str | None = None, *, sensitive_urls: SensitiveURLs | None = None,
+    workspace: Path, mode: CodeGenType, private_bucket: str | None = None, *,
+    sensitive_urls: SensitiveURLs | None = None, source: bool = False,
 ) -> None:
     index = resolve_safe_path(workspace, "index.html")
     if not index.is_file():
@@ -61,7 +71,7 @@ def validate_static(
         raise WorkspaceError("index.html 必须使用 UTF-8 编码") from exc
     if not html.strip():
         raise WorkspaceError("index.html 不能为空")
-    validate_public_assets(workspace, private_bucket, sensitive_urls=sensitive_urls)
+    validate_public_assets(workspace, private_bucket, sensitive_urls=sensitive_urls, source=source)
     if mode == "multi_file":
         references = _AssetReferences()
         references.feed(html)

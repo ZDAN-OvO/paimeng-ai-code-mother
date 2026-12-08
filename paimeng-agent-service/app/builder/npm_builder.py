@@ -18,7 +18,9 @@ from uuid import UUID, uuid4
 from anyio import CancelScope
 
 from app.builder.audit_log import BuildAuditLog
+from app.builder.direct_mounts import bind, prepare
 from app.tools.sensitive_urls import SensitiveURLs
+from app.tools.workspace_paths import artifact_digest
 from app.tools.workspace_tools import WorkspaceError, resolve_safe_path, scan_workspace
 
 logger = logging.getLogger(__name__)
@@ -32,6 +34,7 @@ MAX_LOG_LINE_BYTES = 8192
 ERROR_LINE = re.compile(r"\b(error|failed|cannot|exception|enoent|npm err)\b", re.IGNORECASE)
 PROXY_VARIABLES = ("HTTP_PROXY", "HTTPS_PROXY", "FTP_PROXY", "NO_PROXY", "ALL_PROXY")
 TASK_LABEL = "paimeng.task_id"
+SOURCE_GUARD = Path(__file__).with_name("source_guard.mjs").read_text(encoding="utf-8")
 
 
 @dataclass(frozen=True)
@@ -211,7 +214,8 @@ def _mount(workspace: Path) -> str:
 async def _run_container(
     workspace: Path, step: str, command: list[str], timeout: int, *, network: bool = False,
     sensitive_urls: SensitiveURLs | None = None, task_id: UUID | None = None,
-    audit_log: BuildAuditLog | None = None,
+    audit_log: BuildAuditLog | None = None, source_digest: str | None = None,
+    masks: list[str] | None = None,
 ) -> BuildResult:
     name = f"paimeng-npm-{uuid4().hex}"
     user = f"{NODE_UID}:{NODE_GID}"
@@ -219,12 +223,23 @@ async def _run_container(
         user = f"{os.geteuid()}:{os.getegid()}"
     # Docker CLI 可以把本机配置的代理 URL 自动注入容器，其中可能带认证信息。
     empty_proxies = [f"--env={name}=" for key in PROXY_VARIABLES for name in (key, key.lower())]
+    if source_digest is None:
+        mounts = ["--mount", _mount(workspace)]
+    else:
+        mode = "windows" if os.name == "nt" else "posix"
+        command = ["node", "--input-type=module", "-e", SOURCE_GUARD, source_digest, mode, *command]
+        mounts = [
+            *bind(workspace, workspace, "/workspace"),
+            *bind(workspace, workspace / "node_modules", "/workspace/node_modules", writable=True),
+            *bind(workspace, workspace / "dist", "/workspace/dist", writable=step == "build"),
+            *(masks or []),
+        ]
     create = [
         "create", "--name", name, "--pull", "missing", "--init", "--log-driver=none", "--entrypoint", command[0],
         "--user", user, "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges=true",
         "--pids-limit", "128", "--memory", "768m", "--memory-swap", "768m", "--cpus", "2",
         "--network", "bridge" if network else "none",
-        "--mount", _mount(workspace), "--workdir", "/workspace",
+        *mounts, "--workdir", "/workspace",
         "--tmpfs", "/tmp:rw,nosuid,nodev,size=512m,mode=1777",
         "--env", "HOME=/tmp", "--env", "NPM_CONFIG_CACHE=/tmp/npm-cache", "--env", "CI=true",
         *empty_proxies,
@@ -277,10 +292,15 @@ class NpmBuilder:
         self.task_id = task_id
         self._installed_signature: tuple[bytes, bytes | None] | None = None
 
-    async def build(self, workspace: Path, audit_log: BuildAuditLog | None = None) -> BuildResult:
+    async def build(
+        self, workspace: Path, audit_log: BuildAuditLog | None = None, *, source_digest: str | None = None,
+    ) -> BuildResult:
         audit = audit_log if audit_log is not None else BuildAuditLog(self.sensitive_urls)
         try:
-            result = await self._build(workspace, audit)
+            if source_digest is None:
+                result = await self._build(workspace, audit)
+            else:
+                result = await self._build_direct(workspace, audit, source_digest)
         except WorkspaceError as exc:
             audit.exception(exc, stage="workspace")
             raise
@@ -345,6 +365,39 @@ class NpmBuilder:
         index = resolve_safe_path(workspace, "dist/index.html")
         if not index.is_file() or index.stat().st_size == 0:
             return BuildResult(False, "build", "构建没有生成非空的 dist/index.html")
+        return result
+
+    async def _build_direct(self, workspace: Path, audit: BuildAuditLog, source_digest: str) -> BuildResult:
+        if not resolve_safe_path(workspace, "package.json").is_file():
+            return BuildResult(False, "install", "缺少 package.json，请先生成并暂存依赖清单")
+        locked = resolve_safe_path(workspace, "package-lock.json").is_file()
+        install = ["npm", "ci"] if locked else ["npm", "install", "--package-lock=false"]
+
+        masks = prepare(workspace)
+        deadline = monotonic() + INSTALL_TIMEOUT
+        commands = [
+            ("install", [*install, "--ignore-scripts", "--no-audit", "--no-fund"], True),
+            ("install", ["npm", "rebuild", "--offline"], False),
+            ("build", ["npm", "run", "build"], False),
+        ]
+        for step, command, network in commands:
+            audit.stage = step
+            timeout = BUILD_TIMEOUT if step == "build" else int(deadline - monotonic())
+            if timeout <= 0:
+                return BuildResult(False, step, f"安装依赖超过 {INSTALL_TIMEOUT} 秒")
+            result = await _run_container(
+                workspace, step, command, timeout, network=network,
+                sensitive_urls=self.sensitive_urls, task_id=self.task_id, audit_log=audit,
+                source_digest=source_digest, masks=masks,
+            )
+            if not result.success:
+                return result
+        try:
+            artifact_digest(workspace / "dist")
+        except (FileNotFoundError, WorkspaceError) as exc:
+            return BuildResult(False, "build", str(exc) if isinstance(exc, WorkspaceError) else "构建没有生成 dist")
+        if self.task_id is not None and not await stop_task_containers(self.task_id):
+            return BuildResult(False, "container", "无法确认本次构建容器已退出")
         return result
 
     @staticmethod

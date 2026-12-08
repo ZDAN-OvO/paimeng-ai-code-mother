@@ -13,6 +13,7 @@ from app.process_record import MAX_TOOL_OUTPUT
 from app.routing.type_router import CodeGenType
 from app.tools.sensitive_urls import SensitiveURLs, safe_text_end
 from app.tools.text_normalization import TextNormalizer
+from app.tools.workspace_paths import WorkspaceError, private_name, source_path
 from app.tools.tool_output import OUTPUT_CUT, ToolResult, prepare_tool_output, read_boundary, safe_text
 
 PROTECTED_NAMES = frozenset({
@@ -29,18 +30,17 @@ IGNORED_EXTENSIONS = frozenset({".log", ".tmp", ".cache", ".lock"})
 FILE_PROBE_BYTES = 65_536
 
 
-class WorkspaceError(ValueError):
-    pass
-
-
-def generation_workspace(root: Path | None, mode: CodeGenType, app_id: int, task_id: UUID) -> Path:
+def generation_workspace(
+    root: Path | None, mode: CodeGenType, app_id: int, task_id: UUID, *, direct: bool = False,
+) -> Path:
     if root is None or not root.is_absolute():
         raise WorkspaceError("PAIMENG_WORKSPACE_ROOT 必须配置为绝对路径")
     directory = root.resolve()
-    for name in ("code_staging", f"{mode}_{app_id}", str(task_id)):
+    parts = ("code_output", f"{mode}_{app_id}") if direct else ("code_staging", f"{mode}_{app_id}", str(task_id))
+    for name in parts:
         directory /= name
         if directory.is_symlink() or directory.is_junction() or not directory.is_dir():
-            raise WorkspaceError("本轮临时目录不存在或经过链接")
+            raise WorkspaceError("应用工作目录不存在或经过链接" if direct else "本轮临时目录不存在或经过链接")
     return directory
 
 
@@ -60,11 +60,15 @@ def resolve_safe_path(workspace: Path, relative_path: str, *, allow_hardlinks: b
     if any(ntpath.isreserved(part) for part in posix.parts):
         raise WorkspaceError("路径包含保留名称或字符")
 
+    if any(part.casefold() == ".git" or private_name(part) for part in posix.parts):
+        raise WorkspaceError("不能访问 Git 元数据或私密路径")
     root = workspace.resolve(strict=True)
     candidate = root.joinpath(*posix.parts)
     target = candidate.resolve()
     if not target.is_relative_to(root):
         raise WorkspaceError("路径指向本轮临时目录外")
+    if any(part.casefold() == ".git" or private_name(part) for part in target.relative_to(root).parts):
+        raise WorkspaceError("不能访问 Git 元数据或私密路径")
     try:
         _check_entry(target.stat(), allow_hardlinks=allow_hardlinks)
     except FileNotFoundError:
@@ -176,9 +180,11 @@ def _check_file_text(text: str) -> None:
 class WorkspaceTools:
     def __init__(
         self, workspace: Path, mode: CodeGenType = "vue_project", *, sensitive_urls: SensitiveURLs | None = None,
+        direct: bool = False,
     ):
         self.workspace = workspace
         self.mode = mode
+        self.direct = direct
         self.sensitive_urls = sensitive_urls or SensitiveURLs()
         self.file_mutation_count = 0
 
@@ -222,14 +228,14 @@ class WorkspaceTools:
         if name == "exit":
             return ToolResult("不要继续调用工具，可以输出最终结果了", "已结束文件操作")
         if isinstance(arguments, _DirectoryArguments):
-            target = resolve_safe_path(self.workspace, arguments.relativeDirPath or "")
+            target = self._resolve(arguments.relativeDirPath or "")
             output, truncated = self._directory(target)
             return ToolResult(output, f"已读取目录 {arguments.relativeDirPath or '.'}", truncated=truncated)
         assert isinstance(arguments, _FileArguments)
         relative = arguments.relativeFilePath
         if self.mode == "html" and PurePosixPath(relative.replace("\\", "/")).as_posix() != "index.html":
             raise WorkspaceError("HTML 模式只允许操作根目录的 index.html")
-        target = resolve_safe_path(self.workspace, relative)
+        target = self._resolve(relative)
         if self.mode == "html" and target.relative_to(self.workspace.resolve()).as_posix() != "index.html":
             raise WorkspaceError("HTML 模式只允许操作根目录的 index.html")
         if isinstance(arguments, _WriteArguments):
@@ -263,6 +269,19 @@ class WorkspaceTools:
         message = f"文件修改成功：{relative}"
         return ToolResult(message, message)
 
+    def _resolve(self, relative: str) -> Path:
+        target = resolve_safe_path(self.workspace, relative)
+        if self.direct and target != self.workspace:
+            relative_target = target.relative_to(self.workspace).as_posix()
+            if not source_path(relative_target, vue=self.mode == "vue_project"):
+                raise WorkspaceError("该路径由构建服务管理")
+            candidate = self.workspace
+            for part in PurePosixPath(relative.replace(chr(92), "/")).parts:
+                candidate /= part
+                if candidate.is_symlink() or candidate.is_junction():
+                    raise WorkspaceError("工作区文件工具不访问链接")
+        return target
+
     def _directory(self, target: Path) -> tuple[str, bool]:
         if not target.is_dir():
             raise WorkspaceError("指定路径不存在或不是目录")
@@ -271,10 +290,10 @@ class WorkspaceTools:
         for directory, folders, filenames in target.walk(follow_symlinks=False):
             folders[:] = sorted(
                 name for name in folders
-                if name.lower() not in IGNORED_NAMES and not (directory / name).is_junction()
+                if name.lower() not in IGNORED_NAMES and not private_name(name) and not (directory / name).is_junction()
             )
             for name in sorted(folders + filenames):
-                if name.lower() in IGNORED_NAMES or Path(name).suffix.lower() in IGNORED_EXTENSIONS:
+                if name.lower() in IGNORED_NAMES or private_name(name) or Path(name).suffix.lower() in IGNORED_EXTENSIONS:
                     continue
                 path = safe_text((directory / name).relative_to(target).as_posix(), self.sensitive_urls)
                 if size + len(path) + 1 > MAX_TOOL_OUTPUT:

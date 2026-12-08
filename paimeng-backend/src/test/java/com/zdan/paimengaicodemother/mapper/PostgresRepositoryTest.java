@@ -74,7 +74,7 @@ import static org.mockito.Mockito.when;
 @Transactional
 @MockitoBean(types = {
         ScreenshotService.class, WorkspaceProperties.class, GenerationTaskCoordinator.class, GenerationTaskStore.class,
-        WriteBarrier.class
+        WriteBarrier.class, com.zdan.paimengaicodemother.task.WorkspacePublicationService.class
 })
 class PostgresRepositoryTest {
 

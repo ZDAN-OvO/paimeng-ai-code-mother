@@ -130,6 +130,9 @@
   text-align: left;
   cursor: pointer;
 }
+.deploy-menu-action:disabled {
+  cursor: not-allowed;
+}
 .workspace-grid {
   display: grid;
   flex: 1;
@@ -237,6 +240,31 @@
 .preview-status {
   font-size: 12px;
   color: var(--muted);
+}
+.chat-preview-status,
+.workspace-version-heading {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.workspace-version {
+  flex: none;
+  padding: 6px 21px 9px;
+  border-bottom: 1px solid var(--line);
+  font-size: 12px;
+}
+.workspace-version-heading {
+  justify-content: space-between;
+}
+.workspace-version-details {
+  display: flex;
+  flex-wrap: wrap;
+  column-gap: 12px;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.workspace-version-details > span:first-child {
+  flex: 1 0 100%;
 }
 .preview-status .anticon {
   margin-right: 3px;
@@ -501,6 +529,9 @@
   }
   .panel-heading {
     height: 46px;
+    padding-inline: 13px;
+  }
+  .workspace-version {
     padding-inline: 13px;
   }
   .messages-container {

@@ -59,29 +59,44 @@ public final class PublishedImageManifest {
         if (reservedUrls.isEmpty()) {
             return Set.of();
         }
+        try (var paths = Files.walk(root)) {
+            return referencedUrls(paths.filter(path -> Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)).toList(),
+                    reservedUrls);
+        }
+    }
+
+    static Set<String> referencedUrls(List<Path> files, Set<String> reservedUrls) throws IOException {
+        return referencedUrls(files, reservedUrls, Files::readString);
+    }
+
+    static Set<String> referencedUrls(List<Path> files, Set<String> reservedUrls, ReadText texts) throws IOException {
+        if (reservedUrls.isEmpty()) {
+            return Set.of();
+        }
         var manifest = new PublishedImageManifest(reservedUrls);
         Set<Path> scripts = new LinkedHashSet<>();
-        try (var paths = Files.walk(root)) {
-            var files = paths.iterator();
-            while (files.hasNext() && !manifest.referenced.containsAll(reservedUrls)) {
-                Path file = files.next();
-                if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) {
-                    continue;
-                }
-                String name = file.getFileName().toString().toLowerCase(Locale.ROOT);
-                if (name.endsWith(".html") || name.endsWith(".htm")) {
-                    manifest.html(Files.readString(file));
-                } else if (name.endsWith(".css")) {
-                    manifest.stylesheet(Files.readString(file));
-                } else if (name.endsWith(".js") || name.endsWith(".mjs")) {
-                    scripts.add(file.toAbsolutePath().normalize());
-                }
+        for (Path file : files) {
+            if (manifest.referenced.containsAll(reservedUrls)) {
+                break;
+            }
+            String name = file.getFileName().toString().toLowerCase(Locale.ROOT);
+            if (name.endsWith(".html") || name.endsWith(".htm")) {
+                manifest.html(texts.read(file));
+            } else if (name.endsWith(".css")) {
+                manifest.stylesheet(texts.read(file));
+            } else if (name.endsWith(".js") || name.endsWith(".mjs")) {
+                scripts.add(file.toAbsolutePath().normalize());
             }
         }
         if (!manifest.referenced.containsAll(reservedUrls)) {
-            manifest.scripts(scripts);
+            manifest.scripts(scripts, texts);
         }
         return Set.copyOf(manifest.referenced);
+    }
+
+    @FunctionalInterface
+    interface ReadText {
+        String read(Path file) throws IOException;
     }
 
     private void exactUrl(String url) {
@@ -161,7 +176,7 @@ public final class PublishedImageManifest {
         }
     }
 
-    private void scripts(Set<Path> files) throws IOException {
+    private void scripts(Set<Path> files, ReadText texts) throws IOException {
         var modules = new LinkedHashMap<Path, ScriptModule>();
         var candidates = new ArrayList<ScriptModule>();
         var dependencies = new ArrayDeque<Path>();
@@ -169,7 +184,7 @@ public final class PublishedImageManifest {
         Set<String> literals = new HashSet<>(reserved);
         reserved.forEach(url -> literals.add(Entities.escape(url)));
         for (Path file : files) {
-            String source = Files.readString(file);
+            String source = texts.read(file);
             if (literals.stream().anyMatch(source::contains)) {
                 ScriptModule module = loadScript(file, source, modules, dependencies);
                 if (module != null) {
@@ -181,7 +196,7 @@ public final class PublishedImageManifest {
         while (!dependencies.isEmpty()) {
             Path dependency = dependencies.removeFirst();
             if (files.contains(dependency) && !modules.containsKey(dependency)) {
-                loadScript(dependency, Files.readString(dependency), modules, dependencies);
+                loadScript(dependency, texts.read(dependency), modules, dependencies);
             }
         }
         boolean changed;

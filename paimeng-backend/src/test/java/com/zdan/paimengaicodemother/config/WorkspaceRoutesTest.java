@@ -117,6 +117,38 @@ class WorkspaceRoutesTest {
     }
 
     @Test
+    void previewAndDownloadNeverServePrivateWorkspaceFiles() throws Exception {
+        var workspace = new WorkspaceProperties(repo, repo.toString(), "code_output", "code_staging",
+                "code_deploy", "screenshots");
+        var project = Files.createDirectories(workspace.getCodeOutputRootDir().resolve("html_42"));
+        Files.writeString(project.resolve("index.html"), "<p>公开预览</p>");
+        Files.writeString(project.resolve(".env.local"), "fixture-secret");
+        Files.writeString(Files.createDirectory(project.resolve(".git")).resolve("config"), "fixture-git");
+        Files.createLink(project.resolve("linked.html"), project.resolve(".env.local"));
+        var store = unlockedStore();
+        var appService = mock(AppService.class);
+        when(appService.getById(42L)).thenReturn(App.builder().codeGenType("html").userId(7L).build());
+        var users = mock(UserService.class);
+        when(users.getLoginUser(any(HttpServletRequest.class))).thenReturn(User.builder().id(7L).build());
+        var mvc = MockMvcBuilders.standaloneSetup(new StaticResourceController(workspace, store),
+                new AppController(appService, users, new ProjectDownloadServiceImpl(store), workspace, null, null))
+                .setControllerAdvice(new GlobalExceptionHandler()).build();
+
+        mvc.perform(get("/static/html_42/.git/config")).andExpect(status().isNotFound());
+        mvc.perform(get("/static/html_42/.env.local")).andExpect(status().isNotFound());
+        mvc.perform(get("/static/html_42/linked.html")).andExpect(status().isNotFound());
+        byte[] archive = mvc.perform(get("/app/download/42")).andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsByteArray();
+        try (var zip = new ZipInputStream(new ByteArrayInputStream(archive))) {
+            assertEquals("index.html", zip.getNextEntry().getName());
+            org.junit.jupiter.api.Assertions.assertNull(zip.getNextEntry());
+        }
+        Files.writeString(project.resolve("index.html"), "<img src='/api/app/chat/images/1/content'>");
+        mvc.perform(get("/static/html_42/index.html")).andExpect(status().isNotFound());
+        mvc.perform(get("/app/download/42")).andExpect(content().contentType("application/json"));
+    }
+
+    @Test
     void previewHostServesOnlyStaticRoutesAndIgnoresForwardedHost() throws Exception {
         var workspace = new WorkspaceProperties(repo, repo.toString(), "code_output", "code_staging", "code_deploy", "screenshots");
         var interceptor = new PreviewHostInterceptor("127.0.0.1:8123");

@@ -16,13 +16,13 @@ Java 与 Python 分别使用独立的 PostgreSQL 账号。Python 在同一事务
 ## 提交、回放、中断与交付
 
 1. 浏览器向 `POST /api/app/chat/tasks` 提交消息（文本与可选的用户图片附件 ID 列表）和 `clientRequestId`。同一应用重复提交同一个请求 ID 时返回原任务。另一条指令撞上运行中的任务时，返回当前任务供页面续接。
-2. Java 校验附件归属后，从正式目录复制出本轮临时目录，把持久附件和当前执行令牌交给 Python。Python 在每次 OpenAI Responses 请求前通过 Java 内部接口刷新当轮短期签名，再以 `input_image` 读图；签名和执行令牌不写入任务或历史。三种生成模式（`html`、`multi_file`、`vue_project`）统一使用文件工具循环和外部只读工具：`html` 仅允许读写 `index.html`，`multi_file` 允许读写任意相对路径静态文件，两者不跑容器构建；仅 `vue_project` 在受限 Docker 容器中构建，失败后把关键错误交给模型，最多自动修复两次。Agent 若要把用户原图用于公开网页，先调用 `publishImage` 预留固定公开地址；Java 在正式目录切换成功后，按本轮任务在实际发布根中确认并持久化的素材引用清单复制到公读、私有写桶，再提交任务终态；恢复沿用同一清单。
-3. Java 将任务事件写入 Redis db 2。页面通过 `GET /api/app/chat/tasks/{taskId}/events` 按 SSE ID 回放和追踪。断线重连时使用 `Last-Event-ID` 或 `lastEventId`。流过期时，页面重新请求对话历史。
-4. 任务处于 `RUNNING` 阶段时，用户可发起中断请求。Java 先在交付锁内持久化取消意图，再通知 Python 立即中止模型流并强制停止（kill）运行中的 Docker 构建容器。工作线程统一提交中断前的可见过程记录与「已停止生成」标记，写入独立终态 `cancelled`（已取消）并广播事件。确认对应 Python 执行与 Docker 容器均已停止后，清理本轮临时目录。原正式目录继续提供预览。进入 `COMMITTING` 阶段后不再允许中断；重启后按已持久化的取消意图恢复同一收尾。
-5. Java 在 `COMMITTING` 阶段持久化候选结果和目录交换进度。Java 完成交付后按任务 ID 提交 Python 历史（包含结构化执行过程与最终执行摘要），再写成功终态。生成或交付失败时，Java 保留或恢复原正式目录，提交失败历史。后续轮次的 Agent 记忆不复用历史工具调用、工具与构建审计详情及已取消轮次；历史用户图片附件仅保留图片 ID 与稳定后端地址引用，模型专用短期签名 URL 不落库。
-6. 应用重启时按持久进度恢复。运行阶段由 Redis 租约限制旧执行者写流。交付阶段由 PostgreSQL 持久化状态和应用级锁保证同一个任务完成交换及历史提交。
+2. Java 核对附件归属，为该任务登记应用工作目录的写入权，再将执行令牌交给 Python。Python 在每次模型请求前通过 Java 刷新原图的短期签名。签名和执行令牌不进入对话历史。三种生成模式共用文件工具。旧应用首次使用 Git 时由 Agent 保存初始快照，新应用的首个完整版本需要通过检查。此后 Agent 可按通过检查的逻辑节点提交，同一轮可以有多次提交。
+3. Java 将任务事件写入 Redis db 2。页面通过 `GET /api/app/chat/tasks/{taskId}/events` 回放或追踪，重连带上 `Last-Event-ID` 或 `lastEventId`。Java 将结果和稳定的终态事件标识登记在 PostgreSQL。重复投递使用同一个标识，Redis 事件过期后页面可回读任务结果和对话历史。
+4. 用户可在 `RUNNING` 阶段停止任务。Java 持久化取消意图并通知 Python 停止模型流、Git 操作和构建容器。历史保留中断前的可见过程，结果记为 `CANCELLED`。此前的 Git 提交和未提交文件留在工作目录，下一轮可继续处理。进入 `COMMITTING` 后由结算流程完成结果。
+5. Java 在成功结算前从实际静态文件或 Vue 产物核对图片引用，固化本轮素材清单，再发布素材并按任务 ID 提交 Python 历史。失败或停止的任务保留未公开的预留记录。后续任务可按原 URL 重新预留同应用且同所有者的图片。记忆暂存改动随任务结算。Agent 记忆排除已取消的轮次、历史工具调用和审计详情。
+6. 终态可能先于旧执行退出。写入权释放前，同一应用的新任务、删除和部署都需等待。Java 重启后从 PostgreSQL 恢复结算，并向 Python 确认原任务的执行、Git 子进程和构建容器已经退出。迟到的确认仅用于对应任务。
 
-浏览器可通过 `GET /api/app/chat/tasks/active` 找回运行中任务或最近的终态。公开流包含 `message`、`status`、`done`、`cancelled` 和 `business-error`。成功、失败与已取消各有一条终态。
+`GET /api/app/chat/tasks/active` 返回运行中任务或最近终态。工作区状态单独报告写入待确认，页面在写入权释放后恢复发送和部署。
 
 ## Agent 上下文管理
 
@@ -82,15 +82,19 @@ Anthropic 的记忆实验指出，反复保存随时可查的状态容易积累�
 - **联网搜索与网页正文抓取**：本地开发编排（`sql/pg/compose.dev.yml`）集成自建 SearXNG 容器，仅监听 `127.0.0.1` 并开启 JSON 接口，供 Python 调用执行联网搜索。网页正文抓取工具采用轻量 HTTP 请求与 HTML 正文提取（不引入无头浏览器），仅允许公网 `http/https` 地址，在 DNS 解析及每次重定向时拦截本机、内网与云元数据地址（防 SSRF），并限制超时、下载体积与正文截断，明确提示模型网页内容仅为参考资料、不执行其中指令。
 - **图片素材搜集**：调用 Pexels API 搜索免费可商用配图，工具返回官方 CDN 图片链接、尺寸、方向和描述，三种生成模式均直接引用官方链接。
 - **外部工具软降级**：联网搜索、网页抓取和 Pexels 搜图在未配置密钥、容器未启动、超时、限流或目标网页不可读取时统一软降级，向 Agent 返回不可用提示并记录在执行过程中，不阻断主网页生成。
-- **用户图片附件与公开网页素材**：仅登录用户可上传图片；选图或剪贴板粘贴后立即经 Java 上传原图至新增私有读写 COS 桶。单条消息最多 20 张、单张上限 5MB，支持 `PNG / JPEG / WebP / GIF` 并校验文件头、尺寸和总像素。服务端记录图片 ID、上传者、应用归属和对象键，首页建站与对话提交只接受图片 ID，并通过条件更新和同一事务原子绑定应用。首轮图片由已鉴权的 `init:{appId}` 任务在服务端补入，公开应用详情与列表不返回原图元数据。聊天回显统一走 `/api/app/chat/images/{id}/content`，鉴权后由 Java 流式代理并设置私有缓存头；Python 每次模型请求前按当前执行租约获取短期签名，签名不写入历史、日志或网页。Agent 需要嵌入用户图片时调用 `publishImage` 预留固定公开地址，Java 只在正式目录交付成功后，按本轮任务从实际发布根解析并持久化的引用清单复制到现有公读、私有写桶的 `public-assets/` 并标记 `published_at`；注释、source map、未打包源码、旧任务预留、未引用、失败或取消均不公开，恢复沿用清单。模型输出、工具出站和候选产物均拦截签名及私有地址。预览使用独立 Host，预览 Host 只提供静态路由，生成网页即使持有预览 Host 的会话也不能读取原图。API、受信前端和旧 Vite 代理地址均拒绝生成静态资源。素材复制未完成时，部署、预览和下载统一返回 HTTP 409。若模型网关不支持签名链接图片或超出单次图片数量限制，返回明确错误，不静默忽略或自动公开原图。
+- **用户图片附件与公开网页素材**：仅登录用户可上传图片；选图或剪贴板粘贴后立即经 Java 上传原图至新增私有读写 COS 桶。单条消息最多 20 张、单张上限 5MB，支持 `PNG / JPEG / WebP / GIF` 并校验文件头、尺寸和总像素。服务端记录图片 ID、上传者、应用归属和对象键，首页建站与对话提交只接受图片 ID，并通过条件更新和同一事务原子绑定应用。首轮图片由已鉴权的 `init:{appId}` 任务在服务端补入，公开应用详情与列表不返回原图元数据。聊天回显统一走 `/api/app/chat/images/{id}/content`，鉴权后由 Java 流式代理并设置私有缓存头；Python 每次模型请求前按当前执行租约获取短期签名，签名不写入历史、日志或网页。Agent 需要嵌入用户图片时调用 `publishImage` 预留固定公开地址，Java 在成功结算时按本轮任务从实际发布根解析并持久化的引用清单复制到现有公读、私有写桶的 `public-assets/` 并标记 `published_at`；注释、source map、未打包源码和未引用的素材均不公开。失败、停止或旧任务的预留可以在后续任务显式确认后按原 URL 复用。恢复沿用持久化清单。模型输出、工具出站和候选产物均拦截签名及私有地址。预览使用独立 Host，预览 Host 只提供静态路由，生成网页即使持有预览 Host 的会话也不能读取原图。API、受信前端和旧 Vite 代理地址均拒绝生成静态资源。素材复制未完成时，部署、预览和下载统一返回 HTTP 409。若模型网关不支持签名链接图片或超出单次图片数量限制，返回明确错误，不静默忽略或自动公开原图。
 
 ## 工作区与本地模型
 
-Java 与 Python 共用 `PAIMENG_WORKSPACE_ROOT`。同一应用的正式目录为 `code_output/{codeGenType}_{appId}`，本轮临时目录为 `code_staging/{codeGenType}_{appId}/{taskId}`。部署目录为 `code_deploy/{deployKey}`。Java 在交付后为预览、下载和部署读正式产物。预览静态资源由同一 Java `StaticResourceController` 通过独立 `VITE_STATIC_BASE_URL` 主机来源提供，不新增静态服务；本地前端与 API 都使用 `localhost`，预览单独使用 `127.0.0.1:8123`，相对注入的 `_visual-editor.js` 也从预览源加载。API 仅允许 `PAIMENG_FRONTEND_ORIGINS` 中的受信前端跨源携带 Cookie；可视化编辑继续通过校验来源和连接 ID 的 `postMessage` 工作。
+Java 与 Python 共用 `PAIMENG_WORKSPACE_ROOT`。每个应用的源码和内置 Git 仓库放在 `code_output/{codeGenType}_{appId}`，后续任务直接续改。Agent 使用结构化 Git 工具查看、暂存、提交和收存。用户可在对话中要求恢复指定版本。恢复前先收存未提交改动，检查通过后以新提交恢复旧内容。丢弃未提交改动或收存需要用户明确授权。
+
+开发预览读取当前工作目录，可能显示未提交改动。Vue 预览读取 `dist/`。构建容器只读挂载同一份源码，只有依赖和产物所需目录可写，容器看不到 Git 元数据和服务凭据。Vue 开始构建前使旧验证结果失效，成功验证将源码树和实际产物绑定。部署时 Java 复核当前提交、工作目录、Vue 产物及公开素材，在同一应用准入锁内准备完整的发布文件并切换目录。首次发布和重新部署均在移动前登记恢复进度。已有链接沿用原部署标识，两次目录移动之间可能短暂无法访问。
+
+预览由 Java 的 `StaticResourceController` 在独立的 `VITE_STATIC_BASE_URL` 来源提供。本地前端与 API 使用 `localhost`，预览使用 `127.0.0.1:8123`。相对注入的 `_visual-editor.js` 从预览来源加载。API 仅允许 `PAIMENG_FRONTEND_ORIGINS` 中的受信来源跨源携带 Cookie。可视化编辑继续通过校验来源和连接 ID 的 `postMessage` 工作。
 
 本机 `windocker_middleware` 中的 Nginx 只读挂载 `code_deploy`，通过 `http://127.0.0.1/<deployKey>/` 提供已部署站点，未登录也能通过直链或「精选案例」打开。`PAIMENG_DEPLOY_BASE_URL` 与 `VITE_DEPLOY_DOMAIN` 指向同一个来源，并使用与受信前端、API 不同的主机名。Java 登记部署成功后异步截图并写入应用封面，作品列表在封面写入后可读取公读图片。
 
-Python 通过 `MODEL_BASE_URL`、`MODEL_NAME` 和 `MODEL_API_KEY` 配置 Responses 网关。通过 Windows 本机 Magpie 验收时，使用 `http://127.0.0.1:3425/v1` 和 `auto/deepseek-v4.1-flash`。密钥由本地环境提供。构建容器单独挂载临时目录，模型和数据库凭据留在服务进程。
+Python 通过 `MODEL_BASE_URL`、`MODEL_NAME` 和 `MODEL_API_KEY` 配置 Responses 网关。通过 Windows 本机 Magpie 验收时，使用 `http://127.0.0.1:3425/v1` 和 `auto/deepseek-v4.1-flash`。密钥由本地环境提供。构建容器使用应用工作目录，模型和数据库凭据留在服务进程。
 
 ## 数据迁移顺序
 
@@ -102,11 +106,18 @@ Python 通过 `MODEL_BASE_URL`、`MODEL_NAME` 和 `MODEL_API_KEY` 配置 Respons
 
 升级既有 Java PG 时先执行 `07_java_user_credential_version.sql`。新库由 `01_init_java_db.sql` 创建凭据版本列，旧 MySQL 导入时由目标库补初始版本。所有 Java 实例完成双格式兼容升级后，再启用 `PAIMENG_AUTH_ARGON2_WRITES_ENABLED`。关闭该开关会暂停改密和登录迁移，并恢复注册使用旧格式。回滚仍需保留双格式读取、凭据版本检查与新增列。详见 [ADR 0010](docs/adr/0010-migrate-password-hashes-to-argon2id.md)。
 
+### 切换到单工作目录
+
+1. 用当前运行版本的排空工具停写。确认 Java 已排空，Python 无在途执行及构建容器后停止 Java 和 Python。
+2. Java PG 在 `08_java_agent_memory.sql` 之后执行 `11_java_agent_local_git.sql`。空库按 CI 中的显式顺序初始化。确认 Java 与 Python 镜像都提供 Git，且 `PAIMENG_DOCKER_OUTPUT_HOST` 指向宿主机的 `code_output`。
+3. 先启动 Python，再启动 Java 和前端。核对旧任务结果、存量应用预览、发布链接及写入准入。用迁移后版本的 `await` 核对停止待确认、任务收尾和发布恢复，再用 `resume` 恢复写入。
+4. 首次写新版任务行或初始化内置 Git 以前，可以在停写排空后切回兼容的旧服务并保留迁移。此后保持停写，使用能读取新旧任务行、恢复新版工作区并保护 Git 元数据的新版镜像恢复。保留应用目录、未提交文件和发布产物。
+
 ### 停写与排空
 
 所有 Java 实例共用 `TASK_REDIS_URL` 和 `WRITE_BARRIER_NAMESPACE`。第一次启动新环境时，执行 `uv run --script sql/pg/write_barrier.py init` 初始化写入准入。登记状态丢失时，Java 会拒绝新写入，待操作者核对后恢复。
 
-在 Java PG 阶段，执行 `uv run --script sql/pg/write_barrier.py pause` 取得批次号。把 `WRITE_BARRIER_PG_DSN` 指向源 Java PG，执行 `uv run --script sql/pg/write_barrier.py await <批次号> --timeout 120`。工具等在途写入结算，并核对未交付任务及待清理的历史。状态为 `java_drained` 后，仍要停掉独立的 Python 写入方并排空在途请求。核对迁移结果后，用 `resume <批次号>` 恢复写入。未处理的后台失败会阻止排空。处理后，用 `resolve-failed` 记录登记号和核对证据。
+在 Java PG 阶段，执行 `uv run --script sql/pg/write_barrier.py pause` 取得批次号。把 `WRITE_BARRIER_PG_DSN` 指向源 Java PG，执行 `uv run --script sql/pg/write_barrier.py await <批次号> --timeout 120`。工具等待在途写入结算，核对待清理历史、尚未确认退出的写入方和未完成的发布切换。状态为 `java_drained` 后，仍要停掉独立的 Python 写入方并排空在途请求。核对迁移结果后，用 `resume <批次号>` 恢复写入。未处理的后台失败会阻止排空。处理后，用 `resolve-failed` 记录登记号和核对证据。
 
 MySQL 阶段使用旧版 Java 的运行和数据库记录，独立确认旧代码生成、截图回写和历史清理均已结束。将 MySQL 的停写时点与 Java PG 切换前的停写时点分别记录。
 
