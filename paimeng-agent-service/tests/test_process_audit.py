@@ -1,3 +1,4 @@
+import json
 from copy import deepcopy
 
 import pytest
@@ -62,6 +63,28 @@ def test_process_budget_cuts_oldest_output_before_arguments(monkeypatch):
     assert first["detail"]["output"].endswith(process_audit.DETAIL_CUT)
     assert first["detail"]["arguments"] == old["detail"]["arguments"]
     assert second == newer
+    validate_process_record(trimmed, "success")
+
+
+def test_process_budget_keeps_search_marker_and_empty_rejected_arguments(monkeypatch):
+    progress = _Progress()
+    rejected = _tool("tc-1", output="工具参数格式错误", status="failed")
+    rejected["detail"]["outputFormat"] = "text"
+    row = {"title": "标题", "url": "https://example.test", "snippet": "字" * 250}
+    search = _tool("tc-2", output=json.dumps({"untrusted": True, "results": [row, row]}, ensure_ascii=False))
+    progress.record_step(rejected)
+    progress.record_step(search)
+    initial = progress.terminal("success").data["processRecord"]
+    limit = json_size(initial) - 300
+    monkeypatch.setattr(process_audit, "MAX_PROCESS_RECORD_BYTES", limit)
+
+    trimmed = progress.terminal("success").data["processRecord"]
+
+    assert json_size(trimmed) <= limit
+    first, second = trimmed["items"]
+    assert first["detail"]["arguments"] == "{}"
+    assert second["detail"]["outputFormat"] == "json" and second["detail"]["truncated"]
+    assert json.loads(second["detail"]["output"]) == {"untrusted": True, "results": [row]}
     validate_process_record(trimmed, "success")
 
 

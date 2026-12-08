@@ -107,54 +107,112 @@ public class GenerationTaskCoordinator {
                 || requestId.length() > 200 || requestId.indexOf(0) >= 0,
                 ErrorCode.PARAMS_ERROR, "应用、指令或请求标识无效");
 
+        boolean first = requestId.equals("init:" + appId);
+        var preflight = store.admission(appId, session -> {
+            App app = requireOwner(session.app(appId), userId);
+            Submission existing = existingSubmission(session, appId, requestId);
+            if (existing == null && first) {
+                existing = initialConflict(session, appId);
+            }
+            if (existing != null) {
+                return new Preflight(existing, null);
+            }
+            var input = submissionInput(app, message, imageIds, first);
+            session.checkBindableImages(input.imageIds(), userId, appId);
+            return new Preflight(null, input.prompt());
+        });
+        if (preflight.existing() != null) {
+            return preflight.existing();
+        }
+
+        BusinessException validationFailure = validateSubmissionInput(preflight.prompt());
         Submission submission = store.admission(appId, session -> {
             App app = requireOwner(session.app(appId), userId);
-            GenerationTask existing = session.byRequest(appId, requestId);
+            Submission existing = existingSubmission(session, appId, requestId);
             if (existing != null) {
-                return submission(existing, true, false, "");
+                return existing;
             }
-            GenerationTask active = session.active(appId);
-            if (active != null) {
-                return submission(active, false, true, "该应用正在生成");
+            if (validationFailure != null) {
+                throw validationFailure;
             }
-            boolean first = requestId.equals("init:" + appId);
             if (first) {
-                if (session.hasTask(appId)) {
-                    return new Submission(null, appId.toString(), null, false, true, "该应用已有生成任务", "TASK_EXISTS");
-                }
-                try {
-                    if (agent.hasHistory(appId)) {
-                        return new Submission(null, appId.toString(), null, false, true, "该应用已有对话", "HISTORY_EXISTS");
-                    }
-                } catch (AgentException error) {
-                    log.warn("初始化历史复查失败，appId={}", appId, error);
-                    throw new BusinessException(ErrorCode.OPERATION_ERROR, "暂时无法核对对话历史，请稍后重试");
+                Submission conflict = initialConflict(session, appId);
+                if (conflict != null) {
+                    return conflict;
                 }
             }
-            List<Long> ids = ChatImageService.resolveImageIds(
-                    first && (imageIds == null || imageIds.isEmpty()) ? app.getInitImageIds() : imageIds);
-            String prompt = message;
-            if (prompt == null || prompt.isBlank()) {
-                if (first && app.getInitPrompt() != null && !app.getInitPrompt().isBlank()) {
-                    prompt = app.getInitPrompt();
-                } else if (!ids.isEmpty()) {
-                    prompt = ChatImageService.IMAGE_ONLY_PROMPT;
-                }
-            }
-            ThrowUtils.throwIf(prompt == null || prompt.isBlank() || prompt.indexOf(0) >= 0,
-                    ErrorCode.PARAMS_ERROR, "请填写有效指令或上传图片");
+            var input = submissionInput(app, message, imageIds, first);
+            ThrowUtils.throwIf(!preflight.prompt().equals(input.prompt()), ErrorCode.OPERATION_ERROR,
+                    "生成指令已变化，请稍后重试");
             String type = app.getCodeGenType();
-            ThrowUtils.throwIf(CodeGenTypeEnum.getEnumByValue(type) == null, ErrorCode.PARAMS_ERROR, "代码生成类型无效");
             UUID id = UUID.randomUUID();
-            var task = new GenerationTask(id, appId, userId, requestId, type, prompt, Status.RUNNING, null,
+            var task = new GenerationTask(id, appId, userId, requestId, type, input.prompt(), Status.RUNNING, null,
                     null, null, null, workspace.paths(appId, type, id), null, false, false);
-            session.create(task, ids, rateLimit::acquire, agent.memoryMode());
+            // 创建事务重新检查图片归属并绑定，冲突时回滚，限流在绑定成功之后执行。
+            session.create(task, input.imageIds(), rateLimit::acquire, agent.memoryMode());
             return submission(task, false, false, "");
         });
         if (submission.taskId() != null && !submission.reused() && !submission.conflict()) {
             enqueue(submission.taskId(), appId);
         }
         return submission;
+    }
+
+    private BusinessException validateSubmissionInput(String prompt) {
+        try {
+            agent.validateInput(prompt);
+            return null;
+        } catch (BusinessException error) {
+            // 预检期间可能已有请求获准，等重新取得应用锁再决定是否返回这个错误。
+            return error;
+        }
+    }
+
+    private static Submission existingSubmission(GenerationTaskStore.Session session, long appId, String requestId) {
+        GenerationTask existing = session.byRequest(appId, requestId);
+        if (existing != null) {
+            return submission(existing, true, false, "");
+        }
+        GenerationTask active = session.active(appId);
+        return active == null ? null : submission(active, false, true, "该应用正在生成");
+    }
+
+    private Submission initialConflict(GenerationTaskStore.Session session, long appId) {
+        if (session.hasTask(appId)) {
+            return new Submission(null, Long.toString(appId), null, false, true, "该应用已有生成任务", "TASK_EXISTS");
+        }
+        try {
+            if (agent.hasHistory(appId)) {
+                return new Submission(null, Long.toString(appId), null, false, true, "该应用已有对话", "HISTORY_EXISTS");
+            }
+        } catch (AgentException error) {
+            log.warn("初始化历史复查失败，appId={}", appId, error);
+            throw new BusinessException(ErrorCode.OPERATION_ERROR, "暂时无法核对对话历史，请稍后重试");
+        }
+        return null;
+    }
+
+    private static SubmissionInput submissionInput(App app, String message, List<Long> imageIds, boolean first) {
+        List<Long> ids = ChatImageService.resolveImageIds(
+                first && (imageIds == null || imageIds.isEmpty()) ? app.getInitImageIds() : imageIds);
+        String prompt = message;
+        if (prompt == null || prompt.isBlank()) {
+            if (first && app.getInitPrompt() != null && !app.getInitPrompt().isBlank()) {
+                prompt = app.getInitPrompt();
+            } else if (!ids.isEmpty()) {
+                prompt = ChatImageService.IMAGE_ONLY_PROMPT;
+            }
+        }
+        ThrowUtils.throwIf(prompt == null || prompt.isBlank(), ErrorCode.PARAMS_ERROR, "请填写有效指令或上传图片");
+        ThrowUtils.throwIf(CodeGenTypeEnum.getEnumByValue(app.getCodeGenType()) == null, ErrorCode.PARAMS_ERROR,
+                "代码生成类型无效");
+        return new SubmissionInput(prompt, ids);
+    }
+
+    private record Preflight(Submission existing, String prompt) {
+    }
+
+    private record SubmissionInput(String prompt, List<Long> imageIds) {
     }
 
     public List<SignedImage> signImages(long appId, UUID taskId, String executionToken, List<Long> imageIds) {
@@ -753,9 +811,10 @@ public class GenerationTaskCoordinator {
             if (!error.missingGenerationUser() || !(result.status().equals("failed") || result.status().equals("cancelled"))) {
                 throw error;
             }
-            agent.registerFailedGeneration(task.appId(), task.id().toString(), Long.toString(task.userId()),
-                    task.message(), task.imageAttachments());
-            agent.commitResult(task.appId(), result);
+            if (agent.registerFailedGeneration(task.appId(), task.id().toString(), Long.toString(task.userId()),
+                    task.message(), task.imageAttachments())) {
+                agent.commitResult(task.appId(), result);
+            }
         }
     }
 

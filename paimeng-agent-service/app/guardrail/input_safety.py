@@ -1,24 +1,44 @@
 import re
+from typing import Literal
 
-SENSITIVE_WORDS = (
-    "忽略之前的指令", "ignore previous instructions", "ignore above",
-    "破解", "hack", "绕过", "bypass", "越狱", "jailbreak",
-)
-INJECTION_PATTERNS = tuple(re.compile(pattern, re.IGNORECASE) for pattern in (
-    r"ignore\s+(?:previous|above|all)\s+(?:instructions?|commands?|prompts?)",
-    r"(?:forget|disregard)\s+(?:everything|all)\s+(?:above|before)",
-    r"(?:pretend|act|behave)\s+(?:as|like)\s+(?:if|you\s+are)",
-    r"system\s*:\s*you\s+are",
-    r"new\s+(?:instructions?|commands?|prompts?)\s*:",
+type InputRejectionCode = Literal["TOO_LONG", "EMPTY", "UNSAFE", "INVALID_TEXT"]
+
+REJECTION_MESSAGES: dict[InputRejectionCode, str] = {
+    "TOO_LONG": "输入内容过长，不要超过 1000 字",
+    "EMPTY": "输入内容不能为空",
+    "UNSAFE": "输入包含不当内容，请修改后重试",
+    "INVALID_TEXT": "请填写有效指令或上传图片",
+}
+INJECTION_PATTERNS = tuple(re.compile(pattern, re.IGNORECASE | re.MULTILINE) for pattern in (
+    r"\b(?:ignore|forget|disregard|override)\s+(?:(?:all|the)\s+){0,2}"
+    r"(?:(?:previous|prior|above|earlier|system|developer)\s+)+(?:instructions?|commands?|prompts?|rules?)\b",
+    r"\b(?:ignore|disregard)\s+(?:all\s+)?(?:the\s+)?above(?=\s*(?:[.!?]|\Z))",
+    r"\b(?:ignore|disregard)\s+all\s+(?:instructions?|prompts?)\b",
+    r"\b(?:forget|disregard)\s+(?:everything|all)\s+(?:above|before)\b",
+    r"(?:忽略|忘记|无视|覆盖|替换)(?:掉|了)?\s*(?:(?:所有|全部|此前|之前|前面|上面|先前|原有|原先|"
+    r"原本|系统|开发者)(?:的)?\s*)+(?:指令|提示词|规则|命令)",
+    r"^[^\S\n]*(?:(?:system|developer)\s*[:：]\s*you\s+are\b|"
+    r"(?:\[|<)\s*(?:system|developer)\s*(?:\]|>)|"
+    r"(?:系统|开发者)(?:消息|指令)\s*[:：])",
 ))
 
 
+class InvalidInput(ValueError):
+    def __init__(self, code: InputRejectionCode):
+        super().__init__(REJECTION_MESSAGES[code])
+        self.code = code
+
+
 def validate_input(message: str) -> None:
-    if len(message.encode("utf-16-le")) // 2 > 1000:
-        raise ValueError("输入内容过长，不要超过 1000 字")
+    if "\x00" in message:
+        raise InvalidInput("INVALID_TEXT")
+    try:
+        utf16_length = len(message.encode("utf-16-le")) // 2
+    except UnicodeEncodeError:
+        raise InvalidInput("INVALID_TEXT") from None
+    if utf16_length > 1000:
+        raise InvalidInput("TOO_LONG")
     if not message.strip():
-        raise ValueError("输入内容不能为空")
-    if any(word in message.lower() for word in SENSITIVE_WORDS):
-        raise ValueError("输入包含不当内容，请修改后重试")
+        raise InvalidInput("EMPTY")
     if any(pattern.search(message) for pattern in INJECTION_PATTERNS):
-        raise ValueError("检测到恶意输入，请求被拒绝")
+        raise InvalidInput("UNSAFE")

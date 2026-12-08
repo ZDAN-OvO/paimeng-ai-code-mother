@@ -1,14 +1,16 @@
 import asyncio
 from collections.abc import AsyncIterator
 from contextlib import aclosing
+from datetime import UTC, datetime
 from typing import Annotated, Self
 from uuid import UUID
 
 from anyio import CancelScope, create_task_group
 from fastapi import APIRouter, Depends, HTTPException, Request
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import (
-    AfterValidator, BaseModel, ConfigDict, JsonValue, SecretStr, StringConstraints, field_validator, model_validator,
+    AfterValidator, BaseModel, ConfigDict, JsonValue, SecretStr, StrictStr, StringConstraints,
+    field_validator, model_validator,
 )
 from starlette.types import Receive, Scope, Send
 
@@ -20,6 +22,7 @@ from app.api.dependencies import HistoryDependency, require_internal_token
 from app.api.internal_history import AppID, MessageRecord, pg_json, pg_text
 from app.db.history_repository import GenerationTaskNotFound, HistoryDeleted, MessageConflict
 from app.db.models import MAX_BIGINT, Attachments, GenerationStatus, ProcessRecord
+from app.guardrail.input_safety import InvalidInput, validate_input
 from app.history import HistoryService
 from app.process_record import BUILD_RESULT_FIELDS, InvalidProcessRecord, compact_json, validate_process_record
 from app.routing.type_router import CodeGenType
@@ -36,7 +39,7 @@ class GenerationBody(BaseModel):
     userId: StringID
     taskId: UUID
     codeGenType: CodeGenType
-    message: str
+    message: StrictStr
     attachments: Attachments | None = None
     executionToken: SecretStr | None = None
     memory: MemoryContext | None = None
@@ -55,11 +58,6 @@ class GenerationBody(BaseModel):
         if int(value) > MAX_BIGINT:
             raise ValueError("ID 超出范围")
         return value
-
-    @field_validator("message")
-    @classmethod
-    def validate_message_encoding(cls, value: str) -> str:
-        return pg_text(value)
 
 
 class CommitBody(BaseModel):
@@ -127,11 +125,13 @@ class _RunResponse(StreamingResponse):
         await self.authorizer.authorize(app_id, body.taskId, self.token)
         if self.handle.cancelled.is_set():
             raise ExecutionRejected
+        validate_input(body.message)
         user_message = await self.history.start_generation(
             app_id, int(body.userId), body.taskId, body.message, attachments=body.attachments,
         )
         return GenerationRun(
-            app_id, body.taskId, body.codeGenType, user_message, body.attachments, self.token, memory=body.memory,
+            app_id, body.taskId, body.codeGenType, user_message, body.attachments, self.token,
+            memory=body.memory, input_message=body.message,
         )
 
     async def _stream(self) -> AsyncIterator[str]:
@@ -151,6 +151,15 @@ class _RunResponse(StreamingResponse):
             if not self.handle.cancelled.is_set():
                 raise
             response = JSONResponse({"detail": "任务执行已取消"}, status_code=409)
+        except InvalidInput as exc:
+            now = datetime.now(UTC).isoformat().replace("+00:00", "Z")
+            response = Response(_sse(GenerationEvent("failed", {
+                "code": "INVALID_INPUT", "message": str(exc), "content": "", "buildResult": None,
+                "processRecord": {
+                    "version": 1, "startedAt": now, "finishedAt": now,
+                    "durationMs": 0, "outcome": "failed", "items": [],
+                },
+            })), media_type=self.media_type, headers=self.headers)
         except ExecutionRejected:
             response = JSONResponse({"detail": "任务执行授权已失效"}, status_code=409)
         except AuthorizationUnavailable:
@@ -160,14 +169,16 @@ class _RunResponse(StreamingResponse):
         except MessageConflict:
             response = JSONResponse({"detail": "此生成任务已受理"}, status_code=409)
         else:
-            try:
+            response = None
+        try:
+            if response is None:
                 await self.stream_response(send)
-            except OSError:
-                # ASGI 服务器也可能通过发送失败报告断连。
-                pass
-            return
-        self.terminal = True
-        await response(scope, receive, send)
+            else:
+                self.terminal = True
+                await response(scope, receive, send)
+        except OSError:
+            # ASGI 服务器也可能通过发送失败报告断连。
+            pass
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         handle = self.registry.register(self.generation.taskId)

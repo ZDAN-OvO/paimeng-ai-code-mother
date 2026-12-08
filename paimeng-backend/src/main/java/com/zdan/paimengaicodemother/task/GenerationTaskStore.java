@@ -238,6 +238,10 @@ public class GenerationTaskStore {
                     "SELECT EXISTS (SELECT 1 FROM generation_task WHERE app_id = ?)", Boolean.class, appId));
         }
 
+        void checkBindableImages(List<Long> imageIds, long userId, long appId) {
+            UserImageAttachmentMapper.checkBindable(jdbc, imageIds, userId, appId);
+        }
+
         void create(GenerationTask task, List<Long> imageIds, Runnable acquireQuota) {
             create(task, imageIds, acquireQuota, Mode.LEGACY);
         }

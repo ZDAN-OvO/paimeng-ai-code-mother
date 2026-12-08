@@ -100,6 +100,8 @@ public class AppServiceImpl extends ServiceImpl<AppMapper, App> implements AppSe
             initPrompt = ChatImageService.IMAGE_ONLY_PROMPT;
         }
 
+        agent.validateInput(initPrompt);
+
         // 构造入库对象
         App app = new App();
         app.setInitPrompt(initPrompt);

@@ -1,3 +1,4 @@
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 from uuid import UUID
@@ -10,6 +11,7 @@ from app.db.models import (
     Attachments, ChatMessage, ChatSession, GenerationMessageTask, GenerationStatus, HistoryMessage, MessageType,
     ProcessRecord, SHANGHAI_NOW,
 )
+from app.guardrail.input_safety import validate_input
 from app.process_record import STEP_STATUSES, has_process_detail
 
 CONTEXT_MESSAGE_LIMIT = 20
@@ -184,6 +186,7 @@ class HistoryRepository:
     async def start_generation(
         self, app_id: int, user_id: int, task_id: UUID, content: str, *,
         allow_existing: bool = False, attachments: Attachments | None = None,
+        redact_content: Callable[[str], str] | None = None,
     ) -> MessageWrite:
         attachment_rows = [image.model_dump() for image in attachments] if attachments is not None else None
         async with self.engine.begin() as connection:
@@ -200,12 +203,17 @@ class HistoryRepository:
                     )
                 ).mappings().one_or_none()
                 if existing is not None:
+                    saved_content = redact_content(content) if redact_content is not None else content
                     if (
-                        existing["user_id"] != user_id or existing["message"] != content
+                        existing["user_id"] != user_id or existing["message"] != saved_content
                         or not existing["same_attachments"]
                     ):
                         raise MessageConflict
                     return MessageWrite(HistoryMessage.model_validate(existing), None, session["version"])
+                # 旧任务可继续结算。只在首次补登记时校验未经脱敏的文本。
+                validate_input(content)
+            if redact_content is not None:
+                content = redact_content(content)
             result = await _insert_message(
                 connection, session["version"], app_id, user_id, "user", content, attachments=attachment_rows,
             )

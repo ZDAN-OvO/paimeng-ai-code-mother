@@ -148,6 +148,9 @@ class GenerationTaskIntegrationTest {
     private final AtomicReference<Runnable> afterTerminalPublication = new AtomicReference<>(() -> { });
     private final AtomicReference<Runnable> afterGeneration = new AtomicReference<>(() -> { });
     private final AtomicInteger registrationRequests = new AtomicInteger();
+    private final AtomicReference<String> registrationError = new AtomicReference<>();
+    private final AtomicBoolean skipGenerationRegistration = new AtomicBoolean();
+    private final AtomicReference<Consumer<String>> beforeValidation = new AtomicReference<>(message -> { });
     private final AtomicInteger forcedCommitStatus = new AtomicInteger();
     private final AtomicInteger forcedDeleteStatus = new AtomicInteger();
     private final AtomicReference<Runnable> deleteHistoryHook = new AtomicReference<>(() -> { });
@@ -220,11 +223,33 @@ class GenerationTaskIntegrationTest {
         server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         httpWorkers = Executors.newVirtualThreadPerTaskExecutor();
         server.setExecutor(httpWorkers);
+        server.createContext("/internal/v1/input/validate", exchange -> {
+            try (exchange) {
+                String message = mapper.readTree(exchange.getRequestBody()).path("message").textValue();
+                int status = 200;
+                String body = "{\"valid\":true}";
+                if ("预检不可用".equals(message)) {
+                    status = 503;
+                    body = "{}";
+                } else if (message.length() > 1000) {
+                    body = "{\"valid\":false,\"code\":\"TOO_LONG\"}";
+                }
+                byte[] data = body.getBytes(StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(status, data.length);
+                exchange.getResponseBody().write(data);
+            }
+        });
         server.createContext("/internal/v1/generation/runs", this::generate);
         server.createContext("/internal/v1/apps/", this::history);
         server.start();
         agent = new PythonAgentClient(new AgentServiceProperties(URI.create("http://127.0.0.1:"
                 + server.getAddress().getPort()), "test-token"), mapper) {
+            @Override
+            public void validateInput(String message) {
+                beforeValidation.get().accept(message);
+                super.validateInput(message);
+            }
+
             @Override
             public Mode memoryMode() {
                 return memoryMode.get();
@@ -1653,6 +1678,94 @@ class GenerationTaskIntegrationTest {
     }
 
     @Test
+    void existingUserMessageIsSettledEvenWhenTheSavedFailureCodeIsInvalidInput() throws Exception {
+        GenerationTask task = seedTask();
+        registered.put(task.id().toString(), task.message());
+        String candidate = mapper.writeValueAsString(new PythonAgentClient.CommitResult(task.id().toString(),
+                "failed", "旧失败", null, process("failed")));
+        store.ownDelivery(app, session -> session.prepareCommit(task.id(), candidate, "INVALID_INPUT", "旧失败",
+                null, List.of(), false, List.of()));
+        coordinator(mock(GenerationRateLimitService.class)).runOrRecover(task.id(), app);
+
+        assertThat(store.byId(task.id()).status()).isEqualTo(GenerationTask.Status.FAILED);
+        assertThat(store.byId(task.id()).resultCommitted()).isTrue();
+        assertThat(committed.get(task.id().toString()).path("content").asText()).isEqualTo("旧失败");
+        assertThat(attempts.get()).isEqualTo(1);
+        assertThat(registrationRequests.get()).isZero();
+        assertTerminalMatchesCommit(task.id(), "business-error");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"rejection-frame", "lost-frame-restart", "cancel-before-frame-restart"})
+    void rejectedUserMessageIsNeverRegisteredAndSettlementRemainsReplayable(String scenario) throws Exception {
+        GenerationTask task = seedTask();
+        boolean receivedFrame = "rejection-frame".equals(scenario);
+        boolean cancelled = "cancel-before-frame-restart".equals(scenario);
+        skipGenerationRegistration.set(true);
+        registrationError.set("INVALID_INPUT");
+        runScript.set((exchange, request) -> {
+            startEvents(exchange);
+            if (receivedFrame) {
+                send(exchange, "failed", Map.of("code", "INVALID_INPUT", "message", "请修改输入后重试"));
+            }
+        });
+        if (cancelled) {
+            afterGeneration.set(() -> store.ownDelivery(app,
+                    session -> assertThat(session.requestCancel(task.id())).isTrue()));
+        }
+        var before = coordinator(mock(GenerationRateLimitService.class));
+        if (receivedFrame) {
+            before.runOrRecover(task.id(), app);
+        } else {
+            crash.set(CrashPoint.BEFORE_HISTORY);
+            assertThatThrownBy(() -> before.runOrRecover(task.id(), app)).isSameAs(CRASH);
+            before.shutdown();
+            assertThat(store.byId(task.id()).resultCommitted()).isFalse();
+            assertThat(events.terminalId(task.id())).isNull();
+            expireLease();
+        }
+        var after = coordinator(mock(GenerationRateLimitService.class));
+        after.runOrRecover(task.id(), app);
+        String terminalId = events.terminalId(task.id());
+        assertThat(terminalId).isNotNull();
+        after.runOrRecover(task.id(), app);
+        assertThat(events.terminalId(task.id())).isEqualTo(terminalId);
+
+        var saved = store.byId(task.id());
+        assertThat(saved.status()).isEqualTo(cancelled ? GenerationTask.Status.CANCELLED : GenerationTask.Status.FAILED);
+        assertThat(saved.failureCode()).isEqualTo(cancelled ? null : receivedFrame ? "INVALID_INPUT" : "GENERATION_FAILED");
+        assertThat(saved.resultCommitted()).isTrue();
+        assertThat(runs.get()).isEqualTo(1);
+        assertThat(attempts.get()).isEqualTo(1);
+        assertThat(registrationRequests.get()).isEqualTo(1);
+        assertThat(registered).isEmpty();
+        assertThat(committed).isEmpty();
+        var terminal = events.read(task.id(), "0-0").getLast().getValue();
+        assertThat(terminal.get("event")).isEqualTo(cancelled ? "cancelled" : "business-error");
+        assertThat(mapper.readTree(terminal.get("data")).path("processRecord"))
+                .isEqualTo(mapper.readTree(saved.commitPayload()).path("processRecord"));
+        assertThat(terminal.get("data")).doesNotContain(task.message());
+    }
+
+    @Test
+    void unrelatedRegistrationRejectionLeavesTheTaskRecoverable() {
+        GenerationTask task = seedTask();
+        skipGenerationRegistration.set(true);
+        registrationError.set("OTHER");
+        runScript.set((exchange, request) -> startEvents(exchange));
+        var coordinator = coordinator(mock(GenerationRateLimitService.class));
+
+        assertThatThrownBy(() -> coordinator.runOrRecover(task.id(), app))
+                .isInstanceOfSatisfying(PythonAgentClient.AgentException.class,
+                        error -> assertThat(error.status()).isEqualTo(422));
+        assertThat(store.byId(task.id()).status()).isEqualTo(GenerationTask.Status.COMMITTING);
+        assertThat(store.byId(task.id()).resultCommitted()).isFalse();
+        assertThat(events.terminalId(task.id())).isNull();
+        assertThat(registered).isEmpty();
+        assertThat(committed).isEmpty();
+    }
+
+    @Test
     void invalidArtifactChangesTheOutcomeButKeepsTheAuthoritativeProcessAndBuildResult() throws Exception {
         GenerationTask task = seedTask();
         runScript.set((exchange, request) -> {
@@ -1844,6 +1957,125 @@ class GenerationTaskIntegrationTest {
         assertTerminalMatchesCommit(task.id(), "business-error");
         assertThat(committed.get(task.id().toString()).at("/processRecord/outcome").asText()).isEqualTo("failed");
         assertThat(task.paths().current()).doesNotExist();
+    }
+
+    @Test
+    void rejectedSubmissionDoesNotBindImagesUseQuotaCreateTasksOrWriteHistory() {
+        long image = user + 10;
+        insertImage(image, null);
+        var quota = mock(GenerationRateLimitService.class);
+        var coordinator = coordinator(quota);
+
+        assertThatThrownBy(() -> coordinator.submit(app, "😀".repeat(500) + "字", "too-long", user, List.of(image)))
+                .isInstanceOfSatisfying(BusinessException.class, error -> {
+                    assertThat(error.getCode()).isEqualTo(ErrorCode.PARAMS_ERROR.getCode());
+                    assertThat(error).hasMessage("输入内容过长，不要超过 1000 字");
+                });
+        assertThatThrownBy(() -> coordinator.submit(app, "预检不可用", "unavailable", user, List.of(image)))
+                .isInstanceOfSatisfying(BusinessException.class, error -> {
+                    assertThat(error.getCode()).isEqualTo(ErrorCode.OPERATION_ERROR.getCode());
+                    assertThat(error).hasMessageContaining("稍后重试");
+                });
+
+        verifyNoInteractions(quota);
+        assertThat(store.activeOrRecent(app)).isNull();
+        assertThat(boundApp(image)).isNull();
+        assertThat(runs.get()).isZero();
+        assertThat(attempts.get()).isZero();
+        assertThat(registrationRequests.get()).isZero();
+        assertThat(registered).isEmpty();
+        assertThat(committed).isEmpty();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"被拒绝", "预检不可用", "正常输入"})
+    void secondAdmissionReplaysDuplicatesAndReturnsActiveTaskBeforeValidationResult(String input) throws Exception {
+        String delayedPrompt = "被拒绝".equals(input) ? "字".repeat(1001) : input;
+        var validating = new CountDownLatch(2);
+        var releaseValidation = new CountDownLatch(1);
+        var finishRun = new CountDownLatch(1);
+        beforeValidation.set(message -> {
+            if (message.equals(delayedPrompt)) {
+                validating.countDown();
+                waitFor(releaseValidation);
+            }
+        });
+        runScript.set((exchange, request) -> {
+            waitFor(finishRun);
+            completeNormally(exchange, request);
+        });
+        var quota = mock(GenerationRateLimitService.class);
+        var coordinator = coordinator(quota);
+        try (var callers = Executors.newVirtualThreadPerTaskExecutor()) {
+            var same = callers.submit(() -> coordinator.submit(app, delayedPrompt, "same", user));
+            var other = callers.submit(() -> coordinator.submit(app, delayedPrompt, "other", user));
+            UUID taskId;
+            try {
+                assertThat(validating.await(5, TimeUnit.SECONDS)).isTrue();
+                assertThat(barrierEntries().entrySet().stream()
+                        .filter(entry -> entry.getKey().toString().startsWith("active:"))
+                        .map(entry -> entry.getValue().toString()))
+                        .hasSize(2).allMatch(value -> value.endsWith(" generation.submit:" + app));
+                var fresh = callers.submit(() -> coordinator.submit(app, "先创建", "same", user)).get(5, TimeUnit.SECONDS);
+                taskId = fresh.taskId();
+                assertThat(taskId).isNotNull();
+                assertThat(fresh.reused()).isFalse();
+                releaseValidation.countDown();
+                var replay = same.get(5, TimeUnit.SECONDS);
+                assertThat(replay.taskId()).isEqualTo(taskId);
+                assertThat(replay.reused()).isTrue();
+                var conflict = other.get(5, TimeUnit.SECONDS);
+                assertThat(conflict.taskId()).isEqualTo(taskId);
+                assertThat(conflict.conflict()).isTrue();
+            } finally {
+                releaseValidation.countDown();
+                finishRun.countDown();
+            }
+            awaitTerminal(taskId);
+        }
+        verify(quota).acquire();
+        assertThat(runs.get()).isEqualTo(1);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void secondAdmissionRejectsAChangedFirstPromptOrImageOwnership(boolean changePrompt) throws Exception {
+        long image = user + 10;
+        long otherApp = app + 1;
+        addApp(otherApp);
+        insertImage(image, null);
+        var validating = new CountDownLatch(1);
+        var releaseValidation = new CountDownLatch(1);
+        beforeValidation.set(message -> {
+            if ("init".equals(message)) {
+                validating.countDown();
+                waitFor(releaseValidation);
+            }
+        });
+        var quota = mock(GenerationRateLimitService.class);
+        var coordinator = coordinator(quota);
+        try (var callers = Executors.newVirtualThreadPerTaskExecutor()) {
+            var request = callers.submit(() -> assertThatThrownBy(
+                    () -> coordinator.submit(app, "", "init:" + app, user, List.of(image)))
+                    .isInstanceOfSatisfying(BusinessException.class,
+                            error -> assertThat(error.getCode()).isEqualTo(
+                                    (changePrompt ? ErrorCode.OPERATION_ERROR : ErrorCode.NO_AUTH_ERROR).getCode())));
+            try {
+                assertThat(validating.await(5, TimeUnit.SECONDS)).isTrue();
+                if (changePrompt) {
+                    jdbc.update("UPDATE app SET \"initPrompt\" = ? WHERE id = ?", "新首轮文本", app);
+                } else {
+                    jdbc.update("UPDATE user_image_attachment SET app_id = ? WHERE id = ?", otherApp, image);
+                }
+                releaseValidation.countDown();
+                request.get(5, TimeUnit.SECONDS);
+            } finally {
+                releaseValidation.countDown();
+            }
+        }
+        verifyNoInteractions(quota);
+        assertThat(store.activeOrRecent(app)).isNull();
+        assertThat(runs.get()).isZero();
     }
 
     @Test
@@ -2677,7 +2909,9 @@ class GenerationTaskIntegrationTest {
             }
             var request = mapper.readTree(exchange.getRequestBody());
             runs.incrementAndGet();
-            registerUser(request);
+            if (!skipGenerationRegistration.get()) {
+                registerUser(request);
+            }
             runScript.get().run(exchange, request);
         }
     }
@@ -2758,6 +2992,13 @@ class GenerationTaskIntegrationTest {
                 }
             } else {
                 registrationRequests.incrementAndGet();
+                String rejection = registrationError.get();
+                if (rejection != null) {
+                    byte[] data = mapper.writeValueAsBytes(Map.of("detail", Map.of("code", rejection)));
+                    exchange.sendResponseHeaders(422, data.length);
+                    exchange.getResponseBody().write(data);
+                    return;
+                }
                 registerUser(result);
             }
             if (status == 404) {

@@ -2,7 +2,7 @@ import json
 
 from app.process_record import (
     AUDIT_TOOLS, MAX_PROCESS_RECORD_BYTES, MAX_STEP_TARGET_BYTES, MAX_TOOL_ARGUMENT_BYTES, MAX_TOOL_NAME,
-    MAX_TOOL_OUTPUT, MAX_TOOL_PATH_BYTES, has_process_detail, json_size,
+    MAX_TOOL_OUTPUT, MAX_TOOL_PATH_BYTES, compact_json, has_process_detail, json_size,
 )
 from app.tools.sensitive_urls import SensitiveURLs
 from app.tools.tool_output import DETAIL_CUT, ToolResult, clip_bytes, safe_serialized_json, safe_text
@@ -61,6 +61,18 @@ def tool_result_detail(start: dict, arguments: str, result: ToolResult, urls: Se
 def _fit_detail_text(item: dict, field: str, item_limit: int) -> int:
     detail = item["detail"]
     original = detail[field]
+    if field == "output" and detail["toolName"] == "searchWeb" and detail["outputFormat"] == "json":
+        payload = json.loads(original)
+        if isinstance(payload, dict) and payload.get("untrusted") is True and isinstance(payload.get("results"), list):
+            # 每次减少一条结果，保留可解析的资料标记和结果结构。
+            results = payload["results"]
+            detail["truncated"] = True
+            for count in range(len(results) - 1, -1, -1):
+                detail["output"] = compact_json({**payload, "results": results[:count]})
+                size = json_size(item)
+                if size <= item_limit:
+                    return size
+            return json_size(item)
     detail[field] = ""
     detail["truncated"] = True
     if field == "output" and detail["outputFormat"] == "json":
@@ -102,7 +114,8 @@ def fit_record_budget(record: dict) -> None:
         if item["kind"] != "tool" or not has_process_detail(item) or protected_tool_step(item):
             continue
         for field in ("output", "arguments"):
-            if not item["detail"][field]:
+            value = item["detail"][field]
+            if not value or (field == "arguments" and value == "{}"):
                 continue
             old_size = sizes[index]
             sizes[index] = _fit_detail_text(item, field, old_size - 1 - (total - MAX_PROCESS_RECORD_BYTES)) + 1

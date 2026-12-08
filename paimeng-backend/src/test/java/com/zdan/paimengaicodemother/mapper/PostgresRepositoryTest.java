@@ -11,6 +11,7 @@ import com.zdan.paimengaicodemother.config.WorkspaceProperties;
 import com.zdan.paimengaicodemother.cutover.WriteBarrier;
 import com.zdan.paimengaicodemother.constant.AppConstant;
 import com.zdan.paimengaicodemother.exception.BusinessException;
+import com.zdan.paimengaicodemother.exception.ErrorCode;
 import com.zdan.paimengaicodemother.model.dto.app.AppAddRequest;
 import com.zdan.paimengaicodemother.model.dto.app.AppQueryRequest;
 import com.zdan.paimengaicodemother.model.dto.chathistory.ChatHistoryQueryRequest;
@@ -61,6 +62,10 @@ import java.util.concurrent.TimeUnit;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.atLeastOnce;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 @SpringJUnitConfig(PostgresRepositoryTest.RepositoryConfiguration.class)
@@ -202,6 +207,32 @@ class PostgresRepositoryTest {
     }
 
     @Test
+    void rejectedAppCreationDoesNotRouteOrWriteTheAppOrItsAttachments() {
+        User owner = insertLegacyOwner();
+        long image = LEGACY_APP_ID + 1;
+        jdbc.update("""
+                INSERT INTO user_image_attachment (id, user_id, object_key, mime_type, size_bytes, width, height)
+                VALUES (?, ?, ?, 'image/png', 75, 2, 2)
+                """, image, owner.getId(), "chat-attachments/" + UUID.randomUUID() + ".png");
+        var request = new AppAddRequest();
+        String prompt = "字".repeat(1001);
+        request.setInitPrompt(prompt);
+        request.setInitImageIds(List.of(image));
+        doThrow(new BusinessException(ErrorCode.PARAMS_ERROR, "输入内容过长，不要超过 1000 字"))
+                .when(agent).validateInput(prompt);
+
+        assertThatThrownBy(() -> appService.createApp(request, owner))
+                .isInstanceOfSatisfying(BusinessException.class,
+                        error -> assertThat(error.getCode()).isEqualTo(ErrorCode.PARAMS_ERROR.getCode()));
+        verify(agent).validateInput(prompt);
+        verify(agent, never()).route(anyString());
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM app WHERE \"userId\" = ?", Integer.class, owner.getId()))
+                .isZero();
+        assertThat(jdbc.queryForObject("SELECT app_id FROM user_image_attachment WHERE id = ?", Long.class, image))
+                .isNull();
+    }
+
+    @Test
     @Transactional(propagation = Propagation.NOT_SUPPORTED)
     void appCreationAtomicallyBindsOwnedImagesAndStoresStringIds() throws Exception {
         long ownerId = ThreadLocalRandom.current().nextLong(1_000_000, Long.MAX_VALUE - 10);
@@ -252,6 +283,7 @@ class PostgresRepositoryTest {
                 assertThat(appId).isPositive();
                 var app = appService.getById(appId);
                 assertThat(app.getInitPrompt()).isEqualTo(ChatImageService.IMAGE_ONLY_PROMPT);
+                verify(agent, atLeastOnce()).validateInput(ChatImageService.IMAGE_ONLY_PROMPT);
                 assertThat(app.getInitImageIds()).containsExactly(shared, unbound);
                 assertThat(jdbc.queryForObject("""
                         SELECT jsonb_typeof(init_image_ids -> 0) FROM app WHERE id = ?

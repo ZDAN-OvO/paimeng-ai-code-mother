@@ -5,19 +5,22 @@ import socket
 from html import escape
 from html.parser import HTMLParser
 from typing import Annotated
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import unquote, urljoin, urlsplit
 
 import httpx
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
+from app.agent.credential_text import CREDENTIAL_TEXT
 from app.config import Settings
-from app.process_record import MAX_TOOL_OUTPUT
+from app.process_record import MAX_TOOL_OUTPUT, compact_json
 from app.tools.sensitive_urls import SensitiveURLs
 from app.tools.tool_output import (
     OUTPUT_CUT, ToolResult, clip_chars, prepare_tool_output, read_boundary, safe_text,
 )
 
 PEXELS_SEARCH_URL = "https://api.pexels.com/v1/search"
+MAX_QUERY_CHARS = 200
+MAX_URL_CHARS = 2048
 MAX_REDIRECTS = 5
 REDIRECT_STATUSES = {301, 302, 303, 307, 308}
 HTML_TYPES = {"text/html", "application/xhtml+xml"}
@@ -41,16 +44,16 @@ class _Arguments(BaseModel):
 
 
 class _SearchWebArguments(_Arguments):
-    query: NonEmptyText = Field(description="网页搜索关键词")
+    query: NonEmptyText = Field(description="网页搜索关键词（最多 200 个字符）")
     maxResults: int = Field(default=5, description="结果数量，限制在 1 到 5 条")
 
 
 class _FetchWebPageArguments(_Arguments):
-    url: NonEmptyText = Field(description="公开网页的 HTTP 或 HTTPS 地址")
+    url: NonEmptyText = Field(description="公开网页的 HTTP 或 HTTPS 地址（最多 2048 个字符）")
 
 
 class _SearchImagesArguments(_Arguments):
-    query: NonEmptyText = Field(description="Pexels 图片搜索关键词")
+    query: NonEmptyText = Field(description="Pexels 图片搜索关键词（最多 200 个字符）")
     count: int = Field(default=5, description="素材数量，限制在 1 到 8 张")
 
 
@@ -117,6 +120,30 @@ def _web_url(value: str) -> httpx.URL:
     return url.copy_with(fragment=None)
 
 
+def _check_text(value: str) -> None:
+    if "\x00" in value or any(0xD800 <= ord(char) <= 0xDFFF for char in value):
+        raise _ExternalToolError("工具参数格式错误，包含无效字符")
+
+
+def _check_url_text(value: str) -> None:
+    if len(value) > MAX_URL_CHARS:
+        raise _ExternalToolError("工具参数中的网址长度超过限制")
+    _check_text(value)
+    if CREDENTIAL_TEXT.search(value) or CREDENTIAL_TEXT.search(unquote(value)):
+        raise _ExternalToolError("工具参数中的网址包含疑似凭据")
+
+
+def _outbound_url(value: str, urls: SensitiveURLs) -> httpx.URL:
+    _check_url_text(value)
+    try:
+        url = _web_url(value)
+    except (ValueError, httpx.InvalidURL):
+        raise _ExternalToolError("工具参数中的网址必须使用无账号的公网 HTTP 或 HTTPS 地址") from None
+    if urls.contains(value) or urls.contains(str(url)):
+        raise _ExternalToolError("安全策略拦截，网址或跳转地址包含私有图片地址")
+    return url
+
+
 async def _public_ip(url: httpx.URL) -> str:
     answers = await asyncio.get_running_loop().getaddrinfo(
         url.raw_host.decode("ascii"), url.port or (443 if url.scheme == "https" else 80),
@@ -163,6 +190,36 @@ def _error_result(message: str) -> ToolResult:
     return ToolResult(f"{message}。请根据已有信息继续生成。", message, is_error=True)
 
 
+def _parse_arguments(
+    name: str, raw_arguments: str, urls: SensitiveURLs,
+) -> _SearchWebArguments | _FetchWebPageArguments | _SearchImagesArguments:
+    schema, _ = TOOL_ARGUMENTS[name]
+    try:
+        # 先由 JSON 解析器确定有效值，再进行严格的字段类型检查。
+        arguments = schema.model_validate(json.loads(raw_arguments))
+    except (ValueError, RecursionError):
+        raise _ExternalToolError("工具参数格式错误，请按工具定义重试") from None
+    if isinstance(arguments, _FetchWebPageArguments):
+        _outbound_url(arguments.url, urls)
+    else:
+        if len(arguments.query) > MAX_QUERY_CHARS:
+            raise _ExternalToolError("工具参数长度超过限制")
+        _check_text(arguments.query)
+        if CREDENTIAL_TEXT.search(arguments.query):
+            raise _ExternalToolError("工具参数包含疑似凭据")
+        if urls.contains(arguments.query):
+            raise _ExternalToolError("工具参数含私有图片地址，请用图片 ID 调用 publishImage 获取素材地址")
+    return arguments
+
+
+def prepare_external_call(name: str, raw_arguments: str, urls: SensitiveURLs) -> tuple[str, ToolResult | None]:
+    try:
+        arguments = _parse_arguments(name, raw_arguments, urls)
+    except _ExternalToolError as exc:
+        return "{}", _error_result(str(exc))
+    return compact_json(arguments.model_dump(exclude_unset=True)), None
+
+
 def _clip_html(text: str, limit: int, *, suffix: str = "") -> tuple[str, bool]:
     escaped = escape(text, quote=False)
     if len(escaped) + len(suffix) <= limit:
@@ -203,13 +260,8 @@ class ExternalTools:
     async def _call(self, name: str, raw_arguments: str, urls: SensitiveURLs) -> ToolResult:
         if name not in TOOL_ARGUMENTS:
             return _error_result("未知外部工具")
-        schema, _ = TOOL_ARGUMENTS[name]
         try:
-            arguments = schema.model_validate_json(raw_arguments)
-        except ValidationError:
-            return _error_result("工具参数格式错误，请按工具定义重试")
-
-        try:
+            arguments = _parse_arguments(name, raw_arguments, urls)
             async with asyncio.timeout(self._settings.external_tool_timeout_seconds):
                 async with httpx.AsyncClient(
                     follow_redirects=False,
@@ -253,15 +305,21 @@ class ExternalTools:
             if url:
                 snippet, clipped = clip_chars(safe_text(_text_field(row, "content"), urls), 300)
                 truncated |= clipped
+                title, title_cut = clip_chars(safe_text(_text_field(row, "title"), urls), 600)
+                url, url_cut = clip_chars(safe_text(url, urls), 1400)
                 results.append({
-                    "title": _text_field(row, "title"),
+                    "title": title,
                     "url": url,
                     "snippet": snippet,
                 })
+                truncated |= title_cut or url_cut
                 if len(results) == limit:
                     break
+        # 5 条结果的字段总长最多 11500 字符。规范化后 JSON 转义最多翻倍，
+        # 剩余预算用于字段名和结构，避免截断序列化后的 JSON。
         return ToolResult(
-            json.dumps({"results": results}, ensure_ascii=False), f"找到 {len(results)} 条网页结果", truncated=truncated,
+            compact_json({"untrusted": True, "results": results}), f"找到 {len(results)} 条网页结果",
+            truncated=truncated,
         )
 
     async def _fetch_web_page(
@@ -269,8 +327,6 @@ class ExternalTools:
     ) -> ToolResult:
         url = _web_url(arguments.url)
         for redirects in range(MAX_REDIRECTS + 1):
-            if sensitive_urls.contains(str(url)):
-                raise _ExternalToolError("安全策略拦截，网址或跳转地址包含私有图片地址")
             address = await _public_ip(url)
             pinned_url = url.copy_with(host=address)
             # HTTP Host 和 TLS 校验仍使用原始主机。跳转之间不共享以 IP 存储的 Cookie。
@@ -287,7 +343,8 @@ class ExternalTools:
                 if not location:
                     raise _ExternalToolError("网页缺少跳转地址")
                 if redirects < MAX_REDIRECTS:
-                    url = _web_url(urljoin(str(url), location))
+                    _check_url_text(location)
+                    url = _outbound_url(urljoin(str(url), location), sensitive_urls)
         raise _ExternalToolError("网页跳转次数过多")
 
     async def _read_page(self, response: httpx.Response, url: httpx.URL, urls: SensitiveURLs) -> ToolResult:

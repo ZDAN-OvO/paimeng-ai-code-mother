@@ -7,6 +7,7 @@ import com.zdan.paimengaicodemother.config.JsonConfig;
 import com.zdan.paimengaicodemother.constant.UserConstant;
 import com.zdan.paimengaicodemother.controller.ChatHistoryController;
 import com.zdan.paimengaicodemother.exception.BusinessException;
+import com.zdan.paimengaicodemother.exception.ErrorCode;
 import com.zdan.paimengaicodemother.model.dto.chathistory.ChatHistoryQueryRequest;
 import com.zdan.paimengaicodemother.model.vo.ChatImageVO;
 import com.zdan.paimengaicodemother.model.entity.App;
@@ -75,6 +76,130 @@ class PythonAgentClientTest {
     @AfterEach
     void stop() {
         server.stop(0);
+    }
+
+    @Test
+    void validatesTheExactInputAndMapsOnlyKnownRejectionsToFixedMessages() throws Exception {
+        var status = new AtomicInteger(200);
+        var response = new AtomicReference<>("{\"valid\":true}");
+        var body = new AtomicReference<byte[]>();
+        var method = new AtomicReference<String>();
+        var token = new AtomicReference<String>();
+        server.createContext("/internal/v1/input/validate", exchange -> {
+            method.set(exchange.getRequestMethod());
+            token.set(exchange.getRequestHeaders().getFirst("X-Internal-Token"));
+            body.set(exchange.getRequestBody().readAllBytes());
+            respond(exchange, status.get(), response.get());
+        });
+
+        String example = "测试😀\n";
+        client.validateInput(example);
+        assertThat(method.get()).isEqualTo("POST");
+        assertThat(token.get()).isEqualTo(TOKEN);
+        assertThat(mapper.readTree(body.get())).isEqualTo(mapper.createObjectNode().put("message", example));
+
+        response.set("{\"valid\":false,\"code\":\"INVALID_TEXT\"}");
+        String invalidUnicode = "无效文本" + (char) 0xd800;
+        assertThatThrownBy(() -> client.validateInput(invalidUnicode))
+                .isInstanceOfSatisfying(BusinessException.class, error -> {
+                    assertThat(error.getCode()).isEqualTo(ErrorCode.PARAMS_ERROR.getCode());
+                    assertThat(error).hasMessage("请填写有效指令或上传图片");
+                });
+        assertThat(mapper.readTree(body.get()).path("message").textValue()).isEqualTo(invalidUnicode);
+
+        var reasons = java.util.Map.of("TOO_LONG", "输入内容过长，不要超过 1000 字",
+                "EMPTY", "输入内容不能为空", "UNSAFE", "输入包含不当内容，请修改后重试");
+        reasons.forEach((code, reason) -> {
+            response.set("{\"valid\":false,\"code\":\"" + code + "\"}");
+            assertThatThrownBy(() -> client.validateInput(example))
+                    .isInstanceOfSatisfying(BusinessException.class, error -> {
+                        assertThat(error.getCode()).isEqualTo(ErrorCode.PARAMS_ERROR.getCode());
+                        assertThat(error).hasMessage(reason);
+                    });
+        });
+
+        response.set("{\"valid\":true}");
+        for (int unexpected : List.of(201, 204, 401, 422, 503)) {
+            status.set(unexpected);
+            assertValidationUnavailable();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"", "null", "[]", "{}", "{\"valid\":\"true\"}", "{\"valid\":true,\"code\":null}",
+            "{\"valid\":true,\"valid\":true}", "{\"valid\":true} {}", "{\"valid\":true",
+            "{\"valid\":false}", "{\"valid\":false,\"code\":12}", "{\"valid\":false,\"code\":\"OTHER\"}",
+            "{\"valid\":false,\"code\":\"UNSAFE\",\"extra\":null}"})
+    void rejectsUnexpectedInputValidationResponses(String response) {
+        server.createContext("/internal/v1/input/validate", exchange -> respond(exchange, 200, response));
+        assertValidationUnavailable();
+    }
+
+    @Test
+    void inputValidationDeadlineCoversAnIncompleteResponseBody() throws Exception {
+        var headersSent = new CountDownLatch(1);
+        var finish = new CountDownLatch(1);
+        server.createContext("/internal/v1/input/validate", exchange -> {
+            try (exchange) {
+                exchange.sendResponseHeaders(200, 100);
+                exchange.getResponseBody().write('{');
+                exchange.getResponseBody().flush();
+                headersSent.countDown();
+                try {
+                    finish.await(8, TimeUnit.SECONDS);
+                } catch (InterruptedException error) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        });
+        try (var callers = Executors.newVirtualThreadPerTaskExecutor()) {
+            var request = callers.submit(this::assertValidationUnavailable);
+            try {
+                assertThat(headersSent.await(5, TimeUnit.SECONDS)).isTrue();
+                request.get(4, TimeUnit.SECONDS);
+            } finally {
+                finish.countDown();
+            }
+        }
+    }
+
+    private void assertValidationUnavailable() {
+        assertThatThrownBy(() -> client.validateInput("测试"))
+                .isInstanceOfSatisfying(BusinessException.class, error -> {
+                    assertThat(error.getCode()).isEqualTo(ErrorCode.OPERATION_ERROR.getCode());
+                    assertThat(error).hasMessage("暂时无法校验输入，请稍后重试");
+                });
+    }
+
+    @Test
+    void onlyExactRegistrationRejectionSkipsHistoryCommit() {
+        String exact = "{\"detail\":{\"code\":\"INVALID_INPUT\"}}";
+        var status = new AtomicInteger(422);
+        var body = new AtomicReference<>(exact);
+        server.createContext("/internal/v1/apps/" + APP + "/messages", exchange ->
+                respond(exchange, status.get(), body.get()));
+        assertThat(client.registerFailedGeneration(APP, TASK, Long.toString(USER), "旧消息")).isFalse();
+        assertThatThrownBy(() -> client.commitResult(APP,
+                new PythonAgentClient.CommitResult(TASK, "failed", "", null, null)))
+                .isInstanceOfSatisfying(PythonAgentClient.AgentException.class,
+                        error -> assertThat(error.status()).isEqualTo(422));
+
+        status.set(404);
+        assertThatThrownBy(() -> client.registerFailedGeneration(APP, TASK, Long.toString(USER), "旧消息"))
+                .isInstanceOfSatisfying(PythonAgentClient.AgentException.class,
+                        error -> assertThat(error.status()).isEqualTo(404));
+
+        status.set(422);
+        for (String response : List.of("{\"detail\":\"INVALID_INPUT\"}",
+                "{\"detail\":{\"code\":\"INVALID_INPUT\",\"msg\":\"other\"}}",
+                "{\"detail\":{\"code\":\"OTHER\",\"code\":\"INVALID_INPUT\"}}")) {
+            body.set(response);
+            assertThatThrownBy(() -> client.registerFailedGeneration(APP, TASK, Long.toString(USER), "旧消息"))
+                    .isInstanceOfSatisfying(PythonAgentClient.AgentException.class,
+                            error -> assertThat(error.status()).isEqualTo(422));
+        }
+        status.set(200);
+        assertThat(client.registerFailedGeneration(APP, TASK, Long.toString(USER), "旧消息")).isTrue();
     }
 
     @Test

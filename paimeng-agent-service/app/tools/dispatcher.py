@@ -3,6 +3,7 @@ from typing import Protocol
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from app.tools.external_tools import TOOL_ARGUMENTS, prepare_external_call
 from app.tools.image_publisher import PUBLISH_IMAGE_SCHEMA, ImageAttachmentClient, ImageExecution
 from app.tools.sensitive_urls import SensitiveURLs
 from app.tools.workspace_tools import MUTATION_TOOLS, ToolResult, WorkspaceTools
@@ -61,6 +62,11 @@ class ToolDispatcher:
         except (ValueError, RecursionError):
             return False
         return self.urls.contains_json(arguments)
+
+    def prepare_external(self, name: str, raw_arguments: str) -> tuple[str, ToolResult | None]:
+        if name in TOOL_ARGUMENTS:
+            return prepare_external_call(name, raw_arguments, self.urls)
+        return raw_arguments, None
 
     async def call(self, name: str, raw_arguments: str) -> ToolResult:
         if name in MUTATION_TOOLS or name == "publishImage":
