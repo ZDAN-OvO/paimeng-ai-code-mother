@@ -153,6 +153,33 @@ class WorkspacePublicationTest {
     }
 
     @Test
+    void comparesRawSourceWhenAttributesNormalizeLineEndings() throws IOException {
+        Path project = project("html");
+        String original = "<p>已验证</p>\r\n";
+        Files.writeString(project.resolve(".gitattributes"), "*.html text eol=lf\n");
+        Files.writeString(project.resolve("index.html"), original);
+        WorkspaceGitFixture.run(project, "init", "--initial-branch=main", "--template=");
+        for (String name : java.util.List.of(".gitattributes", "index.html")) {
+            String blob = WorkspaceGitFixture.run(project, "hash-object", "--no-filters", "-w", name);
+            WorkspaceGitFixture.run(project, "update-index", "--add", "--cacheinfo", "100644", blob, name);
+        }
+        WorkspaceGitFixture.run(project, "commit", "-m", "保留源码原始换行");
+        WorkspaceGitFixture.receipt(jdbc, app, owner.getId(), "html", project, null);
+        assertThat(WorkspaceGitFixture.run(project, "status", "--porcelain")).contains("M index.html");
+        assertThat(service().status(app, owner).hasUncommitted()).isFalse();
+        assertThat(service().status(app, owner).deployable()).isTrue();
+        String key = service().publish(app, owner);
+        assertThat(Files.readString(workspace.getCodeDeployRootDir().resolve(key).resolve("index.html")))
+                .isEqualTo(original);
+
+        Files.writeString(project.resolve("index.html"), "<p>真实改动</p>\r\n");
+        assertThat(service().status(app, owner).reasonCode()).isEqualTo("WORKSPACE_DIRTY");
+        Files.writeString(project.resolve("index.html"), original);
+        Files.writeString(project.resolve("new.css"), "body{}");
+        assertThat(service().status(app, owner).reasonCode()).isEqualTo("WORKSPACE_DIRTY");
+    }
+
+    @Test
     void distinguishesUninitializedUnbornAndStashedVersionsFromPendingWriters() throws IOException {
         Path project = project("html");
         var service = service();

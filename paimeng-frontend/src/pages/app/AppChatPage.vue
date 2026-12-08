@@ -663,7 +663,7 @@ const TASK_RECOVERY_DELAY = 2000
 const CANCEL_CONFIRM_DELAY = 5000
 const CANCEL_READ_TIMEOUT = 5000
 const WRITER_POLL_DELAY = 2000
-const MAX_WRITER_POLLS = 12
+const MAX_WRITER_POLL_DELAY = 30000
 const DEFAULT_PROCESS_TITLE = '正在生成网站'
 const MIN_CHAT_WIDTH = 280
 const MIN_PROJECTS_WIDTH = 144
@@ -770,7 +770,7 @@ const writerStopping = computed(
 let statusRequest: Promise<void> | undefined
 let statusNeedsRefresh = false
 let writerPollTimer: ReturnType<typeof setTimeout> | undefined
-let remainingWriterPolls = MAX_WRITER_POLLS
+let writerPollDelay = WRITER_POLL_DELAY
 const accountId = computed(() => String(loginUserStore.loginUser.id ?? ''))
 const projectRecords = ref<API.AppVO[]>([])
 const projectsLoading = ref(false)
@@ -1166,7 +1166,7 @@ function refreshWorkspaceStatus(page: ChatPage, restart = false): Promise<void> 
   if (page.signal.aborted || (!isOwner.value && !isAdmin.value)) return
   clearTimeout(writerPollTimer)
   if (restart) {
-    remainingWriterPolls = MAX_WRITER_POLLS
+    writerPollDelay = WRITER_POLL_DELAY
     if (statusRequest) statusNeedsRefresh = true
   }
   if (statusRequest) return statusRequest
@@ -1196,15 +1196,12 @@ function refreshWorkspaceStatus(page: ChatPage, restart = false): Promise<void> 
     statusRequest = undefined
     if (statusNeedsRefresh) return refreshWorkspaceStatus(page)
     workspaceStatusLoading.value = false
-    if (
-      writerPending.value &&
-      (writerStopping.value || !isGenerating.value) &&
-      remainingWriterPolls > 0
-    ) {
+    if (writerPending.value && (writerStopping.value || !isGenerating.value)) {
+      const delay = writerPollDelay
+      writerPollDelay = Math.min(MAX_WRITER_POLL_DELAY, writerPollDelay * 2)
       writerPollTimer = setTimeout(() => {
-        remainingWriterPolls--
         void refreshWorkspaceStatus(page)
-      }, WRITER_POLL_DELAY)
+      }, delay)
     }
   })
   return statusRequest
@@ -1224,7 +1221,7 @@ function resetWorkspaceStatus() {
   workspaceStatusLoading.value = false
   writerPending.value = false
   deploymentConflict.value = ''
-  remainingWriterPolls = MAX_WRITER_POLLS
+  writerPollDelay = WRITER_POLL_DELAY
 }
 
 function refreshAfterTask(page: ChatPage) {

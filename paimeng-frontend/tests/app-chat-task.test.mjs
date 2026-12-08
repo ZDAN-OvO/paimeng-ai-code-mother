@@ -592,7 +592,7 @@ test('真实 HTTP 409 的根级和嵌套原因码均刷新部署状态并保留�
   }
 })
 
-test('没有活动任务时也等写入权释放，查询未知时保护草稿并限制轮询', async (t) => {
+test('超过旧轮询预算后仍等待写入权释放，查询未知时保护草稿并自动恢复', async (t) => {
   let current = workspaceStatus({ writerPending: true, deployable: false, reasonCode: 'WRITER_PENDING' })
   let resolvePoll
   let submissions = 0
@@ -631,17 +631,17 @@ test('没有活动任务时也等写入权释放，查询未知时保护草稿�
   await flush()
   assert.equal(tab.state.workspaceStatus.repositoryState, 'unknown')
   assert.equal(tab.state.isChatBusy, true, '未知状态不解除已经观测到的写入门槛')
-  for (let attempt = 1; attempt < 12; attempt++) {
-    tab.runTimers(2000)
+  for (let attempt = 1; attempt < 14; attempt++) {
+    tab.runTimers(tab.pendingTimers()[0])
     await flush()
   }
-  assert.equal(statusReads().length, 13)
+  assert.equal(statusReads().length, 15)
   assert.ok(statusReads().every(({ timeout }) => timeout === 5000))
-  assert.deepEqual(tab.pendingTimers(), [])
+  assert.deepEqual(tab.pendingTimers(), [30000])
   assert.equal(tab.state.canDeploy, false)
 
   current = workspaceStatus()
-  tab.state.retryWorkspaceStatus()
+  tab.runTimers(30000)
   await flush()
   assert.equal(tab.state.isChatBusy, false)
   assert.equal(tab.state.canDeploy, true)

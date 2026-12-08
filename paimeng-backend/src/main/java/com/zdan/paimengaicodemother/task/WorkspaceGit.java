@@ -52,7 +52,7 @@ final class WorkspaceGit {
         var tree = run(root, "rev-parse", "--verify", "HEAD^{tree}");
         if (tree.exitCode() != 0) {
             if (run(root, "show-ref", "--verify", "--quiet", symbolicHead).exitCode() == 1) {
-                return new State("ready", null, null, null, status ? hasChanges(root) : null,
+                return new State("ready", null, null, null, status ? hasChanges(root, null) : null,
                         status ? stashes(root) : null);
             }
             throw new IOException("无法读取 Git 源码树");
@@ -68,12 +68,51 @@ final class WorkspaceGit {
                     treeOid, null, null);
         }
         return new State("ready", commit.substring(0, delimiter), commit.substring(delimiter + 1).strip(), treeOid,
-                hasChanges(root), stashes(root));
+                hasChanges(root, treeOid), stashes(root));
     }
 
-    private static boolean hasChanges(Path root) throws IOException {
-        return !run(root, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=all")
-                .required().isEmpty();
+    private static boolean hasChanges(Path root, String treeOid) throws IOException {
+        String index = run(root, "ls-files", "--stage", "-z").required();
+        if (treeOid == null) {
+            if (!index.isEmpty()) {
+                return true;
+            }
+        } else {
+            var staged = run(root, "diff-index", "--cached", "--quiet", "--no-ext-diff", "--no-textconv", treeOid, "--");
+            if (staged.exitCode() == 1) {
+                return true;
+            }
+            staged.required();
+        }
+        // 与 Agent 使用相同的原始内容和文件模式，跳过 .gitattributes 的换行转换。
+        for (String record : index.split("\u0000")) {
+            if (record.isEmpty()) {
+                continue;
+            }
+            int tab = record.indexOf('\t');
+            if (tab < 0) {
+                throw new IOException("Git 索引格式无效");
+            }
+            String[] fields = record.substring(0, tab).split(" ");
+            Path relative = Path.of(record.substring(tab + 1));
+            if (fields.length != 3 || !Set.of("100644", "100755").contains(fields[0])
+                    || !SHA.matcher(fields[1]).matches() || !"0".equals(fields[2])
+                    || !WorkspaceFiles.allowed(relative)) {
+                throw new IOException("Git 索引包含不支持的条目");
+            }
+            if (Files.notExists(root.resolve(relative), NO_LINKS)) {
+                return true;
+            }
+            Path file = WorkspaceFiles.regularFile(root, relative);
+            boolean executable = Files.getFileStore(file).supportsFileAttributeView("posix")
+                    && Files.getPosixFilePermissions(file, NO_LINKS)
+                    .contains(java.nio.file.attribute.PosixFilePermission.OWNER_EXECUTE);
+            if (!(executable ? "100755" : "100644").equals(fields[0])
+                    || !fields[1].equals(WorkspaceFiles.blob(file, fields[1]))) {
+                return true;
+            }
+        }
+        return !run(root, "ls-files", "--others", "--exclude-standard", "-z").required().isEmpty();
     }
 
     private static int stashes(Path root) throws IOException {
