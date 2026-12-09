@@ -935,6 +935,8 @@ class GenerationTaskIntegrationTest {
 
     @Test
     void pendingStopAndBusyWorkspaceLockBothLeaveCancellationCleanupRecoverable() throws Exception {
+        var terminalPublisher = new AtomicReference<Thread>();
+        beforeTerminalPublication.set(() -> terminalPublisher.set(Thread.currentThread()));
         var task = seedTask();
         manager.prepare(task);
         cancelScript.set(() -> "pending");
@@ -942,6 +944,11 @@ class GenerationTaskIntegrationTest {
         var owner = User.builder().id(user).build();
         assertThat(engine.cancel(task.id(), owner).status()).isEqualTo("running");
         await().atMost(WAIT).until(() -> events.terminalId(task.id()) != null);
+        // Redis 终态可见时，原线程可能还持有终态锁；等它退出后再模拟重启。
+        Thread publisher = terminalPublisher.get();
+        assertThat(publisher).isNotNull();
+        publisher.join(TimeUnit.SECONDS.toMillis(5));
+        assertThat(publisher.isAlive()).isFalse();
         assertThat(store.byId(task.id()).resultCommitted()).isTrue();
         assertThat(cleaned(task.id())).isFalse();
         assertThat(Files.exists(task.paths().staging())).isTrue();
