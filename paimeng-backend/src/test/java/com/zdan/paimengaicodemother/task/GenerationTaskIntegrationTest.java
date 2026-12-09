@@ -2156,12 +2156,19 @@ class GenerationTaskIntegrationTest {
         assertThat(task.paths().current()).doesNotExist();
     }
 
-    @Test
-    void rejectedSubmissionDoesNotBindImagesUseQuotaCreateTasksOrWriteHistory() {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void rejectedSubmissionDoesNotBindImagesUseQuotaCreateTasksOrWriteHistory(boolean direct) {
         long image = user + 10;
         insertImage(image, null);
         var quota = mock(GenerationRateLimitService.class);
-        var coordinator = coordinator(quota);
+        var coordinator = direct
+                ? new GenerationTaskCoordinator(store, events, manager, quota, agent, mapper, writeBarrier, cos,
+                        new WorkspaceFiles(new com.zdan.paimengaicodemother.config.ChatImageProperties("", 900)))
+                : coordinator(quota);
+        if (direct) {
+            coordinators.add(coordinator);
+        }
 
         assertThatThrownBy(() -> coordinator.submit(app, "😀".repeat(500) + "字", "too-long", user, List.of(image)))
                 .isInstanceOfSatisfying(BusinessException.class, error -> {
@@ -2182,6 +2189,7 @@ class GenerationTaskIntegrationTest {
         assertThat(registrationRequests.get()).isZero();
         assertThat(registered).isEmpty();
         assertThat(committed).isEmpty();
+        assertThat(manager.directPaths(app, "html").current()).doesNotExist();
     }
 
     @ParameterizedTest
