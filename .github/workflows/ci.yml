@@ -65,13 +65,14 @@ jobs:
               docker exec -i "$POSTGRES_CONTAINER" psql -X -U postgres -d paimeng_java -v ON_ERROR_STOP=1 < "$schema"
             fi
           done
+          docker exec -i "$POSTGRES_CONTAINER" psql -X -U postgres -d paimeng_java -v ON_ERROR_STOP=1 < sql/pg/11_java_agent_local_git.sql
       - name: Java 测试
         working-directory: paimeng-backend
         run: |
           if [[ ! -d src/main/java/com/zdan/paimengaicodemother/langgraph4j ]]; then
             ./mvnw -B -ntp verify
           elif [[ -f ../sql/pg/03_generation_task.sql ]]; then
-            ./mvnw -B -ntp -Dtest='WorkspacePropertiesTest,WorkspaceRoutesTest,PostgresRepositoryTest,*UserProfile*Test,*Password*Test,*Task*Test,*Staging*Test,*PythonAgentClient*Test,AgentServicePropertiesTest' verify
+            ./mvnw -B -ntp -Dtest='WorkspacePropertiesTest,WorkspaceRoutesTest,PostgresRepositoryTest,*UserProfile*Test,*Password*Test,*Task*Test,*Staging*Test,*PythonAgentClient*Test,AgentServicePropertiesTest,*Workspace*Test,*Download*Test,*Publication*Test' verify
           elif [[ -f ../sql/pg/01_init_java_db.sql ]]; then
             ./mvnw -B -ntp -Dtest='WorkspacePropertiesTest,WorkspaceRoutesTest,PostgresRepositoryTest,*UserProfile*Test,*Password*Test' verify
           else
@@ -99,3 +100,4 @@ jobs:
           docker build -t paimeng-backend-local-check -f paimeng-backend/Dockerfile.local paimeng-backend
           docker run --rm paimeng-backend-local-check /usr/bin/chromium --version
           docker run --rm paimeng-backend-local-check /usr/bin/chromedriver --version
+          docker run --rm --entrypoint git paimeng-backend-local-check --version

@@ -34,6 +34,7 @@ import com.zdan.paimengaicodemother.task.TaskEventStreamService.Lease;
 import jakarta.annotation.PreDestroy;
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.EnumMap;
@@ -73,6 +74,8 @@ public class GenerationTaskCoordinator {
     private final ObjectMapper mapper;
     private final WriteBarrier writeBarrier;
     private final CosManager cos;
+    private final WorkspaceFiles workspaceFiles;
+    private final boolean directWorkspaces;
     private final ExecutorService workers = Executors.newVirtualThreadPerTaskExecutor();
     private final ScheduledExecutorService clock = Executors.newScheduledThreadPool(2);
     private final Map<UUID, ActiveRun> activeRuns = new ConcurrentHashMap<>();
@@ -80,9 +83,23 @@ public class GenerationTaskCoordinator {
     private final Set<UUID> working = ConcurrentHashMap.newKeySet();
     private final Set<Long> deletingHistory = ConcurrentHashMap.newKeySet();
 
+    @org.springframework.beans.factory.annotation.Autowired
     public GenerationTaskCoordinator(GenerationTaskStore store, TaskEventStreamService events, WorkspaceStagingManager workspace,
                                      GenerationRateLimitService rateLimit, PythonAgentClient agent, ObjectMapper mapper,
+                                     WriteBarrier writeBarrier, CosManager cos, WorkspaceFiles workspaceFiles) {
+        this(store, events, workspace, rateLimit, agent, mapper, writeBarrier, cos, workspaceFiles, true);
+    }
+
+    GenerationTaskCoordinator(GenerationTaskStore store, TaskEventStreamService events, WorkspaceStagingManager workspace,
+                                     GenerationRateLimitService rateLimit, PythonAgentClient agent, ObjectMapper mapper,
                                      WriteBarrier writeBarrier, CosManager cos) {
+        this(store, events, workspace, rateLimit, agent, mapper, writeBarrier, cos, null, false);
+    }
+
+    private GenerationTaskCoordinator(GenerationTaskStore store, TaskEventStreamService events, WorkspaceStagingManager workspace,
+                                     GenerationRateLimitService rateLimit, PythonAgentClient agent, ObjectMapper mapper,
+                                     WriteBarrier writeBarrier, CosManager cos, WorkspaceFiles workspaceFiles,
+                                     boolean directWorkspaces) {
         this.store = store;
         this.events = events;
         this.workspace = workspace;
@@ -91,6 +108,8 @@ public class GenerationTaskCoordinator {
         this.mapper = mapper;
         this.writeBarrier = writeBarrier;
         this.cos = cos;
+        this.workspaceFiles = workspaceFiles;
+        this.directWorkspaces = directWorkspaces;
     }
 
     public Submission submit(Long appId, String message, String requestId, long userId) {
@@ -146,8 +165,11 @@ public class GenerationTaskCoordinator {
                     "生成指令已变化，请稍后重试");
             String type = app.getCodeGenType();
             UUID id = UUID.randomUUID();
-            var task = new GenerationTask(id, appId, userId, requestId, type, input.prompt(), Status.RUNNING, null,
-                    null, null, null, workspace.paths(appId, type, id), null, false, false);
+            var task = directWorkspaces
+                    ? GenerationTask.direct(id, appId, userId, requestId, type, input.prompt(),
+                            workspace.directPaths(appId, type))
+                    : new GenerationTask(id, appId, userId, requestId, type, input.prompt(), Status.RUNNING, null,
+                            null, null, null, workspace.paths(appId, type, id), null, false, false);
             // 创建事务重新检查图片归属并绑定，冲突时回滚，限流在绑定成功之后执行。
             session.create(task, input.imageIds(), rateLimit::acquire, agent.memoryMode());
             return submission(task, false, false, "");
@@ -174,7 +196,18 @@ public class GenerationTaskCoordinator {
             return submission(existing, true, false, "");
         }
         GenerationTask active = session.active(appId);
-        return active == null ? null : submission(active, false, true, "该应用正在生成");
+        if (active != null) {
+            return submission(active, false, true, "该应用正在生成");
+        }
+        if (session.writerPending(appId)) {
+            return new Submission(null, Long.toString(appId), null, false, true,
+                    "上一轮工作区写入尚未退出", "WRITER_PENDING");
+        }
+        if (session.publicationPending(appId)) {
+            return new Submission(null, Long.toString(appId), null, false, true,
+                    "应用发布等待恢复", "PUBLICATION_PENDING");
+        }
+        return null;
     }
 
     private Submission initialConflict(GenerationTaskStore.Session session, long appId) {
@@ -248,6 +281,77 @@ public class GenerationTaskCoordinator {
         assertCurrentExecution(appId, taskId, executionToken, (session, task) -> null);
     }
 
+    public void startValidation(long appId, UUID taskId, String token, String buildId) {
+        validateBuildId(buildId);
+        assertCurrentExecution(appId, taskId, token, (session, task) -> {
+            if (task.direct() && buildId.equals(task.validationBuildId()) && task.validationTreeOid() == null) {
+                return null;
+            }
+            if (!task.direct() || !session.startValidation(taskId, token, buildId)) {
+                throw new WorkspaceConflict("VALIDATION_STALE", "无法登记当前工作区验证");
+            }
+            return null;
+        });
+    }
+
+    public void completeValidation(long appId, UUID taskId, String token, String buildId, String treeOid,
+                                   String artifactDigest) {
+        validateBuildId(buildId);
+        ThrowUtils.throwIf(treeOid == null || !treeOid.matches("[0-9a-f]{40}|[0-9a-f]{64}")
+                || artifactDigest != null && !artifactDigest.matches("[0-9a-f]{64}"),
+                ErrorCode.PARAMS_ERROR, "工作区验证回执格式无效");
+        assertCurrentExecution(appId, taskId, token, (session, task) -> {
+            if (!task.direct() || !buildId.equals(task.validationBuildId())
+                    || WorkspaceValidation.vue(task.codeGenType()) != (artifactDigest != null)) {
+                throw new WorkspaceConflict("VALIDATION_STALE", "工作区验证已失效或缺少产物摘要");
+            }
+            if (treeOid.equals(task.validationTreeOid()) && java.util.Objects.equals(artifactDigest,
+                    task.validationArtifactDigest())) {
+                return null;
+            }
+            try {
+                var git = WorkspaceGit.inspect(task.paths().current(), false);
+                if (!treeOid.equals(git.treeOid())) {
+                    throw new IOException("验证回执与当前源码树不一致");
+                }
+                if (WorkspaceValidation.vue(task.codeGenType())
+                        && !WorkspaceGit.matchesVueSources(task.paths().current(), treeOid, workspaceFiles)) {
+                    throw new IOException("验证回执与实际 Vue 源码不一致");
+                }
+                WorkspaceValidation.checkedReceipt(workspaceFiles, task.paths().current(), task.codeGenType(),
+                        git, artifactDigest, true);
+            } catch (IOException | UncheckedIOException error) {
+                log.warn("工作区验证回执检查失败，appId={} taskId={}，{}", appId, taskId, error.getMessage());
+                throw new WorkspaceConflict("VALIDATION_STALE", "工作区版本或构建产物与验证回执不一致");
+            }
+            if (!session.completeValidation(taskId, token, buildId, treeOid, artifactDigest)) {
+                throw new WorkspaceConflict("VALIDATION_STALE", "工作区验证已失效");
+            }
+            return null;
+        });
+    }
+
+    public void preflightAssets(long appId, UUID taskId, String token) {
+        assertCurrentExecution(appId, taskId, token, (session, task) -> {
+            ThrowUtils.throwIf(!task.direct(), ErrorCode.PARAMS_ERROR, "工作区模式无效");
+            try {
+                boolean vue = WorkspaceValidation.vue(task.codeGenType());
+                Path root = vue ? task.paths().current().resolve("dist") : task.paths().current();
+                var artifacts = workspaceFiles.verifiedFiles(root, !vue, vue);
+                WorkspaceFiles.requireIndex(artifacts);
+                WorkspaceValidation.manifest(session, task, artifacts);
+            } catch (IOException error) {
+                throw new WorkspaceConflict("MATERIAL_PENDING", "素材预检未通过，请检查页面产物与素材引用");
+            }
+            return null;
+        });
+    }
+
+    private static void validateBuildId(String buildId) {
+        ThrowUtils.throwIf(buildId == null || !buildId.matches("[A-Za-z0-9_-]{1,100}"),
+                ErrorCode.PARAMS_ERROR, "构建标识格式无效");
+    }
+
     private <T> T assertCurrentExecution(long appId, UUID taskId, String token,
                                          BiFunction<GenerationTaskStore.Session, GenerationTask, T> action) {
         ThrowUtils.throwIf(appId <= 0 || token == null || token.isBlank(), ErrorCode.NO_AUTH_ERROR, "执行租约无效");
@@ -256,6 +360,7 @@ public class GenerationTaskCoordinator {
             var app = session.app(appId);
             ThrowUtils.throwIf(task == null || task.appId() != appId || task.status() != Status.RUNNING
                             || app == null || app.getUserId() != task.userId() || task.cancelRequestedAt() != null
+                            || (task.direct() && !session.currentDirectWriter(taskId, token))
                             || !events.authorize(appId, taskId, token),
                     ErrorCode.NO_AUTH_ERROR, "执行租约无效");
             return action.apply(session, task);
@@ -358,6 +463,8 @@ public class GenerationTaskCoordinator {
     private boolean deleteAdmitted(long appId) {
         boolean deleted = store.admission(appId, session -> {
             ThrowUtils.throwIf(session.active(appId) != null, ErrorCode.OPERATION_ERROR, "应用正在生成，请稍后删除");
+            ThrowUtils.throwIf(session.writerPending(appId) || session.publicationPending(appId), ErrorCode.OPERATION_ERROR,
+                    "应用工作区等待退出或恢复，请稍后删除");
             boolean removed = session.deleteApp(appId);
             ThrowUtils.throwIf(!removed, ErrorCode.OPERATION_ERROR, "删除应用失败");
             return removed;
@@ -446,13 +553,20 @@ public class GenerationTaskCoordinator {
     }
 
     private void runRegistered(UUID id, long appId, boolean stopped) {
-        RunDecision decision = store.withDelivery(appId, session -> {
+        var initial = store.byId(id);
+        if (initial == null) {
+            return;
+        }
+        java.util.function.Function<GenerationTaskStore.Session, RunDecision> decide = session -> {
             GenerationTask task = session.byId(id);
             if (task == null) {
                 return null;
             }
             if (task.status().terminal()
                     || (task.cancelRequestedAt() != null && task.commitPayload() != null)) {
+                return new RunDecision(null, task);
+            }
+            if (task.direct() && (task.status() == Status.COMMITTING || task.cancelRequestedAt() != null)) {
                 return new RunDecision(null, task);
             }
             Lease lease = events.acquire(appId, id);
@@ -473,7 +587,7 @@ public class GenerationTaskCoordinator {
                 Candidate failed = failure(id, "", process.buildResult(), process.finish("failed"),
                         "GENERATION_INTERRUPTED", "生成任务中断，请重新提交");
                 persistCandidate(session, task, failed);
-                return new RunDecision(null, finishCommit(session, session.byId(id), lease));
+                return new RunDecision(null, finishOrDefer(session, id, lease));
             }
             Instant startedAt = Instant.now();
             Snapshot memory = task.memoryMode() == Mode.LEGACY ? null : session.readMemory(task);
@@ -482,11 +596,17 @@ public class GenerationTaskCoordinator {
                 var failed = failure(id, "", null, process.finish("failed"),
                         "MEMORY_ACCESS_DENIED", "应用或账号已不可用");
                 persistCandidate(session, task, failed);
-                return new RunDecision(null, finishCommit(session, session.byId(id), lease));
+                return new RunDecision(null, finishOrDefer(session, id, lease));
             }
-            session.start(id);
+            if (task.direct()) {
+                session.startDirectWriter(id, lease.token());
+            } else {
+                session.start(id);
+            }
             return new RunDecision(new Attempt(task, lease, startedAt, memory), null);
-        });
+        };
+        RunDecision decision = initial.direct() ? store.admissionAndDelivery(appId, false, decide)
+                : store.withDelivery(appId, decide);
         if (decision == null) {
             return;
         }
@@ -498,6 +618,10 @@ public class GenerationTaskCoordinator {
     }
 
     private void recoverSettlement(GenerationTask task, boolean stopped) {
+        if (task.direct()) {
+            settleDirect(task, stopped);
+            return;
+        }
         if (task.status() == Status.RUNNING) {
             // 取消通知与停止确认不持有交付锁，Python 的执行回查需要同一把锁。
             stopped = stopped || stopPythonRun(task.id());
@@ -505,6 +629,25 @@ public class GenerationTaskCoordinator {
             task = store.lockDelivery(task.appId(), session -> finishCancel(session, session.byId(taskId), null));
         }
         publishTerminal(task, stopped);
+    }
+
+    private void settleDirect(GenerationTask task, boolean stopped) {
+        var finished = store.withTaskWorkspace(task.id(), false, session -> {
+            GenerationTask latest = session.byId(task.id());
+            if (latest.status().terminal()) {
+                return latest;
+            }
+            if (latest.status() == Status.COMMITTING) {
+                return finishCommit(session, latest, null);
+            }
+            if (latest.cancelRequestedAt() != null) {
+                return finishCancel(session, latest, null);
+            }
+            return null;
+        });
+        if (finished != null) {
+            publishTerminal(finished, stopped);
+        }
     }
 
     private void generate(Attempt attempt) {
@@ -518,9 +661,12 @@ public class GenerationTaskCoordinator {
             try {
                 boolean prepared = prepareWorkspace(task);
                 if (prepared && !store.cancelRequested(task.id()) && events.renew(lease)) {
+                    if (task.direct()) {
+                        result.before = chatBaseline(task);
+                    }
                     agent.generate(new GenerationRequest(Long.toString(task.appId()), Long.toString(task.userId()),
                             task.id().toString(), task.codeGenType(), task.message(), task.imageAttachments(),
-                            lease.token(), attempt.memory()), run, result::accept);
+                            lease.token(), attempt.memory(), task.workspaceMode()), run, result::accept);
                 }
             } catch (UncheckedIOException error) {
                 log.warn("准备临时目录失败，taskId={}", task.id(), error.getCause());
@@ -547,10 +693,28 @@ public class GenerationTaskCoordinator {
         if (Thread.currentThread().isInterrupted()) {
             return;
         }
-        GenerationTask finished = store.lockDelivery(task.appId(), session ->
-                settleGeneration(session, session.byId(task.id()), lease, result));
+        java.util.function.Function<GenerationTaskStore.Session, GenerationTask> settle = session ->
+                settleGeneration(session, session.byId(task.id()), lease, result);
+        GenerationTask finished = task.direct() ? store.admissionAndDelivery(task.appId(), true, settle)
+                : store.lockDelivery(task.appId(), settle);
         if (finished != null) {
-            publishTerminal(finished, result.cancelled != null);
+            if (task.direct()) {
+                settleDirect(finished, false);
+            } else {
+                publishTerminal(finished, result.cancelled != null);
+            }
+        }
+    }
+
+    private ChatBaseline chatBaseline(GenerationTask task) {
+        try {
+            Path root = task.paths().current();
+            return new ChatBaseline(
+                    WorkspaceFiles.digest(workspaceFiles.entries(root, true, WorkspaceValidation.vue(task.codeGenType()))),
+                    WorkspaceGit.chatState(root));
+        } catch (IOException error) {
+            log.debug("无法确认纯聊天工作区状态，taskId={}", task.id(), error);
+            return null;
         }
     }
 
@@ -561,7 +725,11 @@ public class GenerationTaskCoordinator {
                 return false;
             }
             try {
-                workspace.prepare(latest);
+                if (latest.direct()) {
+                    workspace.prepareDirect(latest);
+                } else {
+                    workspace.prepare(latest);
+                }
                 return true;
             } catch (IOException error) {
                 throw new UncheckedIOException(error);
@@ -593,11 +761,12 @@ public class GenerationTaskCoordinator {
             return null;
         }
         if (task.cancelRequestedAt() != null) {
-            return finishCancel(session, task, output);
+            return task.direct() ? prepareCancellation(session, task, output) : finishCancel(session, task, output);
         }
         if (output.cancelled != null && events.renew(lease)) {
             session.requestCancel(task.id());
-            return finishCancel(session, session.byId(task.id()), output);
+            var latest = session.byId(task.id());
+            return task.direct() ? prepareCancellation(session, latest, output) : finishCancel(session, latest, output);
         }
         Candidate candidate = output.candidate;
         if (candidate == null || !events.renew(lease)) {
@@ -608,8 +777,14 @@ public class GenerationTaskCoordinator {
         List<ImageAssetReservation> manifest = List.of();
         if (candidate.success()) {
             try {
-                chatOnly = output.chatOnly && task.imageAssetReservations().isEmpty() && workspace.unchanged(task);
-                if (!chatOnly) {
+                chatOnly = output.chatOnly && task.imageAssetReservations().isEmpty() && (task.direct()
+                        ? output.before != null && output.before.equals(chatBaseline(task)) : workspace.unchanged(task));
+                if (!chatOnly && task.direct()) {
+                    var git = WorkspaceGit.inspect(task.paths().current(), false);
+                    var artifacts = WorkspaceValidation.verifiedFiles(workspaceFiles, task.paths().current(),
+                            task.codeGenType(), git, task, false);
+                    manifest = WorkspaceValidation.manifest(session, task, artifacts);
+                } else if (!chatOnly) {
                     if (CodeGenTypeEnum.VUE_PROJECT.getValue().equals(task.codeGenType())
                             && (candidate.result().buildResult() == null
                                 || !candidate.result().buildResult().path("success").asBoolean())) {
@@ -618,7 +793,9 @@ public class GenerationTaskCoordinator {
                     hadCurrent = workspace.verifyCandidate(task);
                     manifest = publishManifest(task);
                 }
-            } catch (IOException error) {
+            } catch (WorkspaceConflict error) {
+                candidate = reject(candidate.result(), error.reasonCode(), error.getMessage());
+            } catch (IOException | UncheckedIOException error) {
                 log.warn("生成产物验收失败，taskId={}", task.id(), error);
                 candidate = reject(candidate.result(), "INVALID_ARTIFACT", "生成结果未通过工作区验收");
             }
@@ -627,7 +804,7 @@ public class GenerationTaskCoordinator {
             var changes = candidate.success() ? output.memoryChanges(task.memoryStages()) : List.<Change>of();
             session.prepareCommit(task.id(), encode(candidate.result()), candidate.code(), candidate.message(),
                     hadCurrent, manifest, chatOnly, changes);
-            return finishCommit(session, session.byId(task.id()), lease);
+            return finishOrDefer(session, task.id(), lease);
         }
         return null;
     }
@@ -645,15 +822,21 @@ public class GenerationTaskCoordinator {
         if (task.status() == Status.CANCELLED) {
             return task;
         }
+        task = prepareCancellation(session, task, output);
+        commitHistory(task, recoverCandidate(session, task));
+        session.finishCancel(task.id());
+        return session.byId(task.id());
+    }
+
+    private GenerationTask prepareCancellation(GenerationTaskStore.Session session, GenerationTask task,
+                                                GenerationOutput output) {
         if (task.commitPayload() == null) {
             var outcomes = session.discardedMemory(task);
             CommitResult result = withMemoryOutcome(task, cancellationResult(session, task, output), outcomes);
             session.prepareCancel(task.id(), encode(result), outcomes);
             task = session.byId(task.id());
         }
-        commitHistory(task, recoverCandidate(session, task));
-        session.finishCancel(task.id());
-        return session.byId(task.id());
+        return task;
     }
 
     private CommitResult cancellationResult(GenerationTaskStore.Session session, GenerationTask task,
@@ -717,10 +900,38 @@ public class GenerationTaskCoordinator {
     }
 
     private void publishTerminal(GenerationTask task, boolean stopped) {
+        store.withTerminalDispatch(task.id(), session -> {
+            if (task.direct()) {
+                finishDirectDispatch(session, session.byId(task.id()), stopped);
+            } else {
+                dispatchTerminal(session, task);
+                if (task.status() != Status.CANCELLED || stopped || stopPythonRun(task.id())) {
+                    clean(task);
+                }
+            }
+        });
+    }
+
+    private void finishDirectDispatch(GenerationTaskStore.Session session, GenerationTask task, boolean stopped) {
+        // 即使 Redis 暂不可用，也要尝试独立确认旧写入方已退出。
+        try {
+            dispatchTerminal(session, task);
+        } finally {
+            if (!task.writerPending() || stopped || stopPythonRun(task.id())) {
+                session.finishDirectWriter(task);
+            }
+        }
+    }
+
+    private void dispatchTerminal(GenerationTaskStore.Session session, GenerationTask task) {
         // 交付锁释放后才发出终态，收到 done 的页面此时可以读取新预览。
+        if (session.terminalDelivered(task.id())) {
+            return;
+        }
         events.release(task.appId(), task.id());
         CommitResult result = decode(task.commitPayload());
-        var payload = mapper.createObjectNode().put("taskId", task.id().toString()).put("status", result.status());
+        var payload = mapper.createObjectNode().put("taskId", task.id().toString())
+                .put("eventId", task.id().toString()).put("status", result.status());
         payload.set("processRecord", ProcessRecord.lightCopy(result.processRecord()));
         payload.set("buildResult", result.buildResult());
         if (task.memoryMode() != Mode.LEGACY) {
@@ -730,9 +941,7 @@ public class GenerationTaskCoordinator {
             payload.put("code", task.failureCode()).put("message", task.failureMessage());
         }
         events.appendPersistedTerminal(task, payload);
-        if (task.status() != Status.CANCELLED || stopped || stopPythonRun(task.id())) {
-            clean(task);
-        }
+        session.terminalDeliveredNow(task.id());
     }
 
     private void persistCandidate(GenerationTaskStore.Session session, GenerationTask task, Candidate candidate) {
@@ -755,17 +964,19 @@ public class GenerationTaskCoordinator {
     private GenerationTask finishCommit(GenerationTaskStore.Session session, GenerationTask task, Lease lease) {
         CommitResult result = task.resultCommitted() ? decode(task.commitPayload()) : recoverCandidate(session, task);
         boolean success = result.status().equals("success");
-        events.append(lease, "status", Map.of("taskId", task.id().toString(), "phase", "committing",
-                "message", "正在提交生成结果"), false);
+        if (lease != null) {
+            events.append(lease, "status", Map.of("taskId", task.id().toString(), "phase", "committing",
+                    "message", "正在提交生成结果"), false);
+        }
         try {
-            if (success && !task.chatOnly() && !workspace.exchange(task, session)) {
+            if (success && !task.direct() && !task.chatOnly() && !workspace.exchange(task, session)) {
                 Candidate failed = reject(result, "WORKSPACE_DELIVERY_FAILED", "生成目录切换失败");
                 session.restore(task.id(), encode(failed.result()), failed.code(), failed.message());
                 task = session.byId(task.id());
                 result = decode(task.commitPayload());
                 success = false;
             }
-            if (task.phase() == GenerationTask.Phase.RESTORING) {
+            if (!task.direct() && task.phase() == GenerationTask.Phase.RESTORING) {
                 workspace.restore(task);
             }
         } catch (IOException error) {
@@ -787,6 +998,11 @@ public class GenerationTaskCoordinator {
         }
         session.finish(task.id(), success ? Status.SUCCEEDED : Status.FAILED);
         return session.byId(task.id());
+    }
+
+    private GenerationTask finishOrDefer(GenerationTaskStore.Session session, UUID id, Lease lease) {
+        var task = session.byId(id);
+        return task.direct() ? task : finishCommit(session, task, lease);
     }
 
     private void publishImages(GenerationTaskStore.Session session, GenerationTask task) {
@@ -943,6 +1159,9 @@ public class GenerationTaskCoordinator {
     private record Attempt(GenerationTask task, Lease lease, Instant startedAt, Snapshot memory) {
     }
 
+    private record ChatBaseline(String sourceDigest, String gitState) {
+    }
+
     private record Candidate(CommitResult result, String code, String message) {
         boolean success() {
             return result.status().equals("success");
@@ -954,11 +1173,13 @@ public class GenerationTaskCoordinator {
         private final Lease lease;
         private final ProcessSnapshot process;
         private final Snapshot memory;
+        private final boolean direct;
         private final StringBuilder content = new StringBuilder();
         private Candidate candidate;
         private CommitResult cancelled;
 
         private boolean chatOnly;
+        private ChatBaseline before;
         private JsonNode memoryChanges;
 
         GenerationOutput(Attempt attempt) {
@@ -966,6 +1187,7 @@ public class GenerationTaskCoordinator {
             this.lease = attempt.lease();
             this.process = new ProcessSnapshot(attempt.startedAt());
             this.memory = attempt.memory();
+            this.direct = attempt.task().direct();
         }
 
         void accept(PythonAgentClient.GenerationEvent event) {
@@ -1007,7 +1229,7 @@ public class GenerationTaskCoordinator {
                     build = build.isObject() ? build : null;
                     String full = data.path("content").asText(content.toString());
                     boolean success = event.type().equals("completed");
-                    chatOnly = success && memory != null && data.path("chatOnly").isBoolean()
+                    chatOnly = success && (memory != null || direct) && data.path("chatOnly").isBoolean()
                             && data.path("chatOnly").booleanValue();
                     if (success && memory != null && memory.mode() == Mode.ENABLED) {
                         memoryChanges = data.get("memoryChanges");

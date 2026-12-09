@@ -2,12 +2,14 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import test from 'node:test'
-import { compileScript, parse } from '@vue/compiler-sfc'
+import { compileScript, compileTemplate, parse } from '@vue/compiler-sfc'
+import { AxiosError } from 'axios'
 import ts from 'typescript'
-import { createRenderer, h, reactive } from 'vue'
+import * as Vue from 'vue'
 import { createAuditRenderer, loadAuditModule, treeText } from './helpers/audit-components.mjs'
 
 const require = createRequire(import.meta.url)
+const { createRenderer, h, reactive } = Vue
 const transpile = (source) =>
   ts.transpileModule(source, {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2021 },
@@ -20,8 +22,22 @@ const readComponent = (filename) => {
   return transpile(script.content)
 }
 const pageCode = readComponent('pages/app/AppChatPage.vue')
+const workspaceTemplate = (() => {
+  const filename = 'pages/app/AppChatPage.vue'
+  const { descriptor } = parse(readFileSync(new URL('../src/' + filename, import.meta.url), 'utf8'))
+  const script = compileScript(descriptor, { id: filename })
+  const result = compileTemplate({
+    source: descriptor.template.content,
+    filename,
+    id: filename,
+    compilerOptions: { bindingMetadata: script.bindings },
+  })
+  assert.deepEqual(result.errors, [])
+  return transpile(result.code)
+})()
 const homeCode = readComponent('pages/HomePage.vue')
 const taskApiCode = readTypeScript('api/appTaskController.ts')
+const workspaceApiCode = readTypeScript('api/workspaceStatus.ts')
 const historyApiCode = readTypeScript('api/chatHistoryController.ts')
 const editorCode = readTypeScript('utils/visualEditor.ts')
 const attachmentsCode = readTypeScript('composables/useImageAttachments.ts')
@@ -49,6 +65,17 @@ const active = (taskId, status = 'running') => ({
   streamAvailable: status === 'running' || status === 'committing',
 })
 const response = (data) => ({ data: { code: 0, data } })
+const workspaceStatus = (overrides = {}) => ({
+  repositoryState: 'ready',
+  headCommit: { shortHash: 'abc1234', message: '已有版本' },
+  hasUncommitted: false,
+  stashCount: 0,
+  hasActiveTask: false,
+  writerPending: false,
+  deployable: true,
+  reasonCode: null,
+  ...overrides,
+})
 const flush = () => new Promise((resolve) => setImmediate(resolve))
 
 function evaluate(code, imports, globals = {}) {
@@ -67,6 +94,8 @@ function mountChat(t, server) {
   const streams = []
   const notices = []
   const timers = new Map()
+  const browser = new EventTarget()
+  const previewRequests = []
   const route = reactive({ params: { id: server.routeId ?? appId } })
   const user = reactive({ loginUser: server.user ?? { id: 456 } })
   const browserHistory = {
@@ -79,6 +108,10 @@ function mountChat(t, server) {
     if (url === '/app/chat/tasks/active') {
       const task = await server.active(config.params.appId)
       return task?.data ? task : response(task)
+    }
+    if (url === '/app/workspace/status') {
+      const status = server.workspace ? await server.workspace(config) : workspaceStatus()
+      return status?.data ? status : response(status)
     }
     if (url === '/app/chat/tasks') {
       const result = await server.submit(config.data)
@@ -105,9 +138,11 @@ function mountChat(t, server) {
     API_BASE_URL: request.defaults.baseURL,
     getDeployBaseUrl: () => server.deployBase?.() ?? 'https://publish.test',
     getDeployUrl: (key) => `https://publish.test/${key}`,
-    getStaticPreviewUrl: (type, id) => `http://preview.test/api/static/${type}_${id}/`,
+    getStaticPreviewUrl: (type, id) =>
+      `http://preview.test/api/static/${type}_${id}/` + (type === 'vue_project' ? 'dist/index.html' : ''),
   }
   const taskApi = evaluate(taskApiCode, { '@/request': { default: request }, '@/config/env': env })
+  const workspaceApi = evaluate(workspaceApiCode, { '@/request': { default: request } })
   const historyApi = evaluate(historyApiCode, { '@/request': { default: request } })
 
   class FakeEventSource extends EventTarget {
@@ -136,6 +171,9 @@ function mountChat(t, server) {
     }
   }
 
+  const plainComponent = { render: () => null }
+  const passthrough = (tag) => (_props, { attrs, slots }) =>
+    h(tag, attrs, [slots.default?.(), slots.overlay?.(), slots.toolbar?.()])
   const component = evaluate(
     pageCode,
     {
@@ -162,31 +200,37 @@ function mountChat(t, server) {
       },
       '@/api/chatHistoryController': historyApi,
       '@/api/appTaskController': taskApi,
+      '@/api/workspaceStatus': workspaceApi,
       '@/request': { default: request },
-      '@/components/AppDetailModal.vue': {},
-      '@/components/ChatHistoryMessages.vue': {},
-      '@/components/ImageAttachmentStrip.vue': {},
-      '@/components/WorkspacePreview.vue': {},
+      '@/components/AppDetailModal.vue': { default: plainComponent },
+      '@/components/ChatHistoryMessages.vue': { default: plainComponent },
+      '@/components/ImageAttachmentStrip.vue': { default: plainComponent },
+      '@/components/WorkspacePreview.vue': { default: passthrough('div') },
       '@/composables/useImageAttachments': evaluate(attachmentsCode, {
         '@/api/appTaskController': taskApi,
       }),
       '@/utils/processFold': evaluate(processCode, {}),
       '@/utils/processAudit': evaluate(auditCode, {}),
       '@/config/env': env,
-      '@/utils/codeGenTypes': { CodeGenTypeEnum: { HTML: 'html' } },
+      '@/utils/codeGenTypes': { CodeGenTypeEnum: { HTML: 'html' }, formatCodeGenType: (type) => type },
       '@/utils/visualEditor': evaluate(
         editorCode,
         {},
         { window: { location: { href: 'http://chat.test/' } } },
       ),
-      '@ant-design/icons-vue': {},
+      '@ant-design/icons-vue': new Proxy({}, { get: () => plainComponent }),
     },
     {
       EventSource: FakeEventSource,
+      ResizeObserver: class {
+        observe() {}
+        disconnect() {}
+      },
       fetch: async (url, options) => {
         assert.match(url, /\/api\/static\//)
         assert.equal(options.credentials, 'omit')
         assert.ok(options.signal instanceof AbortSignal)
+        previewRequests.push({ url, signal: options.signal })
         const exists = server.previewExists ? await server.previewExists(url, options) : true
         return new Response(null, {
           status: exists ? 200 : 404,
@@ -194,8 +238,9 @@ function mountChat(t, server) {
         })
       },
       window: {
-        addEventListener() {},
-        removeEventListener() {},
+        addEventListener: browser.addEventListener.bind(browser),
+        removeEventListener: browser.removeEventListener.bind(browser),
+        location: { origin: 'http://chat.test' },
         history: browserHistory,
       },
       setTimeout: (callback, delay) => {
@@ -206,8 +251,12 @@ function mountChat(t, server) {
       clearTimeout: (id) => timers.delete(id),
     },
   ).default
-  const auditView = server.renderAudit ? createAuditRenderer() : undefined
-  if (auditView) {
+  const view = server.renderAudit || server.renderWorkspace ? createAuditRenderer() : undefined
+  if (server.renderWorkspace) {
+    component.render = evaluate(workspaceTemplate, {
+      vue: { ...Vue, vModelText: {}, vShow: {} },
+    }).render
+  } else if (server.renderAudit) {
     const { default: History } = loadAuditModule('components/ChatHistoryMessages.vue', {
       '@/api/chatHistoryController': historyApi,
     })
@@ -223,9 +272,14 @@ function mountChat(t, server) {
   } else {
     component.render = () => null
   }
-  const renderer = auditView?.renderer ?? createRenderer({ createComment: () => ({}), insert() {}, remove() {} })
+  const renderer = view?.renderer ?? createRenderer({ createComment: () => ({}), insert() {}, remove() {} })
   const app = renderer.createApp(component)
-  const state = app.mount(auditView?.root ?? {}).$.setupState
+  if (server.renderWorkspace) {
+    for (const tag of ['RouterLink', 'a-dropdown', 'a-menu', 'a-menu-item', 'a-alert']) {
+      app.component(tag, passthrough(tag))
+    }
+  }
+  const state = app.mount(view?.root ?? {}).$.setupState
   let mounted = true
   const unmount = () => {
     if (mounted) app.unmount()
@@ -236,12 +290,19 @@ function mountChat(t, server) {
     route,
     user,
     browserHistory,
+    browser,
+    previewRequests,
     state,
     streams,
     requests,
-    auditView,
+    auditView: view,
     notices,
     unmount,
+    restoreFromBrowserCache() {
+      const event = new Event('pageshow')
+      Object.defineProperty(event, 'persisted', { value: true })
+      browser.dispatchEvent(event)
+    },
     pendingTimers: () => [...timers.values()].map(({ delay }) => delay),
     runTimers(onlyDelay) {
       for (const [id, { callback, delay }] of [...timers]) {
@@ -272,6 +333,7 @@ test('两个首发交接并发进入，使用稳定请求 ID 并回放同一任�
   b.state.userInput = '用户正在输入的草稿'
   await flush()
   const startUrls = [
+    '/app/workspace/status',
     '/app/chat/tasks/active',
     `/chatHistory/app/${appId}`,
     '/app/chat/tasks/active',
@@ -444,6 +506,390 @@ test('发布地址配置无效时提示并且不提交部署请求', async (t) =
   assert.equal(requests, 0)
   assert.equal(tab.state.deploying, false)
   assert.deepEqual(tab.notices, [{ type: 'error', text: '发布地址配置无效，请联系管理员' }])
+})
+
+test('预览侧栏在无产物时常驻，可独立收起且预览就绪不覆盖收起选择', async (t) => {
+  let available = false
+  const tab = mountChat(t, {
+    renderWorkspace: true,
+    active: () => null,
+    history: () => oldHistory,
+    previewExists: () => available,
+  })
+  const { byClass, findAll } = tab.auditView
+  const toggle = () => findAll((node) => node.props['aria-controls'] === 'workspace-preview')[0]
+  await flush()
+  assert.equal(byClass('preview-section').length, 1)
+  assert.match(treeText(byClass('preview-empty')[0]), /生成网页后会显示在这里/)
+  assert.equal(findAll((node) => node.tag === 'iframe').length, 0)
+  assert.equal(toggle().props['aria-expanded'], true)
+  assert.equal(findAll((node) => node.props['aria-label'] === '新窗口打开')[0].props.disabled, true)
+
+  toggle().props.onClick()
+  await flush()
+  assert.equal(byClass('preview-section').length, 0)
+  assert.equal(toggle().props['aria-label'], '展开预览')
+  available = true
+  tab.state.refreshPreview()
+  await flush()
+  const refreshed = new URL(tab.state.previewUrl)
+  assert.equal(refreshed.origin + refreshed.pathname, preview)
+  assert.equal(refreshed.searchParams.has('refresh'), true)
+  assert.equal(byClass('preview-section').length, 0)
+
+  toggle().props.onClick()
+  await flush()
+  assert.equal(byClass('preview-section').length, 1)
+  assert.equal(byClass('preview-empty').length, 0)
+  assert.equal(findAll((node) => node.tag === 'iframe')[0].props.src, tab.state.previewUrl)
+  assert.equal(findAll((node) => node.props['aria-label'] === '新窗口打开')[0].props.disabled, false)
+})
+
+test('未选择作品时也能展开和收起预览空状态', async (t) => {
+  const tab = mountChat(t, {
+    renderWorkspace: true,
+    routeId: '',
+    active: () => null,
+    history: () => [],
+  })
+  await flush()
+  const { byClass, findAll } = tab.auditView
+  assert.equal(byClass('preview-section').length, 1)
+  assert.match(treeText(byClass('preview-empty')[0]), /选择作品后查看预览/)
+  assert.equal(findAll((node) => node.props['aria-label'] === '刷新预览')[0].props.disabled, true)
+  tab.state.togglePreview()
+  await flush()
+  assert.equal(byClass('preview-section').length, 0)
+})
+
+test('对话隐藏内部版本状态，所有者部署仍以服务端状态为准', async (t) => {
+  let current = workspaceStatus({
+    hasUncommitted: true,
+    stashCount: 2,
+    deployable: false,
+    reasonCode: 'WORKSPACE_DIRTY',
+  })
+  const tab = mountChat(t, {
+    renderWorkspace: true,
+    active: () => null,
+    history: () => oldHistory,
+    workspace: () => current,
+    previewExists: () => false,
+    deploy: () => response('http://localhost/first'),
+  })
+  const { root, byClass, findAll } = tab.auditView
+  const assertInternalStatusHidden = () => {
+    assert.equal(byClass('workspace-version').length, 0)
+    assert.equal(findAll((node) => ['工作区状态', '刷新工作区状态'].includes(node.props['aria-label'])).length, 0)
+    assert.doesNotMatch(treeText(root), /当前版本|abc1234|已有版本|未提交|收存|尚无提交|初始化|工作区状态/)
+  }
+  const deployButton = () => byClass('deploy-control')[0]
+  const assertDeployHelp = async (hint) => {
+    const help = findAll((node) => node.props['aria-label'] === '查看部署说明')[0]
+    assert.ok(help, '首次部署与重新部署受限时均提供说明入口')
+    assert.equal(help.tag, 'button', '使用可通过键盘和触屏操作的原生按钮')
+    assert.notEqual(help.props.disabled, true)
+    await help.props.onClick()
+    await flush()
+    assert.match(tab.notices.at(-1).text, hint)
+    assert.doesNotMatch(tab.notices.at(-1).text, /Git|提交|收存|初始化|工作区/)
+  }
+  await flush()
+  assertInternalStatusHidden()
+  assert.equal(deployButton().props.disabled, true)
+  assert.match(deployButton().props.title, /网页有改动待验证.*对话/)
+  await assertDeployHelp(/网页有改动待验证.*对话/)
+  assert.equal(findAll((node) => node.props['aria-label'] === '刷新预览').length, 1)
+
+  current = workspaceStatus({ stashCount: 2 })
+  tab.restoreFromBrowserCache()
+  await flush()
+  assertInternalStatusHidden()
+  assert.equal(deployButton().props.disabled, false)
+  assert.equal(findAll((node) => node.props['aria-label'] === '查看部署说明').length, 0)
+  assert.equal(tab.state.previewUrl, '')
+  await deployButton().props.onClick()
+  await flush()
+  assert.equal(tab.state.deployUrl, 'https://publish.test/first')
+
+  for (const [repositoryState, reasonCode, hint] of [
+    ['uninitialized', 'WORKSPACE_UNINITIALIZED', /对话.*验证当前网页/],
+    ['ready', 'NO_COMMIT', /对话.*验证当前网页/],
+    ['unknown', 'WORKSPACE_UNKNOWN', /刷新页面后再试/],
+  ]) {
+    current = workspaceStatus({
+      repositoryState, headCommit: null, hasUncommitted: null, stashCount: null,
+      deployable: false, reasonCode,
+    })
+    tab.restoreFromBrowserCache()
+    await flush()
+    assertInternalStatusHidden()
+    assert.equal(tab.state.isChatBusy, false, '仍可在对话中请派蒙处理')
+    const redeploy = byClass('deploy-menu-action').find((button) => treeText(button).trim() === '重新部署')
+    assert.equal(redeploy.props.disabled, true)
+    assert.match(redeploy.props.title, hint)
+    await assertDeployHelp(hint)
+    assert.doesNotMatch(redeploy.props.title, /Git|提交|收存|初始化|工作区/)
+    assert.equal(findAll((node) => node.props.href === 'https://publish.test/first').length, 1)
+  }
+})
+
+test('真实 HTTP 409 刷新部署状态并保留发布链接，提示只使用面向用户的文案', async (t) => {
+  for (const [body, reasonCode, hint] of [
+    [{ reasonCode: 'BUILD_UNVERIFIED' }, 'BUILD_UNVERIFIED', /验证当前网页/],
+    [{ data: { reasonCode: 'MATERIAL_PENDING' } }, 'MATERIAL_PENDING', /图片素材.*对话/],
+    [{ message: '请先提交 Git 工作区' }, null, /刷新页面后再试/],
+  ]) {
+    let current = workspaceStatus()
+    const tab = mountChat(t, {
+      active: () => null,
+      history: () => oldHistory,
+      app: () => ({ deployKey: 'old' }),
+      workspace: () => current,
+      deploy: () => {
+        current = workspaceStatus({ deployable: false, reasonCode })
+        throw new AxiosError('Request failed with status code 409', 'ERR_BAD_REQUEST', undefined, undefined, {
+          status: 409, data: body,
+        })
+      },
+    })
+    await flush()
+    assert.equal(tab.state.canDeploy, true)
+    await tab.state.deployApp()
+    await flush()
+    assert.deepEqual(tab.notices.map(({ type }) => type), ['warning'])
+    assert.match(tab.notices[0].text, hint)
+    assert.doesNotMatch(tab.notices[0].text, /Git|提交|收存|初始化|工作区/)
+    assert.match(tab.state.deploymentReason, hint)
+    assert.equal(tab.state.deploying, false)
+    assert.equal(tab.state.canDeploy, false)
+    assert.equal(tab.state.deployUrl, 'https://publish.test/old')
+    assert.equal(tab.state.showDeployNotice, false)
+    assert.equal(tab.requests.filter(({ url }) => url === '/app/workspace/status').length, 2)
+  }
+})
+
+test('超过旧轮询预算后仍等待写入权释放，查询未知时保护草稿并自动恢复', async (t) => {
+  let current = workspaceStatus({ writerPending: true, deployable: false, reasonCode: 'WRITER_PENDING' })
+  let resolvePoll
+  let submissions = 0
+  const tab = mountChat(t, {
+    renderWorkspace: true,
+    routerState: { initialChat: { appId } },
+    active: () => null,
+    history: () => [],
+    workspace: () => current,
+    submit: () => {
+      submissions++
+      return { taskId: 'after-release' }
+    },
+    deploy: () => assert.fail('正在停止时不能部署'),
+  })
+  await flush()
+  assert.equal(tab.state.canStartInitial, true)
+  assert.equal(submissions, 0)
+  assert.equal(tab.state.isChatBusy, true)
+  assert.equal(tab.state.canDeploy, false)
+  assert.match(tab.state.deploymentReason, /正在停止/)
+  const { root, findAll } = tab.auditView
+  const sendButton = () => findAll((node) => node.props['aria-label'] === '发送消息')[0]
+  const stoppingNotice = () =>
+    findAll((node) => node.props.role === 'status' && treeText(node).includes('正在停止生成'))
+  assert.equal(stoppingNotice().length, 1)
+  assert.equal(sendButton().props.disabled, true)
+  tab.state.userInput = '保留草稿'
+  await tab.state.sendMessage()
+  await tab.state.startInitial()
+  await tab.state.deployApp()
+  assert.equal(tab.state.userInput, '保留草稿')
+  assert.equal(submissions, 0)
+
+  const statusReads = () => tab.requests.filter(({ url }) => url === '/app/workspace/status')
+  current = new Promise((resolve) => { resolvePoll = resolve })
+  tab.runTimers(2000)
+  tab.runTimers(2000)
+  assert.equal(statusReads().length, 2)
+  assert.deepEqual(tab.pendingTimers(), [])
+  current = workspaceStatus({ repositoryState: 'unknown', deployable: false })
+  resolvePoll(current)
+  await flush()
+  assert.equal(tab.state.workspaceStatus.repositoryState, 'unknown')
+  assert.equal(tab.state.isChatBusy, true, '未知状态不解除已经观测到的写入门槛')
+  for (let attempt = 1; attempt < 14; attempt++) {
+    tab.runTimers(tab.pendingTimers()[0])
+    await flush()
+  }
+  assert.equal(statusReads().length, 15)
+  assert.ok(statusReads().every(({ timeout }) => timeout === 5000))
+  assert.deepEqual(tab.pendingTimers(), [30000])
+  assert.equal(tab.state.canDeploy, false)
+  assert.equal(stoppingNotice().length, 1)
+
+  current = workspaceStatus()
+  tab.runTimers(30000)
+  await flush()
+  assert.equal(tab.state.isChatBusy, false)
+  assert.equal(tab.state.canDeploy, true)
+  assert.deepEqual(tab.pendingTimers(), [])
+  assert.equal(stoppingNotice().length, 0)
+  assert.doesNotMatch(treeText(root), /正在停止生成/)
+  assert.equal(sendButton().props.disabled, false)
+  await tab.state.sendMessage()
+  assert.equal(submissions, 1)
+})
+
+test('切换应用和卸载终止写入权轮询，旧应用的迟到结果不会覆盖新状态', async (t) => {
+  const nextApp = '1900000000000000062'
+  let resolveOld
+  let firstRead = true
+  const pending = workspaceStatus({ writerPending: true, deployable: false })
+  const tab = mountChat(t, {
+    active: () => null,
+    history: () => oldHistory,
+    workspace: ({ params }) => {
+      if (params.appId === nextApp || firstRead) {
+        firstRead = false
+        return pending
+      }
+      return new Promise((resolve) => { resolveOld = resolve })
+    },
+  })
+  await flush()
+  tab.runTimers(2000)
+  const oldRead = tab.requests.at(-1)
+  tab.route.params.id = nextApp
+  await flush()
+  assert.equal(oldRead.signal.aborted, true)
+  const newRead = tab.requests.find(
+    ({ url, params }) => url === '/app/workspace/status' && params?.appId === nextApp,
+  )
+  assert.equal(newRead.signal.aborted, false)
+  resolveOld(workspaceStatus())
+  await flush()
+  assert.equal(tab.state.writerPending, true)
+  assert.equal(tab.state.canDeploy, false)
+  assert.deepEqual(tab.pendingTimers(), [2000])
+  tab.unmount()
+  assert.equal(newRead.signal.aborted, true)
+  assert.deepEqual(tab.pendingTimers(), [])
+})
+
+test('取消重放只收尾一次，作废已在途的状态快照并轮询直到释放', async (t) => {
+  const taskId = 'task-with-stable-terminal'
+  let records = oldHistory
+  let resolveStale
+  let current = new Promise((resolve) => { resolveStale = resolve })
+  const tab = mountChat(t, {
+    active: () => active(taskId),
+    history: () => records,
+    workspace: () => current,
+  })
+  await flush()
+  const stream = tab.streams[0]
+  const historyReads = () => tab.requests.filter(({ url }) => url.startsWith('/chatHistory/app/')).length
+  const priorHistory = historyReads()
+  const priorProbes = tab.previewRequests.length
+  records = [{ ...row(3, 'ai', '已停止生成'), taskId }, ...records]
+  current = workspaceStatus({ writerPending: true, deployable: false, reasonCode: 'WRITER_PENDING' })
+  const payload = { taskId, eventId: 'durable-terminal', status: 'cancelled' }
+  stream.emit('cancelled', '10-1', payload)
+  stream.emit('cancelled', '999-1', payload)
+  assert.equal(tab.state.writerPending, true)
+  assert.equal(tab.requests.filter(({ url }) => url === '/app/workspace/status').length, 1)
+  resolveStale(workspaceStatus())
+  await flush()
+  assert.equal(tab.state.writerPending, true)
+  assert.equal(tab.state.canDeploy, false)
+  assert.equal(historyReads(), priorHistory + 1)
+  assert.equal(tab.previewRequests.length, priorProbes + 1)
+  assert.equal(tab.text().filter((text) => text === '已停止生成').length, 1)
+  current = workspaceStatus()
+  tab.runTimers(2000)
+  await flush()
+  assert.equal(tab.state.writerPending, false)
+  assert.equal(tab.state.isChatBusy, false)
+  assert.equal(tab.state.canDeploy, true)
+  assert.deepEqual(tab.pendingTimers(), [])
+})
+
+test('Vue 缺少预览产物时仍可刷新，浏览器恢复和已有预览刷新都重新探测', async (t) => {
+  let hasArtifact = false
+  let current = workspaceStatus({
+    hasActiveTask: true, writerPending: true, deployable: false, reasonCode: 'TASK_ACTIVE',
+  })
+  const tab = mountChat(t, {
+    active: () => active('vue-run'),
+    history: () => oldHistory,
+    app: () => ({ codeGenType: 'vue_project', deployKey: 'old-vue' }),
+    workspace: () => current,
+    previewExists: (url) => {
+      assert.match(url, /vue_project_\d+\/dist\/index\.html/)
+      return hasArtifact
+    },
+  })
+  await flush()
+  assert.equal(tab.state.isGenerating, true)
+  assert.equal(tab.state.writerStopping, false)
+  assert.match(tab.state.deploymentReason, /生成结束后可部署/)
+  assert.equal(tab.state.previewUrl, '')
+  assert.equal(tab.state.deployUrl, 'https://publish.test/old-vue')
+  hasArtifact = true
+  tab.state.refreshPreview()
+  await flush()
+  const firstPreview = tab.state.previewUrl
+  assert.match(firstPreview, /dist\/index\.html\?refresh=/)
+  tab.state.refreshPreview()
+  await flush()
+  assert.notEqual(tab.state.previewUrl, firstPreview)
+  assert.equal(tab.previewRequests.length, 3)
+
+  hasArtifact = false
+  tab.restoreFromBrowserCache()
+  await flush()
+  assert.equal(tab.state.previewUrl, '')
+  assert.equal(tab.state.deployUrl, 'https://publish.test/old-vue')
+  assert.equal(tab.previewRequests.length, 4)
+  assert.equal(tab.requests.filter(({ url }) => url === '/app/workspace/status').length, 2)
+
+  current = { ...current, reasonCode: 'WRITER_PENDING' }
+  tab.restoreFromBrowserCache()
+  await flush()
+  assert.equal(tab.state.isGenerating, true)
+  assert.equal(tab.state.writerStopping, true)
+  assert.match(tab.state.deploymentReason, /正在停止/)
+  assert.deepEqual(tab.pendingTimers(), [2000])
+})
+
+test('发送撞上后端写入门槛时保留草稿，自动确认释放后可再次发送', async (t) => {
+  let current = workspaceStatus()
+  const submissions = []
+  const tab = mountChat(t, {
+    active: () => null,
+    history: () => oldHistory,
+    workspace: () => current,
+    submit: (body) => {
+      submissions.push(body)
+      if (submissions.length > 1) return { taskId: 'followup' }
+      current = workspaceStatus({ writerPending: true, deployable: false, reasonCode: 'WRITER_PENDING' })
+      return { taskId: null, conflict: true, reused: false, code: 'WRITER_PENDING' }
+    },
+  })
+  await flush()
+  tab.state.userInput = '请继续修改'
+  await tab.state.sendMessage()
+  await flush()
+  assert.equal(tab.state.userInput, '请继续修改')
+  assert.equal(tab.state.confirmationRequired, false)
+  assert.equal(tab.state.isChatBusy, true)
+  await tab.state.sendMessage()
+  assert.equal(submissions.length, 1)
+  current = workspaceStatus()
+  tab.runTimers(2000)
+  await flush()
+  await tab.state.sendMessage()
+  assert.deepEqual(submissions, [submissions[0], submissions[0]])
+  assert.equal(tab.state.userInput, '')
+  assert.equal(tab.streams.length, 1)
 })
 
 test('并发撞车原样保留输入，重连事件去重，失败时保留旧预览和失败原因', async (t) => {
@@ -679,7 +1125,12 @@ test('访客跳过私有请求，普通用户不能读取他人作品；管理�
   assert.equal(admin.state.isOwner, false)
   assert.equal(admin.state.messages[0].allowImageRequests, false)
   assert.equal(admin.state.previewUrl, preview)
-  assert.deepEqual(admin.requests.map(({ url }) => url), ['/chatHistory/app/' + appId])
+  assert.deepEqual(admin.requests.map(({ url }) => url), [
+    '/app/workspace/status',
+    '/chatHistory/app/' + appId,
+  ])
+  assert.equal(admin.state.workspaceStatus.headCommit.shortHash, 'abc1234')
+  assert.equal(admin.state.canDeploy, false)
 })
 
 test('跨源预览须确认编辑已开启，退出或导航后忽略迟到的点选消息', () => {
@@ -1289,6 +1740,7 @@ test('取消受理后 SSE 仍在线时只主动核对一次，并处理快照和
   let records = oldHistory
   let cancelCalls = 0
   const tab = mountChat(t, {
+    renderWorkspace: true,
     active: () => snapshot,
     history: () => records,
     cancel: () => {
@@ -1298,6 +1750,9 @@ test('取消受理后 SSE 仍在线时只主动核对一次，并处理快照和
   })
   await flush()
   assert.equal(tab.state.stopLabel, '停止生成')
+  const { findAll } = tab.auditView
+  const stoppingNotice = () =>
+    findAll((node) => node.props.role === 'status' && treeText(node).includes('正在停止生成'))
   for (const { nextSnapshot, nextRecords, expected } of [
     { nextSnapshot: snapshot, nextRecords: oldHistory, expected: '生成仍在运行，可以重试停止' },
     {
@@ -1317,12 +1772,14 @@ test('取消受理后 SSE 仍在线时只主动核对一次，并处理快照和
     await tab.state.stopGeneration()
     await first
     assert.equal(tab.state.stopLabel, '正在停止生成')
+    assert.equal(stoppingNotice().length, 1)
     assert.equal(tab.streams[0].readyState, 1)
     assert.deepEqual(tab.pendingTimers(), [5000])
     const requestCount = tab.requests.length
     tab.runTimers(5000)
     await flush()
     assert.equal(tab.state.stopLabel, '停止生成')
+    assert.equal(stoppingNotice().length, 0)
     assert.deepEqual(tab.notices.at(-1), { text: expected, type: 'warning' })
     const newRequests = tab.requests.slice(requestCount)
     assert.equal(newRequests.filter(({ url }) => url.endsWith('/active')).length, 1)

@@ -1,7 +1,7 @@
 import asyncio
 import json
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import aclosing
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
@@ -23,6 +23,7 @@ from app.agent.process_audit import (
 )
 from app.agent.responses import FunctionCall, ResponsesError, ResponsesModel, ResponsesTurn
 from app.agent.run_registry import RunHandle
+from app.agent.workspace_callbacks import WorkspaceCallbacks
 from app.agent.session_context import (
     HISTORY_PROMPT, SessionCompactor, context_item, history_blocks, history_item, history_message, user_text,
 )
@@ -35,6 +36,7 @@ from app.history import HistoryService
 from app.process_record import MAX_PROCESS_REPLY, MAX_STEP_SUMMARY, has_process_detail
 from app.routing.type_router import CodeGenType
 from app.tools.dispatcher import AsyncTools, ToolDispatcher
+from app.tools.git_workspace_tools import GIT_PROMPT, GitWorkspaceTools
 from app.tools.image_publisher import ImageAttachmentClient, ImageCallbackError, ImageExecution
 from app.tools.sensitive_urls import SensitiveStream, SensitiveURLs
 from app.tools.static_validator import validate_public_assets, validate_static
@@ -62,6 +64,19 @@ TOOL_LABELS = {
     "fetchWebPage": "读取网页",
     "searchImages": "搜索配图",
     "publishImage": "预留用户图片素材",
+    "gitInit": "初始化本地仓库",
+    "gitStatus": "查看工作区状态",
+    "gitDiff": "查看版本差异",
+    "gitLog": "查看提交记录",
+    "gitStage": "暂存选定文件",
+    "gitUnstage": "取消暂存",
+    "gitInitialSnapshot": "保存初始版本",
+    "gitCommit": "验证并提交",
+    "gitStash": "收存选定改动",
+    "gitRestoreStash": "恢复收存",
+    "gitDropStash": "删除收存",
+    "gitRollback": "恢复旧版内容",
+    "gitDiscard": "放弃选定改动",
 }
 IMAGE_PROMPT = (
     "用户图片通过当轮图片输入提供。引用同一应用中的本轮或历史用户图片时，先用图片 ID 调用 publishImage。"
@@ -85,6 +100,7 @@ class GenerationRun:
     execution_token: SecretStr | None = field(default=None, repr=False)
     memory: MemoryContext | None = None
     input_message: str | None = field(default=None, repr=False)
+    direct: bool = False
 
 
 @dataclass(frozen=True)
@@ -239,6 +255,7 @@ class GenerationRunner:
         max_process_items: int = DEFAULT_MAX_PROCESS_ITEMS,
         private_image_bucket: str | None = None,
         image_client: ImageAttachmentClient | None = None,
+        workspace_callbacks: WorkspaceCallbacks | None = None,
     ):
         self.model = model
         self.workspace_root = workspace_root
@@ -248,6 +265,7 @@ class GenerationRunner:
         self.max_process_items = max_process_items
         self.private_image_bucket = private_image_bucket
         self.image_client = image_client
+        self.workspace_callbacks = workspace_callbacks
 
     def _request_budget(self, schemas: list[dict] | None, image_tokens: int) -> RequestBudget:
         return RequestBudget(
@@ -256,6 +274,7 @@ class GenerationRunner:
 
     async def _context(
         self, run: GenerationRun, history: HistoryService, schemas: list[dict], urls: SensitiveURLs,
+        git_state: dict | None = None,
     ) -> _Conversation:
         system = (
             f"{SYSTEM_PROMPTS[run.mode]}\n直接输出正文或调用工具，不在正文或文件中输出推理标记。\n{SOURCE_PROMPT}"
@@ -270,6 +289,15 @@ class GenerationRunner:
                 region: urls.redact(getattr(run.memory, region).text)
                 for region in ("app", "userPreference", "userPortrait")
             }))
+        if git_state is not None:
+            items[0]["content"] += "\n" + GIT_PROMPT
+            if run.mode == "vue_project":
+                items[0]["content"] += "Vue 的源码挂载只读。构建脚本只能向依赖目录和 dist 写入文件。"
+            state = {
+                key: {"前10项": value[:10], "总数": len(value)} if isinstance(value, list) else value
+                for key, value in git_state.items()
+            }
+            items.append(context_item("localGitState", urls.redact_json(state)))
         images = run.attachments or []
         current = {"role": "user", "content": user_text(run.user_message.message, images)}
         execution = (
@@ -327,7 +355,7 @@ class GenerationRunner:
         output: asyncio.Queue[GenerationEvent | None] = asyncio.Queue(maxsize=1)
 
         async def produce() -> None:
-            async with aclosing(self._events(run, history, progress, urls)) as events:
+            async with aclosing(self._events(run, history, progress, urls, output.put)) as events:
                 async for event in events:
                     await output.put(event)
 
@@ -354,6 +382,7 @@ class GenerationRunner:
 
     async def _events(
         self, run: GenerationRun, history: HistoryService, progress: _Progress, urls: SensitiveURLs,
+        emit: Callable[[GenerationEvent], Awaitable[None]],
     ) -> AsyncIterator[GenerationEvent]:
         updates = None
         if run.memory is not None and run.memory.mode == "enabled":
@@ -365,19 +394,31 @@ class GenerationRunner:
             return
 
         try:
-            workspace = generation_workspace(self.workspace_root, run.mode, run.app_id, run.task_id)
-            scan_workspace(workspace)
+            workspace = generation_workspace(self.workspace_root, run.mode, run.app_id, run.task_id, direct=run.direct)
+            if not run.direct:
+                scan_workspace(workspace)
             execution = (
                 ImageExecution(run.app_id, run.task_id, run.execution_token) if run.execution_token is not None else None
             )
+            git = None
+            git_state = None
+            if run.direct:
+                if self.workspace_callbacks is None or execution is None:
+                    raise WorkspaceError("应用工作目录缺少任务执行授权")
+                git = GitWorkspaceTools(
+                    workspace, vue=run.mode == "vue_project", urls=urls, user_message=run.user_message.message,
+                    callbacks=self.workspace_callbacks, execution=execution,
+                    validate=self._direct_validation(run, workspace, progress, urls, emit),
+                )
+                git_state = await git.begin()
             dispatcher = ToolDispatcher(
-                WorkspaceTools(workspace, run.mode, sensitive_urls=urls), self.external_tools, urls,
-                self.image_client, execution, allow_chat_only=run.memory is not None,
+                WorkspaceTools(workspace, run.mode, sensitive_urls=urls, direct=run.direct), self.external_tools, urls,
+                self.image_client, execution, allow_chat_only=run.memory is not None or run.direct, git=git,
             )
             schemas = dispatcher.schemas()
             if updates is not None:
                 schemas.extend(MEMORY_TOOL_SCHEMAS)
-            conversation = await self._context(run, history, schemas, urls)
+            conversation = await self._context(run, history, schemas, urls, git_state)
             async with aclosing(self._generate(dispatcher, conversation, progress, run.task_id, schemas, updates)) as events:
                 async for event in events:
                     # 正文及步骤已分别在完整边界脱敏。
@@ -444,7 +485,7 @@ class GenerationRunner:
         files = dispatcher.workspace
         workspace = files.workspace
         vue = files.mode == "vue_project"
-        builder = NpmBuilder(sensitive_urls=urls, task_id=task_id) if vue else None
+        builder = NpmBuilder(sensitive_urls=urls, task_id=task_id) if vue and dispatcher.git is None else None
         max_checks = MAX_BUILDS if vue else MAX_STATIC_CHECKS
         had_files = any(workspace.iterdir())
 
@@ -457,11 +498,19 @@ class GenerationRunner:
                     else:
                         yield event
 
-            if dispatcher.requested_chat_only and not dispatcher.started_site_work:
+            if (dispatcher.requested_chat_only or dispatcher.git is not None) and not dispatcher.started_site_work:
                 progress.chat_only = True
                 break
 
-            if builder is not None:
+            if dispatcher.git is not None:
+                if await dispatcher.git.verified():
+                    break
+                if reply := progress.reply(fallback or ""):
+                    yield reply
+                if attempt == max_checks:
+                    raise _GenerationFailure("BUILD_FAILED", "当前版本未完成校验，请继续修复并验证提交")
+                repair = "请用 gitStatus 核对工作区，按路径暂存本次完成的源码，并用 gitCommit 验证。"
+            elif builder is not None:
                 async with aclosing(self._build(builder, workspace, attempt, progress, urls)) as events:
                     async for event in events:
                         yield event
@@ -504,7 +553,9 @@ class GenerationRunner:
             yield GenerationEvent("delta", {"text": fallback})
             return
 
-        unchanged = not progress.chat_only and not vue and files.file_mutation_count == 0
+        unchanged = (
+            dispatcher.git is None and not progress.chat_only and not vue and files.file_mutation_count == 0
+        )
         if unchanged:
             items.append({"role": "user", "content": "你没有改动文件。请在总结中说明为何现有页面无需修改。"})
         if fallback is None:
@@ -637,8 +688,36 @@ class GenerationRunner:
                 yield _ToolLoopEnd(None)
                 return
 
+    def _direct_validation(
+        self, run: GenerationRun, workspace: Path, progress: _Progress, urls: SensitiveURLs,
+        emit: Callable[[GenerationEvent], Awaitable[None]],
+    ) -> Callable[[str], Awaitable[None]]:
+        builder = NpmBuilder(sensitive_urls=urls, task_id=run.task_id) if run.mode == "vue_project" else None
+        attempts = 0
+
+        async def validate(source_digest: str) -> None:
+            nonlocal attempts
+            if attempts >= (MAX_BUILDS if builder is not None else MAX_STATIC_CHECKS):
+                raise WorkspaceError("已达到本轮验证次数上限")
+            attempts += 1
+            if builder is None:
+                validate_static(workspace, run.mode, sensitive_urls=urls, source=True)
+                return
+            async with aclosing(self._build(
+                builder, workspace, attempts, progress, urls, source_digest=source_digest,
+            )) as events:
+                async for event in events:
+                    await emit(event)
+            result = progress.build_result
+            assert result is not None
+            if not result["success"]:
+                raise WorkspaceError(f"Vue 校验失败（{result['step']}）：{result['log']}")
+
+        return validate
+
     async def _build(
         self, builder: NpmBuilder, workspace: Path, attempt: int, progress: _Progress, urls: SensitiveURLs,
+        *, source_digest: str | None = None,
     ) -> AsyncIterator[GenerationEvent]:
         item_id = f"bld-{attempt}"
         phase = "building" if attempt == 1 else "repairing"
@@ -653,10 +732,14 @@ class GenerationRunner:
         yield GenerationEvent("build_status", {**data, **running, "message": message})
         audit = BuildAuditLog(urls)
         try:
-            validate_public_assets(workspace, sensitive_urls=urls, excluded_directories=frozenset({"node_modules", ".git"}))
-            result = await builder.build(workspace, audit_log=audit)
+            if source_digest is None:
+                validate_public_assets(workspace, sensitive_urls=urls, excluded_directories=frozenset({"node_modules", ".git"}))
+                result = await builder.build(workspace, audit_log=audit)
+            else:
+                validate_public_assets(workspace, sensitive_urls=urls, source=True, vue=True)
+                result = await builder.build(workspace, audit_log=audit, source_digest=source_digest)
             if result.success:
-                validate_public_assets(workspace / "dist", sensitive_urls=urls)
+                validate_public_assets(workspace / "dist", sensitive_urls=urls, artifact=source_digest is not None)
         except WorkspaceError as exc:
             audit.exception(exc, stage="workspace")
             result = BuildResult(False, "workspace", str(exc))

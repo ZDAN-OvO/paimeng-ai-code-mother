@@ -37,10 +37,16 @@ def pending_in_postgres(dsn: str) -> dict:
                     FROM generation_task
                     WHERE status IN ('RUNNING', 'COMMITTING')
                        OR cleaned_at IS NULL OR NOT result_committed
+                       OR (workspace_mode = 'direct' AND writer_pending)
                     ORDER BY created_at LIMIT 20
                 ),
                 'history_deletion', ARRAY(
                     SELECT app_id::text FROM generation_history_deletion ORDER BY app_id LIMIT 20
+                ),
+                'publication', ARRAY(
+                    SELECT app_id::text FROM workspace_publication
+                    WHERE finished_at IS NULL
+                    ORDER BY app_id LIMIT 20
                 )
             )
             """).fetchone()[0]
@@ -55,6 +61,10 @@ def await_seal(client, key: str, call, epoch: str, timeout: float, interval: flo
         if state.get("epoch") != epoch or state.get("mode") not in {"closed", "sealed"}:
             raise ValueError("Redis 屏障没有停写，或停写批次已改变")
         if state["mode"] == "sealed":
+            pending = pending_in_postgres(dsn)
+            if any(pending.values()):
+                show({"result": "sealed_with_pending_work", "epoch": epoch, "postgres_pending": pending})
+                return 1
             show({
                 "result": "java_drained",
                 "epoch": epoch,

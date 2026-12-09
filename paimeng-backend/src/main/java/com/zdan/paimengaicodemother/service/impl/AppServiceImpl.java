@@ -2,8 +2,6 @@ package com.zdan.paimengaicodemother.service.impl;
 
 import cn.hutool.core.bean.BeanUtil;
 import cn.hutool.core.collection.CollUtil;
-import cn.hutool.core.io.FileUtil;
-import cn.hutool.core.util.RandomUtil;
 import cn.hutool.core.util.StrUtil;
 import com.mybatisflex.core.query.QueryColumn;
 import com.mybatisflex.core.query.QueryWrapper;
@@ -11,7 +9,6 @@ import com.mybatisflex.spring.service.impl.ServiceImpl;
 import com.zdan.paimengaicodemother.agent.PythonAgentClient;
 import com.zdan.paimengaicodemother.agent.PythonAgentClient.AgentException;
 import com.zdan.paimengaicodemother.config.DeployProperties;
-import com.zdan.paimengaicodemother.config.WorkspaceProperties;
 import com.zdan.paimengaicodemother.cutover.WriteBarrier;
 import com.zdan.paimengaicodemother.cutover.WriteBarrier.Ticket;
 import com.zdan.paimengaicodemother.exception.BusinessException;
@@ -30,18 +27,14 @@ import com.zdan.paimengaicodemother.service.ChatImageService;
 import com.zdan.paimengaicodemother.service.ScreenshotService;
 import com.zdan.paimengaicodemother.service.UserService;
 import com.zdan.paimengaicodemother.task.GenerationTaskCoordinator;
-import com.zdan.paimengaicodemother.task.GenerationTaskStore;
-import com.zdan.paimengaicodemother.task.WorkspaceStagingManager;
+import com.zdan.paimengaicodemother.task.WorkspaceConflict;
+import com.zdan.paimengaicodemother.task.WorkspacePublicationService;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 
-import java.io.File;
-import java.io.IOException;
-import java.nio.file.Path;
 import java.io.Serializable;
-import java.time.LocalDateTime;
 import java.util.*;
 import java.util.stream.Collectors;
 
@@ -65,8 +58,7 @@ public class AppServiceImpl extends ServiceImpl<AppMapper, App> implements AppSe
     private final ScreenshotService screenshotService;
     private final PythonAgentClient agent;
     private final GenerationTaskCoordinator tasks;
-    private final GenerationTaskStore taskStore;
-    private final WorkspaceProperties workspaceProperties;
+    private final WorkspacePublicationService publications;
     private final DeployProperties deployProperties;
     private final WriteBarrier writeBarrier;
     private final TransactionTemplate transactions;
@@ -75,8 +67,7 @@ public class AppServiceImpl extends ServiceImpl<AppMapper, App> implements AppSe
                           ScreenshotService screenshotService,
                           PythonAgentClient agent,
                           GenerationTaskCoordinator tasks,
-                          GenerationTaskStore taskStore,
-                          WorkspaceProperties workspaceProperties,
+                          WorkspacePublicationService publications,
                           DeployProperties deployProperties,
                           WriteBarrier writeBarrier,
                           PlatformTransactionManager transactionManager) {
@@ -84,8 +75,7 @@ public class AppServiceImpl extends ServiceImpl<AppMapper, App> implements AppSe
         this.screenshotService = screenshotService;
         this.agent = agent;
         this.tasks = tasks;
-        this.taskStore = taskStore;
-        this.workspaceProperties = workspaceProperties;
+        this.publications = publications;
         this.deployProperties = deployProperties;
         this.writeBarrier = writeBarrier;
         this.transactions = new TransactionTemplate(transactionManager);
@@ -148,12 +138,17 @@ public class AppServiceImpl extends ServiceImpl<AppMapper, App> implements AppSe
 
     @Override
     public String deployApp(Long appId, User loginUser, String apiHost) {
+        validateParam(appId, loginUser);
         ThrowUtils.throwIf(deployProperties.isOnHost(apiHost), ErrorCode.OPERATION_ERROR,
                 "发布站点必须与平台 API 使用不同主机");
         try (var ticket = writeBarrier.begin("app.publish:" + appId)) {
             try {
-                return deployApp(appId, loginUser, ticket);
-            } catch (BusinessException error) {
+                String key = publications.publish(appId, loginUser);
+                String url = deployProperties.getDeployUrl(key);
+                // 发布登记仍在，暂停准入也允许登记已受理发布的截图回写。
+                startScreenshot(appId, url, ticket.child("app.screenshot:" + appId));
+                return url;
+            } catch (BusinessException | WorkspaceConflict error) {
                 throw error;
             } catch (RuntimeException | Error error) {
                 ticket.fail(error);
@@ -162,58 +157,10 @@ public class AppServiceImpl extends ServiceImpl<AppMapper, App> implements AppSe
         }
     }
 
-    private String deployApp(Long appId, User loginUser, Ticket ticket) {
-        // 参数校验
+    @Override
+    public WorkspacePublicationService.Status workspaceStatus(Long appId, User loginUser) {
         validateParam(appId, loginUser);
-        // 身份校验
-        App app = Optional.ofNullable(this.getById(appId))
-                .orElseThrow(() -> new BusinessException(ErrorCode.PARAMS_ERROR, "应用不存在"));
-        if (!app.getUserId().equals(loginUser.getId())) {
-            throw new BusinessException(ErrorCode.PARAMS_ERROR, "无权限生成代码");
-        }
-        // 检查是否已有 deployKey
-        String deployKey = app.getDeployKey();
-        // 如果没有则生成部署 6 位 deployKey
-        if (StrUtil.isBlank(deployKey)) {
-            // 如果 deployKey 和其他用户的冲突，deployKey 有唯一键，插入数据库直接失败，这里不用校验是否重复了（实际重复概率约等于不可能）
-            deployKey = RandomUtil.randomString(6);
-        }
-        // 获取应用生成类型，获取代码生成路径（应用访问路径）
-        String codeGenType = app.getCodeGenType();
-        String sourceDirName = StrUtil.format("{}_{}", codeGenType, appId);
-        Path project = workspaceProperties.getCodeOutputRootDir().resolve(sourceDirName);
-        String deployDirPath = workspaceProperties.getCodeDeployRootDir().resolve(deployKey).toString();
-        taskStore.readDeliveredWorkspace(appId, () -> {
-            Path source;
-            try {
-                source = WorkspaceStagingManager.deploymentSource(project, codeGenType);
-            } catch (IOException error) {
-                log.warn("应用缺少可部署的产物，appId={}", appId, error);
-                throw new BusinessException(ErrorCode.PARAMS_ERROR, "应用缺少可部署的产物或复制失败");
-            }
-            try {
-                FileUtil.copyContent(source.toFile(), new File(deployDirPath), true);
-            } catch (RuntimeException error) {
-                ticket.fail(error);
-                throw new BusinessException(ErrorCode.PARAMS_ERROR, "应用缺少可部署的产物或复制失败");
-            }
-            return null;
-        });
-        try {
-            App deployment = new App();
-            deployment.setId(appId);
-            deployment.setDeployKey(deployKey);
-            deployment.setDeployedTime(LocalDateTime.now());
-            boolean updateRes = this.updateById(deployment);
-            ThrowUtils.throwIf(!updateRes, ErrorCode.OPERATION_ERROR, "更新应用部署信息失败");
-            String appDeployUrl = deployProperties.getDeployUrl(deployKey);
-            // 发布登记仍在，暂停准入也允许先登记已受理发布的截图回写。
-            startScreenshot(appId, appDeployUrl, ticket.child("app.screenshot:" + appId));
-            return appDeployUrl;
-        } catch (RuntimeException | Error error) {
-            ticket.fail(error);
-            throw error;
-        }
+        return publications.status(appId, loginUser);
     }
 
     @Override

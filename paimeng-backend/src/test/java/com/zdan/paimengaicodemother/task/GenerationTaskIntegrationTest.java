@@ -115,6 +115,8 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
+import static org.hamcrest.Matchers.containsString;
 import static com.zdan.paimengaicodemother.task.ProcessDetailBudgetTest.audit;
 import static com.zdan.paimengaicodemother.task.ProcessDetailBudgetTest.build;
 
@@ -271,6 +273,190 @@ class GenerationTaskIntegrationTest {
                 crashAt(CrashPoint.AFTER_HISTORY);
             }
         };
+    }
+
+    @Test
+    void directWriterSurvivesTerminalAndRedisExpiryUntilPythonConfirmsExit() throws Exception {
+        var files = new WorkspaceFiles(new com.zdan.paimengaicodemother.config.ChatImageProperties("", 900));
+        var runner = new GenerationTaskCoordinator(store, events, manager, mock(GenerationRateLimitService.class),
+                agent, mapper, writeBarrier, cos, files);
+        coordinators.add(runner);
+        var observed = new AtomicReference<JsonNode>();
+        cancelScript.set(() -> "pending");
+        runScript.set((exchange, body) -> {
+            observed.set(body);
+            Files.writeString(manager.directPaths(app, "html").current().resolve("index.html"), NEW);
+            startEvents(exchange);
+            send(exchange, "failed", Map.of("code", "GENERATION_FAILED", "message", "模型调用中断"));
+        });
+        UUID id = runner.submit(app, "固定目录", "direct-pending", user).taskId();
+        await().atMost(WAIT).until(() -> store.terminalDelivered(id));
+        assertThat(observed.get().path("workspaceMode").asText()).isEqualTo("direct");
+        assertThat(store.byId(id).writerPending()).isTrue();
+        assertThat(store.byId(id).paths().staging()).isNull();
+        assertThat(store.byId(id).paths().backup()).isNull();
+        assertThat(store.byId(id).paths().current().resolve("index.html")).hasContent(NEW);
+        assertThat(workspace.getCodeStagingRootDir()).doesNotExist();
+        assertThat(mapper.readTree(store.byId(id).commitPayload()).path("eventId").asText()).isEqualTo(id.toString());
+        assertThat(runner.submit(app, "", "direct-pending", user).reused()).isTrue();
+        assertThat(runner.submit(app, "继续", "direct-next", user).code()).isEqualTo("WRITER_PENDING");
+        assertThatThrownBy(() -> runner.authorizeExecution(app, id, observed.get().path("executionToken").asText()))
+                .isInstanceOf(BusinessException.class);
+        assertThatThrownBy(() -> runner.deleteApp(app)).isInstanceOf(BusinessException.class);
+        redis.delete(redis.keys(prefix + "stream:" + id + "*"));
+
+        var restarted = new GenerationTaskCoordinator(store, events, manager, mock(GenerationRateLimitService.class),
+                agent, mapper, writeBarrier, cos, files);
+        coordinators.add(restarted);
+        restarted.runOrRecover(id, app);
+        assertThat(events.available(id)).isFalse();
+        assertThat(store.pending()).contains(new GenerationTaskStore.RecoveryTask(id, app));
+        assertThat(store.byId(id).writerPending()).isTrue();
+        cancelScript.set(() -> "stopped");
+        restarted.runOrRecover(id, app);
+        assertThat(store.byId(id).writerPending()).isFalse();
+        assertThat(store.pending()).doesNotContain(new GenerationTaskStore.RecoveryTask(id, app));
+        assertThat(events.available(id)).isFalse();
+        assertThat(runs.get()).isEqualTo(1);
+    }
+
+    @Test
+    void directCancellationRetriesOnePersistedEventAndKeepsTheWorkspaceUntilWriterExit() throws Exception {
+        UUID id = UUID.randomUUID();
+        var paths = manager.directPaths(app, "html");
+        var task = GenerationTask.direct(id, app, user, "direct-cancel", "html", "停止生成", paths);
+        var lease = events.acquire(app, id);
+        assertThat(lease).isNotNull();
+        store.ownDelivery(app, session -> {
+            session.create(task, List.of(), () -> { }, Mode.LEGACY);
+            session.startDirectWriter(id, lease.token());
+            assertThat(session.requestCancel(id)).isTrue();
+        });
+        Files.createDirectories(paths.current());
+        Files.writeString(paths.current().resolve("index.html"), NEW);
+        cancelScript.set(() -> "pending");
+        crash.set(CrashPoint.AFTER_CANCEL_EVENT);
+
+        var beforeRestart = coordinator(mock(GenerationRateLimitService.class));
+        assertThatThrownBy(() -> beforeRestart.runOrRecover(id, app)).isSameAs(CRASH);
+        beforeRestart.shutdown();
+        var interrupted = store.byId(id);
+        assertThat(interrupted.status()).isEqualTo(GenerationTask.Status.CANCELLED);
+        assertThat(interrupted.writerPending()).isTrue();
+        assertThat(store.terminalDelivered(id)).isFalse();
+        String originalCursor = events.terminalId(id);
+        assertThat(originalCursor).isNotNull();
+        assertThat(mapper.readTree(interrupted.commitPayload()).path("eventId").asText()).isEqualTo(id.toString());
+        assertThat(jdbc.queryForObject("SELECT event_id FROM generation_terminal_event WHERE task_id = ?",
+                UUID.class, id)).isEqualTo(id);
+
+        var restarted = coordinator(mock(GenerationRateLimitService.class));
+        restarted.runOrRecover(id, app);
+        assertThat(store.terminalDelivered(id)).isTrue();
+        assertThat(events.terminalId(id)).isEqualTo(originalCursor);
+        assertThat(events.read(id, "0-0")).filteredOn(event -> "cancelled".equals(event.getValue().get("event")))
+                .hasSize(1);
+        assertThat(restarted.submit(app, "继续", "while-stopping", user).code()).isEqualTo("WRITER_PENDING");
+        assertThat(cleaned(id)).isFalse();
+
+        cancelScript.set(() -> "stopped");
+        restarted.runOrRecover(id, app);
+        assertThat(store.byId(id).writerPending()).isFalse();
+        assertThat(cleaned(id)).isTrue();
+        assertThat(paths.current().resolve("index.html")).hasContent(NEW);
+        assertThat(workspace.getCodeStagingRootDir()).doesNotExist();
+        assertThat(committed).hasSize(1);
+        assertThat(runs.get()).isZero();
+    }
+
+    @Test
+    void directChatOnlySucceedsWithLegacyMemoryAndAnUnchangedWorkspace() throws Exception {
+        var engine = new GenerationTaskCoordinator(store, events, manager, mock(GenerationRateLimitService.class),
+                agent, mapper, writeBarrier, cos,
+                new WorkspaceFiles(new com.zdan.paimengaicodemother.config.ChatImageProperties("", 900)));
+        coordinators.add(engine);
+        runScript.set((exchange, request) -> {
+            assertThat(request.has("memory")).isFalse();
+            startEvents(exchange);
+            send(exchange, "completed", Map.of("content", BODY, "chatOnly", true));
+        });
+        UUID id = engine.submit(app, "解释版本", "direct-chat-only", user).taskId();
+        await().atMost(WAIT).until(() -> store.terminalDelivered(id));
+        assertThat(store.byId(id).status()).isEqualTo(GenerationTask.Status.SUCCEEDED);
+        assertThat(store.byId(id).chatOnly()).isTrue();
+        assertThat(workspace.getCodeStagingRootDir()).doesNotExist();
+    }
+
+    @Test
+    void directValidationRejectsOldBuildAndPublishesOnlyReauthorizedReferencedImages() throws Exception {
+        long imageId = user + 10;
+        String privateKey = insertImage(imageId, app);
+        String publicKey = privateKey.replace("chat-attachments/", "public-assets/");
+        String url = "https://public.example.invalid/" + publicKey;
+        when(cos.publicUrl(publicKey)).thenReturn(url);
+        var engine = new GenerationTaskCoordinator(store, events, manager, mock(GenerationRateLimitService.class),
+                agent, mapper, writeBarrier, cos,
+                new WorkspaceFiles(new com.zdan.paimengaicodemother.config.ChatImageProperties("", 900)));
+        coordinators.add(engine);
+        Path project = manager.directPaths(app, "html").current();
+        runScript.set((exchange, body) -> {
+            UUID id = UUID.fromString(body.path("taskId").asText());
+            String token = body.path("executionToken").asText();
+            assertThat(engine.reserveImage(app, id, imageId, token)).isEqualTo(url);
+            Files.writeString(project.resolve("index.html"), "<img src=\"" + url + "\">");
+            startEvents(exchange);
+            send(exchange, "failed", Map.of("code", "GENERATION_FAILED", "message", "模型调用中断"));
+        });
+        UUID failedId = engine.submit(app, "使用图片", "direct-image-failed", user).taskId();
+        await().atMost(WAIT).until(() -> cleaned(failedId));
+        var failed = store.byId(failedId);
+        assertThat(failed.status()).isEqualTo(GenerationTask.Status.FAILED);
+        assertThat(failed.imageAssetReservations()).extracting(ImageAssetReservation::publicUrl).containsExactly(url);
+        assertThat(published(imageId)).isFalse();
+        assertThat(project.resolve("index.html")).hasContent("<img src=\"" + url + "\">");
+
+        var internal = MockMvcBuilders.standaloneSetup(new InternalChatImageController(engine,
+                new AgentServiceProperties(URI.create("http://localhost"), "test-token"))).build();
+        var callbackFailure = new AtomicReference<Throwable>();
+        runScript.set((exchange, body) -> {
+            UUID id = UUID.fromString(body.path("taskId").asText());
+            String token = body.path("executionToken").asText();
+            String endpoint = "/internal/v1/apps/" + app + "/tasks/" + id + "/workspace/";
+            try {
+                var authorized = Map.of("executionToken", token);
+                internal.perform(post(endpoint + "assets/preflight").contentType(MediaType.APPLICATION_JSON)
+                                .content(mapper.writeValueAsString(authorized)))
+                        .andExpect(status().isUnauthorized());
+                internal.perform(post(endpoint + "assets/preflight").contentType(MediaType.APPLICATION_JSON)
+                                .header("X-Internal-Token", "test-token").content(mapper.writeValueAsString(authorized)))
+                        .andExpect(status().isConflict()).andExpect(jsonPath("$.message").value(containsString("重新预留")));
+                assertThat(engine.reserveImage(app, id, imageId, token)).isEqualTo(url);
+                engine.startValidation(app, id, token, "old");
+                engine.preflightAssets(app, id, token);
+                String tree = WorkspaceGitFixture.commit(project, "已确认素材");
+                engine.startValidation(app, id, token, "new");
+                assertThatThrownBy(() -> engine.completeValidation(app, id, token, "old", tree, null))
+                        .isInstanceOf(WorkspaceConflict.class);
+                assertThatThrownBy(() -> engine.startValidation(app, id, token, "old")).isInstanceOf(WorkspaceConflict.class);
+                engine.completeValidation(app, id, token, "new", tree, null);
+                engine.completeValidation(app, id, token, "new", tree, null);
+                // 验证完成后恢复了同一文件的草稿，结算仍以已验证版本读取素材。
+                Files.writeString(project.resolve("index.html"), "<p>尚未完成的改动</p>");
+            } catch (Throwable error) {
+                callbackFailure.set(error);
+                throw new IOException(error);
+            }
+            startEvents(exchange);
+            send(exchange, "completed", Map.of("content", BODY));
+        });
+        UUID id = engine.submit(app, "确认既有图片", "direct-validation", user).taskId();
+        await().atMost(WAIT).until(() -> store.terminalDelivered(id));
+        assertThat(callbackFailure.get()).isNull();
+        assertThat(store.byId(id).status()).isEqualTo(GenerationTask.Status.SUCCEEDED);
+        assertThat(store.byId(id).assetPublishManifest()).extracting(ImageAssetReservation::imageId).containsExactly(imageId);
+        assertThat(published(imageId)).isTrue();
+        verify(cos).copyToPublic(privateKey, publicKey);
+        assertThat(store.byId(id).paths().current().resolve("index.html")).hasContent("<p>尚未完成的改动</p>");
     }
 
     @Test
@@ -488,6 +674,8 @@ class GenerationTaskIntegrationTest {
         store.admission(app, session -> {
             session.create(old, List.of(), () -> { });
             session.reserveImage(old, new ImageAssetReservation(oldId, oldImage, oldKey, oldUrl));
+            session.prepareCommit(oldId, "{\"status\":\"failed\"}", null, null, null, List.of(), false, List.of());
+            session.recordCommit(oldId);
             session.finish(oldId, GenerationTask.Status.FAILED);
             session.cleaned(oldId);
             return null;
@@ -747,6 +935,8 @@ class GenerationTaskIntegrationTest {
 
     @Test
     void pendingStopAndBusyWorkspaceLockBothLeaveCancellationCleanupRecoverable() throws Exception {
+        var terminalPublisher = new AtomicReference<Thread>();
+        beforeTerminalPublication.set(() -> terminalPublisher.set(Thread.currentThread()));
         var task = seedTask();
         manager.prepare(task);
         cancelScript.set(() -> "pending");
@@ -754,6 +944,11 @@ class GenerationTaskIntegrationTest {
         var owner = User.builder().id(user).build();
         assertThat(engine.cancel(task.id(), owner).status()).isEqualTo("running");
         await().atMost(WAIT).until(() -> events.terminalId(task.id()) != null);
+        // Redis 终态可见时，原线程可能还持有终态锁；等它退出后再模拟重启。
+        Thread publisher = terminalPublisher.get();
+        assertThat(publisher).isNotNull();
+        publisher.join(TimeUnit.SECONDS.toMillis(5));
+        assertThat(publisher.isAlive()).isFalse();
         assertThat(store.byId(task.id()).resultCommitted()).isTrue();
         assertThat(cleaned(task.id())).isFalse();
         assertThat(Files.exists(task.paths().staging())).isTrue();
@@ -1124,25 +1319,34 @@ class GenerationTaskIntegrationTest {
 
     @AfterEach
     void close() {
-        coordinators.forEach(GenerationTaskCoordinator::shutdown);
-        if (server != null) {
-            server.stop(0);
-            httpWorkers.shutdownNow();
-        }
-        if (db != null) {
+        try {
+            coordinators.forEach(GenerationTaskCoordinator::shutdown);
+            if (server != null) {
+                server.stop(0);
+                httpWorkers.shutdownNow();
+            }
             if (jdbc != null) {
+                jdbc.update("DELETE FROM workspace_publication WHERE app_id IN (?, ?)", app, app + 1);
                 jdbc.update("DELETE FROM generation_task WHERE user_id = ?", user);
                 jdbc.update("DELETE FROM user_image_attachment WHERE user_id = ?", user);
                 jdbc.update("DELETE FROM generation_history_deletion WHERE app_id IN (?, ?)", app, app + 1);
                 jdbc.update("DELETE FROM app WHERE \"userId\" = ?", user);
                 jdbc.update("DELETE FROM public.\"user\" WHERE id = ?", user);
             }
-            db.close();
-        }
-        if (redisConnection != null) {
-            // 只清理本用例独有的键前缀。
-            redis.delete(redis.keys(prefix + "*"));
-            redisConnection.destroy();
+        } finally {
+            if (db != null) {
+                db.close();
+            }
+            if (redisConnection != null) {
+                try {
+                    if (redis != null) {
+                        // 只清理本用例独有的键前缀。
+                        redis.delete(redis.keys(prefix + "*"));
+                    }
+                } finally {
+                    redisConnection.destroy();
+                }
+            }
         }
     }
 
@@ -1959,12 +2163,19 @@ class GenerationTaskIntegrationTest {
         assertThat(task.paths().current()).doesNotExist();
     }
 
-    @Test
-    void rejectedSubmissionDoesNotBindImagesUseQuotaCreateTasksOrWriteHistory() {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void rejectedSubmissionDoesNotBindImagesUseQuotaCreateTasksOrWriteHistory(boolean direct) {
         long image = user + 10;
         insertImage(image, null);
         var quota = mock(GenerationRateLimitService.class);
-        var coordinator = coordinator(quota);
+        var coordinator = direct
+                ? new GenerationTaskCoordinator(store, events, manager, quota, agent, mapper, writeBarrier, cos,
+                        new WorkspaceFiles(new com.zdan.paimengaicodemother.config.ChatImageProperties("", 900)))
+                : coordinator(quota);
+        if (direct) {
+            coordinators.add(coordinator);
+        }
 
         assertThatThrownBy(() -> coordinator.submit(app, "😀".repeat(500) + "字", "too-long", user, List.of(image)))
                 .isInstanceOfSatisfying(BusinessException.class, error -> {
@@ -1985,6 +2196,7 @@ class GenerationTaskIntegrationTest {
         assertThat(registrationRequests.get()).isZero();
         assertThat(registered).isEmpty();
         assertThat(committed).isEmpty();
+        assertThat(manager.directPaths(app, "html").current()).doesNotExist();
     }
 
     @ParameterizedTest
@@ -2203,18 +2415,17 @@ class GenerationTaskIntegrationTest {
             }
             return "https://example.invalid/cover";
         });
-        var delivery = new GenerationTaskStore(db) {
+        var files = new WorkspaceFiles(new com.zdan.paimengaicodemother.config.ChatImageProperties("", 900));
+        var publication = new WorkspacePublicationService(store, workspace, files, writeBarrier) {
             @Override
-            public <T> T readDeliveredWorkspace(long appId, Supplier<T> read) {
-                return super.readDeliveredWorkspace(appId, () -> {
-                    publishing.countDown();
-                    waitFor(publish);
-                    return read.get();
-                });
+            void prepareFiles(Path destination, List<WorkspaceFiles.Entry> artifacts) throws IOException {
+                publishing.countDown();
+                waitFor(publish);
+                super.prepareFiles(destination, artifacts);
             }
         };
-        var appService = new AppServiceImpl(null, screenshots, agent, null, delivery,
-                workspace, new DeployProperties("http://127.0.0.1", "http://localhost:5173"),
+        var appService = new AppServiceImpl(null, screenshots, agent, null, publication,
+                new DeployProperties("http://127.0.0.1", "http://localhost:5173"),
                 writeBarrier, new DataSourceTransactionManager(db)) {
             @Override
             public App getById(Serializable id) {
@@ -2236,6 +2447,8 @@ class GenerationTaskIntegrationTest {
         };
         Path project = Files.createDirectories(workspace.getCodeOutputRootDir().resolve("html_" + app));
         Files.writeString(project.resolve("index.html"), NEW);
+        WorkspaceGitFixture.commit(project, "有效发布版本");
+        WorkspaceGitFixture.receipt(jdbc, app, user, "html", project, null);
         var owner = new User();
         owner.setId(user);
         var otherInstance = new WriteBarrier(redis, prefix + "barrier");

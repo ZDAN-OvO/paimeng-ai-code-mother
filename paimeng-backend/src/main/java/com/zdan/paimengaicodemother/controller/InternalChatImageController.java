@@ -5,10 +5,12 @@ import com.zdan.paimengaicodemother.exception.BusinessException;
 import com.zdan.paimengaicodemother.exception.ErrorCode;
 import com.zdan.paimengaicodemother.task.GenerationTaskCoordinator;
 import com.zdan.paimengaicodemother.task.GenerationTaskCoordinator.SignedImage;
+import com.zdan.paimengaicodemother.task.WorkspaceConflict;
 import jakarta.servlet.http.HttpServletRequest;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.dao.DataAccessException;
@@ -74,6 +76,43 @@ public class InternalChatImageController {
                 .body(new ReserveResponse(tasks.reserveImage(appId, taskId, imageId, body.executionToken())));
     }
 
+    @PostMapping("/workspace/validation/start")
+    public ResponseEntity<Void> startValidation(@PathVariable long appId, @PathVariable UUID taskId,
+            @RequestHeader(name = TOKEN_HEADER, required = false) String token, @RequestBody ValidationStart body) {
+        if (!authorized(token)) {
+            return ResponseEntity.status(HttpStatus.UNAUTHORIZED).build();
+        }
+        tasks.startValidation(appId, taskId, body.executionToken(), body.buildId());
+        return ResponseEntity.noContent().cacheControl(CacheControl.noStore()).build();
+    }
+
+    @PostMapping("/workspace/validation/complete")
+    public ResponseEntity<Void> completeValidation(@PathVariable long appId, @PathVariable UUID taskId,
+            @RequestHeader(name = TOKEN_HEADER, required = false) String token, @RequestBody ValidationComplete body) {
+        if (!authorized(token)) {
+            return ResponseEntity.status(HttpStatus.UNAUTHORIZED).build();
+        }
+        tasks.completeValidation(appId, taskId, body.executionToken(), body.buildId(), body.treeOid(),
+                body.artifactDigest());
+        return ResponseEntity.noContent().cacheControl(CacheControl.noStore()).build();
+    }
+
+    @PostMapping("/workspace/assets/preflight")
+    public ResponseEntity<Void> preflightAssets(@PathVariable long appId, @PathVariable UUID taskId,
+            @RequestHeader(name = TOKEN_HEADER, required = false) String token, @RequestBody ExecutionRequest body) {
+        if (!authorized(token)) {
+            return ResponseEntity.status(HttpStatus.UNAUTHORIZED).build();
+        }
+        tasks.preflightAssets(appId, taskId, body.executionToken());
+        return ResponseEntity.noContent().cacheControl(CacheControl.noStore()).build();
+    }
+
+    @ExceptionHandler(WorkspaceConflict.class)
+    ResponseEntity<Map<String, String>> workspaceConflict(WorkspaceConflict error) {
+        return ResponseEntity.status(HttpStatus.CONFLICT).cacheControl(CacheControl.noStore())
+                .body(Map.of("message", error.getMessage(), "reasonCode", error.reasonCode()));
+    }
+
     private boolean authorized(String token) {
         return internalToken != null && !internalToken.isBlank() && token != null && !token.isBlank()
                 && MessageDigest.isEqual(internalToken.getBytes(StandardCharsets.UTF_8),
@@ -99,6 +138,12 @@ public class InternalChatImageController {
     }
 
     public record ExecutionRequest(String executionToken) {
+    }
+
+    public record ValidationStart(String executionToken, String buildId) {
+    }
+
+    public record ValidationComplete(String executionToken, String buildId, String treeOid, String artifactDigest) {
     }
 
     public record SignRequest(String executionToken, List<Long> imageIds) {

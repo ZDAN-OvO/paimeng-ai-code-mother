@@ -24,7 +24,11 @@ bash scripts/paimeng stop
 
 `start`、`stop`、`restart` 和 `status` 默认作用于前端、Java 后端和 Python Agent。传入 `frontend`、`backend` 或 `agent` 可指定服务。`stop` 会等待项目端口释放，共享数据库、缓存等容器继续运行。
 
-Windows 本地生成完成后，从 `tmp/code_output/<生成类型>_<应用 ID>/` 查看源码。Vue 的预览产物在该目录的 `dist/` 下。发布文件写入 `tmp/code_deploy/<部署标识>/`。Agent 通过本机 Docker 接口构建 Vue，构建容器挂载本轮任务在 `tmp/code_staging/` 下的目录。发布地址仍使用浏览器可访问的 `http://127.0.0.1/<部署标识>/`；Java 容器内的封面截图改走 `host.docker.internal`。
+每个应用在 `tmp/code_output/<生成类型>_<应用 ID>/` 保存源码和本地 Git 历史。后续对话直接续改该目录。可以在对话中要求 Agent 查看版本、收存改动或恢复旧版。停止生成后，已提交的版本与未提交的文件都保留。
+
+Vue 的预览产物位于应用目录的 `dist/`。预览可能显示未提交改动。公开部署需要任务和写入均已结束、当前版本通过验证且源码没有未提交改动。发布产物在 `tmp/code_deploy/<部署标识>/`，公开地址为 `http://127.0.0.1/<部署标识>/`。Java 容器的封面截图使用 `host.docker.internal`。
+
+升级旧库时按停写步骤执行 `sql/pg/11_java_agent_local_git.sql`。旧应用仍可预览。需要重新部署时，先在对话中让 Agent 初始化本地仓库并验证版本。[升级与恢复步骤](DESIGN.md#切换到单工作目录)
 
 如果端口已被占用，先确认监听进程的归属。CLI 会保留它无法确认归属的进程。运行 `bash scripts/paimeng help` 查看命令和选项。
 

@@ -1,7 +1,9 @@
 package com.zdan.paimengaicodemother.controller;
 
 import com.zdan.paimengaicodemother.config.WorkspaceProperties;
+import com.zdan.paimengaicodemother.config.ChatImageProperties;
 import com.zdan.paimengaicodemother.task.GenerationTaskStore;
+import com.zdan.paimengaicodemother.task.WorkspaceFiles;
 import com.zdan.paimengaicodemother.task.WorkspaceResponseSnapshot;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
@@ -16,9 +18,11 @@ import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.servlet.HandlerMapping;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.InvalidPathException;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.util.regex.Pattern;
 
@@ -45,10 +49,18 @@ public class StaticResourceController {
 
     private final WorkspaceProperties workspaceProperties;
     private final GenerationTaskStore taskStore;
+    private final WorkspaceFiles files;
 
     public StaticResourceController(WorkspaceProperties workspaceProperties, GenerationTaskStore taskStore) {
+        this(workspaceProperties, taskStore, new WorkspaceFiles(new ChatImageProperties("", 900)));
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired
+    public StaticResourceController(WorkspaceProperties workspaceProperties, GenerationTaskStore taskStore,
+                                    WorkspaceFiles files) {
         this.workspaceProperties = workspaceProperties;
         this.taskStore = taskStore;
+        this.files = files;
     }
 
     @GetMapping("/" + EDITOR_SCRIPT)
@@ -93,6 +105,7 @@ public class StaticResourceController {
                 return;
             }
             response.setContentType(getContentTypeWithCharset(resourcePath.equals("/") ? "index.html" : resourcePath));
+            response.setHeader("X-Content-Type-Options", "nosniff");
             snapshot.send(response);
         }
     }
@@ -102,36 +115,39 @@ public class StaticResourceController {
             return null;
         }
         try {
-            Path relative = Path.of(resourcePath.equals("/") ? "index.html" : resourcePath.substring(1));
-            for (Path part : relative) {
-                if (part.toString().equals("..")) {
-                    return null;
-                }
-            }
-            Path root = workspaceProperties.getCodeOutputRootDir().toRealPath();
-            Path app = root.resolve(deployKey);
-            if (relative.getRoot() != null || !app.toRealPath().equals(app)) {
+            String name = resourcePath.equals("/") ? "index.html" : resourcePath.substring(1);
+            if (java.util.Arrays.stream(name.split("/", -1)).anyMatch(part -> !WorkspaceFiles.canonicalName(part))) {
                 return null;
             }
-            Path file = app.resolve(relative).normalize().toRealPath();
-            if (!file.startsWith(app) || !Files.isRegularFile(file)) {
+            Path relative = Path.of(name);
+            boolean vue = deployKey.startsWith("vue_project_");
+            if (vue && (relative.getNameCount() < 2 || !"dist".equals(relative.getName(0).toString()))) {
                 return null;
             }
+            Path root = WorkspaceFiles.directory(workspaceProperties.getCodeOutputRootDir());
+            Path app = WorkspaceFiles.directory(root.resolve(deployKey));
+            Path file = WorkspaceFiles.regularFile(app, relative);
 
             return WorkspaceResponseSnapshot.create(output -> {
-                if (file.toString().endsWith(".html")) {
-                    output.write(previewHtml(file, resourcePath));
+                if (WorkspaceFiles.textual(file)) {
+                    byte[] content = files.verifiedPreview(file);
+                    if (file.toString().endsWith(".html")) {
+                        content = previewHtml(content, resourcePath);
+                    }
+                    output.write(content);
                 } else {
-                    Files.copy(file, output);
+                    try (var input = Files.newInputStream(file, LinkOption.NOFOLLOW_LINKS)) {
+                        input.transferTo(output);
+                    }
                 }
             });
-        } catch (IOException | InvalidPathException error) {
+        } catch (IOException | InvalidPathException | UncheckedIOException error) {
             return null;
         }
     }
 
-    private byte[] previewHtml(Path file, String resourcePath) throws IOException {
-        String html = new String(Files.readAllBytes(file), StandardCharsets.UTF_8);
+    private byte[] previewHtml(byte[] content, String resourcePath) {
+        String html = new String(content, StandardCharsets.UTF_8);
         int depth = (int) resourcePath.chars().filter(character -> character == '/').count();
         String script = "<script defer src=\"" + "../".repeat(depth) + EDITOR_SCRIPT + "\"></script>";
 
@@ -148,7 +164,10 @@ public class StaticResourceController {
     private String getContentTypeWithCharset(String filePath) {
         if (filePath.endsWith(".html")) return "text/html; charset=UTF-8";
         if (filePath.endsWith(".css")) return "text/css; charset=UTF-8";
-        if (filePath.endsWith(".js")) return "application/javascript; charset=UTF-8";
+        if (filePath.endsWith(".js") || filePath.endsWith(".mjs")) return "application/javascript; charset=UTF-8";
+        if (filePath.endsWith(".svg")) return "image/svg+xml";
+        if (filePath.endsWith(".webmanifest")) return "application/manifest+json";
+        if (filePath.endsWith(".json")) return "application/json";
         if (filePath.endsWith(".png")) return "image/png";
         if (filePath.endsWith(".jpg")) return "image/jpeg";
         return "application/octet-stream";

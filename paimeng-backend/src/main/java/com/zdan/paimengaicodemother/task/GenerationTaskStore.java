@@ -17,6 +17,9 @@ import com.zdan.paimengaicodemother.model.vo.ChatImageVO;
 import com.zdan.paimengaicodemother.task.AgentMemoryRepository.Outcome;
 import com.zdan.paimengaicodemother.utils.LongListJsonbTypeHandler;
 import java.nio.file.Path;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.SQLException;
@@ -25,6 +28,7 @@ import java.time.LocalDateTime;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.util.EnumMap;
+import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -74,6 +78,10 @@ public class GenerationTaskStore {
         return locked(DELIVERY + appId, true, work);
     }
 
+    <T> T admissionAndDelivery(long appId, boolean waitForDelivery, Function<Session, T> work) {
+        return admission(appId, session -> session.withAdvisoryLock(DELIVERY + appId, waitForDelivery, false, work));
+    }
+
     void ownDelivery(long appId, Consumer<Session> work) {
         lockDelivery(appId, session -> {
             work.accept(session);
@@ -85,19 +93,17 @@ public class GenerationTaskStore {
         return locked("task-workspace:" + taskId, wait, work);
     }
 
+    void withTerminalDispatch(UUID taskId, Consumer<Session> work) {
+        locked("task-terminal:" + taskId, false, session -> {
+            work.accept(session);
+            return null;
+        });
+    }
+
     boolean cancelRequested(UUID taskId) {
         return Boolean.TRUE.equals(cancelPoll.queryForObject("""
                 SELECT cancel_requested_at IS NOT NULL FROM generation_task WHERE task_id = ?
                 """, Boolean.class, taskId));
-    }
-
-    public <T> T readDeliveredWorkspace(long appId, Supplier<T> read) {
-        return lockDelivery(appId, session -> {
-            if (isCommitting(session.active(appId))) {
-                throw new BusinessException(ErrorCode.OPERATION_ERROR, "生成结果正在交付，请稍后部署");
-            }
-            return read.get();
-        });
     }
 
     public <T> T snapshotDeliveredWorkspace(long appId, Supplier<T> read) {
@@ -134,31 +140,23 @@ public class GenerationTaskStore {
 
     private <T> T locked(String name, boolean wait, boolean shared, Function<Session, T> work) {
         // 会话锁跨越多次自动提交，目录交换之前写入的阶段必须立即持久化。
-        String suffix = shared ? "_shared" : "";
         try (Connection connection = dataSource.getConnection()) {
             connection.setAutoCommit(true);
-            var locked = new JdbcTemplate(new SingleConnectionDataSource(connection, true));
-            if (wait) {
-                locked.query("SELECT pg_advisory_lock" + suffix + "(hashtextextended(?, 0))", row -> { }, name);
-            } else if (!Boolean.TRUE.equals(locked.queryForObject(
-                    "SELECT pg_try_advisory_lock" + suffix + "(hashtextextended(?, 0))", Boolean.class, name))) {
-                return null;
-            }
+            var session = new Session(new JdbcTemplate(new SingleConnectionDataSource(connection, true)));
             try {
-                return work.apply(new Session(locked));
-            } finally {
-                try {
-                    if (!Boolean.TRUE.equals(locked.queryForObject(
-                            "SELECT pg_advisory_unlock" + suffix + "(hashtextextended(?, 0))", Boolean.class, name))) {
-                        throw new IllegalStateException("任务数据库锁已丢失");
-                    }
-                } catch (RuntimeException error) {
-                    connection.abort(Runnable::run);
-                    throw error;
-                }
+                return session.withAdvisoryLock(name, wait, shared, work);
+            } catch (AdvisoryUnlockFailure error) {
+                connection.abort(Runnable::run);
+                throw error;
             }
         } catch (SQLException error) {
             throw new IllegalStateException("任务数据库会话失败", error);
+        }
+    }
+
+    private static class AdvisoryUnlockFailure extends IllegalStateException {
+        AdvisoryUnlockFailure(RuntimeException cause) {
+            super("任务数据库锁已丢失", cause);
         }
     }
 
@@ -180,12 +178,19 @@ public class GenerationTaskStore {
 
     List<RecoveryTask> pending() {
         return jdbc.query("""
-                SELECT task_id, app_id FROM generation_task WHERE cleaned_at IS NULL ORDER BY created_at
+                SELECT task_id, app_id FROM generation_task
+                WHERE cleaned_at IS NULL OR writer_pending ORDER BY created_at
                 """, (row, number) -> new RecoveryTask(row.getObject("task_id", UUID.class), row.getLong("app_id")));
     }
 
     List<Long> pendingHistoryDeletions() {
         return jdbc.queryForList("SELECT app_id FROM generation_history_deletion", Long.class);
+    }
+
+    List<Long> pendingPublications() {
+        return jdbc.queryForList("""
+                SELECT app_id FROM workspace_publication WHERE finished_at IS NULL ORDER BY created_at
+                """, Long.class);
     }
 
     static final class Session {
@@ -197,9 +202,32 @@ public class GenerationTaskStore {
             this.memory = new AgentMemoryRepository(jdbc);
         }
 
+        private <T> T withAdvisoryLock(String name, boolean wait, boolean shared, Function<Session, T> work) {
+            String suffix = shared ? "_shared" : "";
+            if (wait) {
+                jdbc.query("SELECT pg_advisory_lock" + suffix + "(hashtextextended(?, 0))", row -> { }, name);
+            } else if (!Boolean.TRUE.equals(jdbc.queryForObject(
+                    "SELECT pg_try_advisory_lock" + suffix + "(hashtextextended(?, 0))", Boolean.class, name))) {
+                return null;
+            }
+            try {
+                return work.apply(this);
+            } finally {
+                try {
+                    Boolean released = jdbc.queryForObject(
+                            "SELECT pg_advisory_unlock" + suffix + "(hashtextextended(?, 0))", Boolean.class, name);
+                    if (!Boolean.TRUE.equals(released)) {
+                        throw new IllegalStateException("会话锁未持有");
+                    }
+                } catch (RuntimeException error) {
+                    throw new AdvisoryUnlockFailure(error);
+                }
+            }
+        }
+
         App app(long appId) {
             return first(jdbc.query("""
-                    SELECT id, "userId", "codeGenType", "initPrompt", init_image_ids
+                    SELECT id, "userId", "codeGenType", "initPrompt", init_image_ids, "deployKey"
                     FROM app WHERE id = ? AND "isDelete" = 0
                     """, (row, number) -> {
                 var app = new App();
@@ -208,12 +236,168 @@ public class GenerationTaskStore {
                 app.setCodeGenType(row.getString("codeGenType"));
                 app.setInitPrompt(row.getString("initPrompt"));
                 app.setInitImageIds(LongListJsonbTypeHandler.read(row.getString("init_image_ids")));
+                app.setDeployKey(row.getString("deployKey"));
                 return app;
             }, appId));
         }
 
         GenerationTask byId(UUID taskId) {
             return first(jdbc.query("SELECT * FROM generation_task WHERE task_id = ?", TASK, taskId));
+        }
+
+        boolean writerPending(long appId) {
+            return Boolean.TRUE.equals(jdbc.queryForObject("""
+                    SELECT EXISTS (SELECT 1 FROM generation_task WHERE app_id = ? AND writer_pending)
+                    """, Boolean.class, appId));
+        }
+
+        boolean publicationPending(long appId) {
+            return Boolean.TRUE.equals(jdbc.queryForObject("""
+                    SELECT EXISTS (SELECT 1 FROM workspace_publication WHERE app_id = ? AND finished_at IS NULL)
+                    """, Boolean.class, appId));
+        }
+
+        Publication pendingPublication(long appId) {
+            return first(jdbc.query("""
+                    SELECT publication_id, app_id, deploy_key, prepare_path, previous_path, artifact_digest, phase
+                    FROM workspace_publication WHERE app_id = ? AND finished_at IS NULL
+                    """, (row, number) -> new Publication(row.getObject("publication_id", UUID.class),
+                    row.getLong("app_id"), row.getString("deploy_key"), Path.of(row.getString("prepare_path")),
+                    nullablePath(row.getString("previous_path")), row.getString("artifact_digest"),
+                    row.getString("phase")), appId));
+        }
+
+        boolean registerPublication(Publication publication) {
+            String key = publication.key().toLowerCase(java.util.Locale.ROOT);
+            return withAdvisoryLock("publication-key:" + key, true, false, ignored -> jdbc.update("""
+                    INSERT INTO workspace_publication
+                        (publication_id, app_id, deploy_key, prepare_path, previous_path, artifact_digest, phase)
+                    SELECT ?, ?, ?, ?, ?, ?, ?
+                    WHERE NOT EXISTS (SELECT 1 FROM app WHERE id <> ? AND LOWER(RTRIM("deployKey")) = LOWER(?))
+                    ON CONFLICT DO NOTHING
+                    """, publication.id(), publication.appId(), publication.key(), publication.prepared().toString(),
+                    stringify(publication.previous()), publication.digest(), publication.phase(),
+                    publication.appId(), publication.key()) == 1);
+        }
+
+        void publicationPhase(UUID id, String phase) {
+            if (jdbc.update("""
+                    UPDATE workspace_publication SET phase = ? WHERE publication_id = ? AND finished_at IS NULL
+                    """, phase, id) != 1) {
+                throw new IllegalStateException("待恢复发布记录已丢失");
+            }
+        }
+
+        void completePublication(Publication publication, boolean success) {
+            withinTransaction(() -> {
+                if (success && jdbc.update("""
+                        UPDATE app SET "deployKey" = ?, "deployedTime" = LOCALTIMESTAMP
+                        WHERE id = ? AND "isDelete" = 0
+                          AND (NULLIF(BTRIM("deployKey"), '') IS NULL OR "deployKey" = ?)
+                        """, publication.key(), publication.appId(), publication.key()) != 1) {
+                    throw new IllegalStateException("无法登记应用发布结果");
+                }
+                if (jdbc.update("""
+                        UPDATE workspace_publication SET phase = ?, finished_at = clock_timestamp()
+                        WHERE publication_id = ? AND finished_at IS NULL
+                        """, success ? "COMPLETED" : "ROLLED_BACK", publication.id()) != 1) {
+                    throw new IllegalStateException("待恢复发布记录已丢失");
+                }
+            });
+        }
+
+        boolean startValidation(UUID taskId, String token, String buildId) {
+            return jdbc.update("""
+                    WITH attempt AS (
+                        INSERT INTO workspace_validation_attempt(task_id, build_id)
+                        SELECT task_id, ? FROM generation_task WHERE task_id = ? AND writer_pending
+                            AND writer_token_hash = ?
+                        ON CONFLICT DO NOTHING RETURNING task_id, build_id
+                    )
+                    UPDATE generation_task AS task SET validation_build_id = attempt.build_id, validation_tree_oid = NULL,
+                        validation_artifact_digest = NULL, validation_checked_at = clock_timestamp()
+                    FROM attempt WHERE task.task_id = attempt.task_id
+                    """, buildId, taskId, hashToken(token)) == 1;
+        }
+
+        boolean completeValidation(UUID taskId, String token, String buildId, String treeOid, String artifactDigest) {
+            return jdbc.update("""
+                    UPDATE generation_task SET validation_tree_oid = ?, validation_artifact_digest = ?
+                    WHERE task_id = ? AND writer_pending AND writer_token_hash = ?
+                      AND validation_build_id = ? AND validation_tree_oid IS NULL
+                    """, treeOid, artifactDigest, taskId, hashToken(token), buildId) == 1;
+        }
+
+        GenerationTask latestValidation(long appId) {
+            return first(jdbc.query("""
+                    SELECT * FROM generation_task WHERE app_id = ? AND validation_checked_at IS NOT NULL
+                    ORDER BY validation_checked_at DESC, created_at DESC LIMIT 1
+                    """, TASK, appId));
+        }
+
+        List<UnpublishedImage> unpublishedImages() {
+            return jdbc.query("""
+                    SELECT id, app_id, user_id, public_url FROM user_image_attachment
+                    WHERE public_url IS NOT NULL AND published_at IS NULL
+                    """, (row, number) -> new UnpublishedImage(row.getLong("id"), row.getLong("app_id"),
+                    row.getLong("user_id"), row.getString("public_url")));
+        }
+
+        void startDirectWriter(UUID id, String executionToken) {
+            if (jdbc.update("""
+                    UPDATE generation_task SET started_at = clock_timestamp(), writer_pending = TRUE,
+                        writer_token_hash = ?
+                    WHERE task_id = ? AND workspace_mode = 'direct' AND status = 'RUNNING'
+                      AND started_at IS NULL AND cancel_requested_at IS NULL
+                    """, hashToken(executionToken), id) != 1) {
+                throw new IllegalStateException("无法登记工作区写入方");
+            }
+        }
+
+        boolean currentDirectWriter(UUID id, String executionToken) {
+            return Boolean.TRUE.equals(jdbc.queryForObject("""
+                    SELECT EXISTS (SELECT 1 FROM generation_task WHERE task_id = ? AND writer_pending
+                        AND writer_token_hash = ?)
+                    """, Boolean.class, id, hashToken(executionToken)));
+        }
+
+        void releaseDirectWriter(UUID id) {
+            jdbc.update("""
+                    UPDATE generation_task SET writer_pending = FALSE, writer_token_hash = NULL
+                    WHERE task_id = ? AND workspace_mode = 'direct' AND status IN ('FAILED', 'SUCCEEDED', 'CANCELLED')
+                    """, id);
+        }
+
+        void cleanDirect(UUID id) {
+            jdbc.update("""
+                    UPDATE generation_task AS task SET cleaned_at = clock_timestamp()
+                    WHERE task_id = ? AND workspace_mode = 'direct' AND NOT writer_pending AND result_committed
+                      AND cleaned_at IS NULL AND EXISTS (
+                          SELECT 1 FROM generation_terminal_event AS event
+                          WHERE event.task_id = task.task_id AND event.delivered_at IS NOT NULL
+                      )
+                    """, id);
+        }
+
+        boolean terminalDelivered(UUID taskId) {
+            return Boolean.TRUE.equals(jdbc.queryForObject("""
+                    SELECT EXISTS (SELECT 1 FROM generation_terminal_event WHERE task_id = ? AND delivered_at IS NOT NULL)
+                    """, Boolean.class, taskId));
+        }
+
+        void terminalDeliveredNow(UUID taskId) {
+            jdbc.update("""
+                    UPDATE generation_terminal_event SET delivered_at = clock_timestamp()
+                    WHERE task_id = ? AND delivered_at IS NULL
+                    """, taskId);
+        }
+
+        void finishDirectWriter(GenerationTask task) {
+            withAdvisoryLock(ADMISSION + task.appId(), true, false, session -> {
+                releaseDirectWriter(task.id());
+                cleanDirect(task.id());
+                return null;
+            });
         }
 
         GenerationTask byRequest(long appId, String clientRequestId) {
@@ -280,11 +464,13 @@ public class GenerationTaskStore {
         private void insertTask(GenerationTask task, List<ChatImageVO> attachments, Mode mode) {
             jdbc.update("""
                     INSERT INTO generation_task (task_id, app_id, user_id, client_request_id, code_gen_type,
-                        message, status, staging_path, current_path, backup_path, image_attachments, memory_mode)
-                    VALUES (?, ?, ?, ?, ?, ?, 'RUNNING', ?, ?, ?, CAST(? AS jsonb), ?)
+                        message, status, staging_path, current_path, backup_path, image_attachments, memory_mode,
+                        workspace_mode)
+                    VALUES (?, ?, ?, ?, ?, ?, 'RUNNING', ?, ?, ?, CAST(? AS jsonb), ?, ?)
                     """, task.id(), task.appId(), task.userId(), task.clientRequestId(), task.codeGenType(),
-                    task.message(), task.paths().staging().toString(), task.paths().current().toString(),
-                    task.paths().backup().toString(), attachments.isEmpty() ? null : encode(attachments), mode.wireValue());
+                    task.message(), stringify(task.paths().staging()), task.paths().current().toString(),
+                    stringify(task.paths().backup()), attachments.isEmpty() ? null : encode(attachments),
+                    mode.wireValue(), task.workspaceMode());
         }
 
         boolean requestCancel(UUID id) {
@@ -337,10 +523,18 @@ public class GenerationTaskStore {
 
         void finishCancel(UUID id) {
             if (jdbc.update("""
-                    UPDATE generation_task SET status = 'CANCELLED', finished_at = clock_timestamp(),
-                        result_committed = TRUE
-                    WHERE task_id = ? AND status = 'RUNNING' AND cancel_requested_at IS NOT NULL
-                      AND commit_payload IS NOT NULL
+                    WITH finished AS (
+                        UPDATE generation_task SET status = 'CANCELLED', finished_at = clock_timestamp(),
+                            result_committed = TRUE,
+                            commit_payload = CASE WHEN workspace_mode = 'direct'
+                                THEN commit_payload || jsonb_build_object('eventId', task_id::text)
+                                ELSE commit_payload END
+                        WHERE task_id = ? AND status = 'RUNNING' AND cancel_requested_at IS NOT NULL
+                          AND commit_payload IS NOT NULL
+                        RETURNING task_id
+                    )
+                    INSERT INTO generation_terminal_event(task_id, event_id)
+                    SELECT task_id, task_id FROM finished
                     """, id) != 1) {
                 throw new IllegalStateException("无法写入取消终态");
             }
@@ -423,8 +617,20 @@ public class GenerationTaskStore {
         }
 
         void finish(UUID id, GenerationTask.Status status) {
-            jdbc.update("UPDATE generation_task SET status = ?, finished_at = clock_timestamp() WHERE task_id = ?",
-                    status.name(), id);
+            if (jdbc.update("""
+                    WITH finished AS (
+                        UPDATE generation_task SET status = ?, finished_at = clock_timestamp(),
+                            commit_payload = CASE WHEN workspace_mode = 'direct'
+                                THEN commit_payload || jsonb_build_object('eventId', task_id::text)
+                                ELSE commit_payload END
+                        WHERE task_id = ? AND status = 'COMMITTING' AND result_committed
+                        RETURNING task_id
+                    )
+                    INSERT INTO generation_terminal_event(task_id, event_id)
+                    SELECT task_id, task_id FROM finished
+                    """, status.name(), id) != 1) {
+                throw new IllegalStateException("无法写入任务终态");
+            }
         }
 
         void cleaned(UUID id) {
@@ -449,6 +655,14 @@ public class GenerationTaskStore {
                     """, appId) == 1;
         }
     }
+
+    boolean terminalDelivered(UUID taskId) {
+        return new Session(jdbc).terminalDelivered(taskId);
+    }
+
+    record UnpublishedImage(long id, long appId, long userId, String url) { }
+
+    record Publication(UUID id, long appId, String key, Path prepared, Path previous, String digest, String phase) { }
 
     record RecoveryTask(UUID id, long appId) {
     }
@@ -490,14 +704,34 @@ public class GenerationTaskStore {
                 GenerationTask.Status.valueOf(row.getString("status")),
                 phase == null ? null : GenerationTask.Phase.valueOf(phase), row.getString("commit_payload"),
                 row.getString("failure_code"), row.getString("failure_message"), new WorkspaceStagingManager.Paths(
-                Path.of(row.getString("staging_path")), Path.of(row.getString("current_path")),
-                Path.of(row.getString("backup_path"))), row.getObject("had_current", Boolean.class),
+                nullablePath(row.getString("staging_path")), nullablePath(row.getString("current_path")),
+                nullablePath(row.getString("backup_path"))), row.getObject("had_current", Boolean.class),
                 row.getTimestamp("started_at") != null, row.getBoolean("result_committed"),
                 cancelRequestedAt == null ? null : cancelRequestedAt.toInstant(ZoneOffset.UTC),
                 decode(row.getString("image_attachments"), IMAGES),
                 decode(row.getString("image_asset_reservations"), ASSETS),
                 decode(row.getString("asset_publish_manifest"), ASSETS),
                 Mode.fromWire(row.getString("memory_mode")), decode(row.getString("memory_stages"), MEMORY_STAGES),
-                row.getString("memory_outcomes") != null, row.getBoolean("chat_only"));
+                row.getString("memory_outcomes") != null, row.getBoolean("chat_only"),
+                row.getString("workspace_mode"), row.getBoolean("writer_pending"),
+                row.getString("validation_build_id"), row.getString("validation_tree_oid"),
+                row.getString("validation_artifact_digest"));
+    }
+
+    private static Path nullablePath(String value) {
+        return value == null ? null : Path.of(value);
+    }
+
+    private static String stringify(Path path) {
+        return path == null ? null : path.toString();
+    }
+
+    private static String hashToken(String token) {
+        try {
+            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256")
+                    .digest(token.getBytes(StandardCharsets.UTF_8)));
+        } catch (NoSuchAlgorithmException error) {
+            throw new IllegalStateException(error);
+        }
     }
 }

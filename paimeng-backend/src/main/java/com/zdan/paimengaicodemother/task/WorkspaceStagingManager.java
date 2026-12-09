@@ -46,6 +46,22 @@ public class WorkspaceStagingManager {
                 parent.resolve(taskId + ".bak"));
     }
 
+    Paths directPaths(long appId, String type) {
+        return new Paths(null, workspace.getCodeOutputRootDir().resolve(type + "_" + appId), null);
+    }
+
+    void prepareDirect(GenerationTask task) throws IOException {
+        require(task.paths().equals(directPaths(task.appId(), task.codeGenType())), "工作区路径与应用不匹配");
+        require(workspace.getCodeOutputRootDir().equals(workspace.getRoot().resolve("code_output")),
+                "Java 与 Python 的正式工作区路径不一致");
+        Files.createDirectories(workspace.getRoot());
+        WorkspaceFiles.directory(workspace.getRoot());
+        createDirectDirectory(workspace.getCodeOutputRootDir());
+        WorkspaceFiles.directory(workspace.getCodeOutputRootDir());
+        createDirectDirectory(task.paths().current());
+        WorkspaceFiles.directory(task.paths().current());
+    }
+
     void prepare(GenerationTask task) throws IOException {
         Paths paths = checkLayout(task);
         if (directory(paths.staging()) || directory(paths.backup())) {

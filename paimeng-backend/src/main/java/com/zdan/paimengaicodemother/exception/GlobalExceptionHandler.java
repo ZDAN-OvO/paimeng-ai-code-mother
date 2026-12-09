@@ -4,6 +4,7 @@ import cn.hutool.json.JSONUtil;
 import com.zdan.paimengaicodemother.common.BaseResponse;
 import com.zdan.paimengaicodemother.common.ResultUtils;
 import com.zdan.paimengaicodemother.task.WorkspaceDeliveryInProgressException;
+import com.zdan.paimengaicodemother.task.WorkspaceConflict;
 import io.swagger.v3.oas.annotations.Hidden;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
@@ -37,6 +38,12 @@ public class GlobalExceptionHandler {
     @ExceptionHandler(WorkspaceDeliveryInProgressException.class)
     public ResponseEntity<BaseResponse<?>> deliveryInProgress(WorkspaceDeliveryInProgressException e) {
         return ResponseEntity.status(409).body(ResultUtils.error(ErrorCode.OPERATION_ERROR.getCode(), e.getMessage()));
+    }
+
+    @ExceptionHandler(WorkspaceConflict.class)
+    public ResponseEntity<BaseResponse<Map<String, String>>> workspaceConflict(WorkspaceConflict error) {
+        return ResponseEntity.status(409).body(new BaseResponse<>(ErrorCode.OPERATION_ERROR.getCode(),
+                Map.of("reasonCode", error.reasonCode()), error.getMessage()));
     }
 
     @ExceptionHandler(BusinessException.class)

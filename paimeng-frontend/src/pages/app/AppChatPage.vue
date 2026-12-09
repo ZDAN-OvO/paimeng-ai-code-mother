@@ -72,8 +72,14 @@
                   复制链接
                 </button></a-menu-item
               >
-              <a-menu-item v-if="isOwner" key="redeploy"
-                ><button class="deploy-menu-action" type="button" @click="deployApp">
+              <a-menu-item v-if="isOwner" key="redeploy" :disabled="!canDeploy"
+                ><button
+                  class="deploy-menu-action"
+                  type="button"
+                  :disabled="!canDeploy"
+                  :title="deploymentReason"
+                  @click="deployApp"
+                >
                   重新部署
                 </button></a-menu-item
               >
@@ -85,14 +91,23 @@
           type="button"
           class="deploy-control"
           :class="{ 'deploy-status': deploying }"
-          :disabled="!isOwner || !previewUrl || deploying"
+          :disabled="!canDeploy"
           :aria-busy="deploying"
+          :title="deploymentReason"
           @click="deployApp"
         >
           <CloudUploadOutlined aria-hidden="true" /> {{ deploying ? '部署中…' : '部署' }}
         </button>
         <button
-          v-if="previewUrl"
+          v-if="isOwner && !canDeploy && !deploying && deploymentReason"
+          type="button"
+          class="quiet-control"
+          aria-label="查看部署说明"
+          @click="message.info(deploymentReason)"
+        >
+          <InfoCircleOutlined /><span class="action-label">部署说明</span>
+        </button>
+        <button
           type="button"
           class="quiet-control panel-toggle"
           aria-controls="workspace-preview"
@@ -184,9 +199,24 @@
       <section v-if="appInfo" id="workspace-chat" class="chat-section" aria-labelledby="chat-title">
         <div class="panel-heading chat-heading">
           <h2 id="chat-title">对话</h2>
-          <span class="preview-status">{{
-            !isOwner ? '只读' : previewUrl ? '预览已就绪' : '等待预览'
-          }}</span>
+          <div class="chat-preview-status">
+            <span v-if="!isOwner" class="preview-status">只读</span>
+            <span v-if="writerStopping || liveTask?.cancelling" class="preview-status" role="status">
+              正在停止生成…
+            </span>
+            <span class="preview-status">{{ previewUrl ? '预览已就绪' : '等待预览' }}</span>
+            <button
+              v-if="!previewUrl && !previewVisible"
+              type="button"
+              class="icon-control"
+              aria-label="刷新预览"
+              title="刷新预览"
+              :disabled="previewChecking"
+              @click="refreshPreview"
+            >
+              <ReloadOutlined />
+            </button>
+          </div>
         </div>
         <div ref="messagesContainer" class="messages-container">
           <div v-if="hasMoreHistory" class="history-control">
@@ -319,7 +349,7 @@
                   <PlusOutlined aria-hidden="true" />
                 </button>
                 <span class="shortcut">{{
-                  isGenerating ? '可编辑下一条消息' : '回车发送 · ⇧↵ 换行'
+                  isGenerating || writerPending ? '可编辑下一条消息' : '回车发送 · ⇧↵ 换行'
                 }}</span>
               </div>
               <button
@@ -439,6 +469,7 @@
                   class="icon-control"
                   title="刷新预览"
                   aria-label="刷新预览"
+                  :disabled="previewChecking || !appInfo"
                   @click="refreshPreview"
                 >
                   <ReloadOutlined />
@@ -448,6 +479,7 @@
                   class="icon-control"
                   title="新窗口打开"
                   aria-label="新窗口打开"
+                  :disabled="!previewUrl"
                   @click="openInNewTab"
                 >
                   <ExportOutlined />
@@ -456,12 +488,19 @@
             </div>
           </template>
           <iframe
+            v-if="previewUrl"
             :key="previewKey"
             ref="previewFrame"
             :src="previewUrl"
             title="网站预览"
             @load="onIframeLoad"
           />
+          <div v-else class="workspace-empty preview-empty" role="status">
+            <DesktopOutlined aria-hidden="true" />
+            <p>
+              {{ previewChecking ? '正在检查预览…' : appId ? '生成网页后会显示在这里' : '选择作品后查看预览' }}
+            </p>
+          </div>
         </WorkspacePreview>
       </section>
     </div>
@@ -505,6 +544,7 @@ import {
   deleteApp as deleteAppApi,
 } from '@/api/appController'
 import { listAppChatHistory } from '@/api/chatHistoryController'
+import { getWorkspaceStatus } from '@/api/workspaceStatus'
 import {
   buildTaskEventsUrl,
   cancelChatTask,
@@ -600,6 +640,8 @@ const HISTORY_PAGE_SIZE = 10
 const TASK_RECOVERY_DELAY = 2000
 const CANCEL_CONFIRM_DELAY = 5000
 const CANCEL_READ_TIMEOUT = 5000
+const WRITER_POLL_DELAY = 2000
+const MAX_WRITER_POLL_DELAY = 30000
 const DEFAULT_PROCESS_TITLE = '正在生成网站'
 const MIN_CHAT_WIDTH = 280
 const MIN_PROJECTS_WIDTH = 144
@@ -642,7 +684,10 @@ const stopLabel = computed(() => {
   if (liveTask.value?.phase === 'committing') return '正在交付，无法停止'
   return liveTask.value?.cancelling ? '正在停止生成' : '停止生成'
 })
-const isChatBusy = computed(() => checkingTask.value || submitting.value || isGenerating.value)
+const writerPending = ref(false)
+const isChatBusy = computed(
+  () => checkingTask.value || submitting.value || isGenerating.value || writerPending.value,
+)
 const messages = computed(() => {
   const active = liveTask.value
   const tasks = active ? [...tasksAwaitingHistory.value, active] : tasksAwaitingHistory.value
@@ -669,6 +714,7 @@ let pageController: AbortController | undefined
 let eventSource: EventSource | undefined
 let recoveryTimer: ReturnType<typeof setTimeout> | undefined
 let cancelTimer: ReturnType<typeof setTimeout> | undefined
+const finishedTaskEvents = new Map<string, string>()
 let pendingDraft: SubmittedDraft | undefined
 interface SubmittedDraft extends Draft {
   revision: number
@@ -690,6 +736,19 @@ const historyError = ref(false)
 let historyRetryMore = false
 const workspaceError = ref('')
 const workspaceRetryable = ref(false)
+const workspaceStatus = shallowRef<API.WorkspaceStatus>()
+const workspaceStatusLoading = ref(false)
+const writerStopping = computed(
+  () =>
+    writerPending.value &&
+    (!workspaceStatus.value?.hasActiveTask ||
+      workspaceStatus.value.reasonCode === 'WRITER_PENDING' ||
+      liveTask.value?.cancelling),
+)
+let statusRequest: Promise<void> | undefined
+let statusNeedsRefresh = false
+let writerPollTimer: ReturnType<typeof setTimeout> | undefined
+let writerPollDelay = WRITER_POLL_DELAY
 const accountId = computed(() => String(loginUserStore.loginUser.id ?? ''))
 const projectRecords = ref<API.AppVO[]>([])
 const projectsLoading = ref(false)
@@ -748,6 +807,7 @@ async function loadMoreProjects() {
 // 预览相关
 let previewRequest = 0
 const previewUrl = ref('')
+const previewChecking = ref(false)
 const previewFrame = shallowRef<HTMLIFrameElement | null>(null)
 const previewKey = ref(0)
 const previewAddress = computed(() => {
@@ -758,7 +818,7 @@ const previewAddress = computed(() => {
 const phonePreview = ref(false)
 const projectsOpen = ref(true)
 const previewOpen = ref(true)
-const previewVisible = computed(() => Boolean(previewUrl.value) && previewOpen.value)
+const previewVisible = computed(() => previewOpen.value)
 const projectsToggleLabel = computed(() => (projectsOpen.value ? '收起作品列表' : '展开作品列表'))
 const previewToggleLabel = computed(() => (previewVisible.value ? '收起预览' : '展开预览'))
 const workspaceGrid = ref<HTMLElement>()
@@ -812,6 +872,7 @@ const workspaceColumns = computed(() => ({
 // 部署相关
 const deploying = ref(false)
 const deployUrl = ref('')
+const deploymentConflict = ref('')
 const showDeployNotice = ref(false)
 let deployNoticeTimer: ReturnType<typeof setTimeout> | undefined
 
@@ -853,6 +914,26 @@ const isOwner = computed(() => {
 
 const isAdmin = computed(() => {
   return loginUserStore.loginUser.userRole === 'admin'
+})
+
+const canDeploy = computed(
+  () =>
+    isOwner.value &&
+    !deploying.value &&
+    !isChatBusy.value &&
+    !workspaceStatusLoading.value &&
+    !deploymentConflict.value &&
+    workspaceStatus.value?.repositoryState === 'ready' &&
+    workspaceStatus.value.deployable,
+)
+const deploymentReason = computed(() => {
+  if (writerStopping.value) return deployReasonText('WRITER_PENDING')
+  if (deploymentConflict.value) return deployReasonText(deploymentConflict.value)
+  if (isGenerating.value || submitting.value) return deployReasonText('TASK_ACTIVE')
+  const status = workspaceStatus.value
+  if (!status) return workspaceStatusLoading.value ? '' : deployReasonText('WORKSPACE_UNKNOWN')
+  if (status.repositoryState === 'unknown') return deployReasonText('WORKSPACE_UNKNOWN')
+  return status.deployable ? '' : deployReasonText(status.reasonCode)
 })
 
 // 应用详情相关
@@ -1034,6 +1115,93 @@ function getCurrentPage(): ChatPage | undefined {
   }
 }
 
+function deployReasonText(reason?: string | null) {
+  switch (reason) {
+    case 'TASK_ACTIVE':
+      return '生成结束后可部署。'
+    case 'WRITER_PENDING':
+      return '正在停止生成，请稍候。'
+    case 'WORKSPACE_UNINITIALIZED':
+    case 'NO_COMMIT':
+    case 'BUILD_UNVERIFIED':
+      return '请在对话中让派蒙验证当前网页并准备部署。'
+    case 'WORKSPACE_DIRTY':
+      return '网页有改动待验证，请在对话中让派蒙处理后再部署。'
+    case 'WORKSPACE_UNKNOWN':
+      return '暂时无法确认能否部署，请刷新页面后再试。'
+    case 'MATERIAL_PENDING':
+      return '部分图片素材尚未准备好，请在对话中让派蒙处理后再部署。'
+    case 'PUBLICATION_PENDING':
+      return '上一次部署仍在处理中，请稍后刷新页面再试。'
+    default:
+      return '当前无法部署，请刷新页面后再试。'
+  }
+}
+
+function refreshWorkspaceStatus(page: ChatPage, restart = false): Promise<void> | undefined {
+  if (page.signal.aborted || (!isOwner.value && !isAdmin.value)) return
+  clearTimeout(writerPollTimer)
+  if (restart) {
+    writerPollDelay = WRITER_POLL_DELAY
+    if (statusRequest) statusNeedsRefresh = true
+  }
+  if (statusRequest) return statusRequest
+
+  workspaceStatusLoading.value = true
+  statusRequest = (async () => {
+    do {
+      statusNeedsRefresh = false
+      let status: API.WorkspaceStatus | undefined
+      try {
+        const { data } = await getWorkspaceStatus(page.appId, page.signal)
+        if (data.code === 0) status = data.data
+      } catch {
+        // 查询异常同样显示未知，已知的停止门槛保持到明确释放。
+      }
+      if (page.signal.aborted) return
+      if (statusNeedsRefresh) continue
+      workspaceStatus.value = status
+      if (status?.writerPending === true) writerPending.value = true
+      if (status?.writerPending === false && status.repositoryState !== 'unknown') {
+        writerPending.value = false
+      }
+      if (status) deploymentConflict.value = ''
+    } while (statusNeedsRefresh)
+  })().finally(() => {
+    if (page.signal.aborted) return
+    statusRequest = undefined
+    if (statusNeedsRefresh) return refreshWorkspaceStatus(page)
+    workspaceStatusLoading.value = false
+    if (writerPending.value && (writerStopping.value || !isGenerating.value)) {
+      const delay = writerPollDelay
+      writerPollDelay = Math.min(MAX_WRITER_POLL_DELAY, writerPollDelay * 2)
+      writerPollTimer = setTimeout(() => {
+        void refreshWorkspaceStatus(page)
+      }, delay)
+    }
+  })
+  return statusRequest
+}
+
+function resetWorkspaceStatus() {
+  clearTimeout(writerPollTimer)
+  writerPollTimer = undefined
+  statusRequest = undefined
+  statusNeedsRefresh = false
+  workspaceStatus.value = undefined
+  workspaceStatusLoading.value = false
+  writerPending.value = false
+  deploymentConflict.value = ''
+  writerPollDelay = WRITER_POLL_DELAY
+}
+
+function refreshAfterTask(page: ChatPage) {
+  writerPending.value = true
+  // 任务终态后，先前的生成中状态已失效。
+  if (workspaceStatus.value?.hasActiveTask) workspaceStatus.value = undefined
+  void refreshWorkspaceStatus(page, true)
+}
+
 async function readActiveTask(page: ChatPage, timeout?: number) {
   const res = await getActiveChatTask(page.appId, page.signal, timeout)
   if (res.data.code !== 0) throw new Error(res.data.message || '查询生成任务失败')
@@ -1070,6 +1238,7 @@ async function fetchAppInfo(page: ChatPage, initial?: Draft) {
     return
   }
 
+  const statusRead = refreshWorkspaceStatus(page)
   try {
     if (!isOwner.value) {
       await loadChatHistory(page)
@@ -1085,6 +1254,7 @@ async function fetchAppInfo(page: ChatPage, initial?: Draft) {
     if (page.signal.aborted) return
 
     if (latestTask?.resultCommitted && !isRunning(latestTask)) {
+      if (firstTask?.taskId === latestTask.taskId && isRunning(firstTask)) refreshAfterTask(page)
       await loadChatHistory(page)
       if (page.signal.aborted) return
     }
@@ -1103,7 +1273,10 @@ async function fetchAppInfo(page: ChatPage, initial?: Draft) {
         historyMessages.value.length === 0 &&
         Boolean(appInfo.value.initPrompt || initial?.attachments.length)
       if (canStartInitial.value && initial) {
-        await submitTask(page, { ...initial, content: appInfo.value.initPrompt ?? '' }, true)
+        await statusRead
+        if (!page.signal.aborted && !writerPending.value) {
+          await submitTask(page, { ...initial, content: appInfo.value.initPrompt ?? '' }, true)
+        }
       }
     }
     scrollToBottom(page)
@@ -1217,6 +1390,7 @@ async function retryPending() {
 }
 
 async function submitTask(page: ChatPage, draft: Draft, initial = false) {
+  if (page.signal.aborted || writerPending.value) return
   submitting.value = true
   const { content, requestId, orderedImageIds } = draft
   const submittingDraft =
@@ -1236,6 +1410,13 @@ async function submitTask(page: ChatPage, draft: Draft, initial = false) {
     if (page.signal.aborted) return
 
     const result = res.data.data
+    if (result?.code === 'WRITER_PENDING' || result?.code === 'PUBLICATION_PENDING') {
+      if (submittingDraft) confirmationRequired.value = false
+      if (result.code === 'WRITER_PENDING') writerPending.value = true
+      void refreshWorkspaceStatus(page, true)
+      message.warning(deployReasonText(result.code))
+      return
+    }
     if (res.data.code !== 0) {
       if (submittingDraft) confirmationRequired.value = false
       throw new Error(res.data.message || '提交生成任务失败，请重试')
@@ -1270,6 +1451,9 @@ async function submitTask(page: ChatPage, draft: Draft, initial = false) {
     }
 
     if (result.status && !isRunning(result)) {
+      if (finishedTaskEvents.has(result.taskId)) return
+      finishedTaskEvents.set(result.taskId, result.taskId)
+      refreshAfterTask(page)
       await loadChatHistory(page)
       void restorePreview(
         page,
@@ -1330,7 +1514,13 @@ function subscribeTaskStream(
   snapshot?: { status?: API.ChatTaskStatus; startedAt?: string },
   accepted?: Draft,
 ) {
-  if (page.signal.aborted || (liveTask.value?.id === taskId && liveTask.value.running)) return
+  if (
+    page.signal.aborted ||
+    finishedTaskEvents.has(taskId) ||
+    (liveTask.value?.id === taskId && liveTask.value.running)
+  ) {
+    return
+  }
   closeTaskStream()
   clearCancellation(liveTask.value)
   // 首轮没有导航附件时，后端仍可能用创建应用时保存的图片补齐。
@@ -1462,6 +1652,7 @@ function connectTaskStream(page: ChatPage, task: TaskSession) {
   } as const
   for (const [event, status] of Object.entries(terminalEvents)) {
     listen<API.ChatTaskTerminalEvent>(event, (payload) => {
+      if (payload.eventId && finishedTaskEvents.get(payload.taskId) === payload.eventId) return
       if (payload.status === status) {
         void finishTask(page, task, {
           terminal: payload,
@@ -1576,6 +1767,7 @@ async function stopGeneration() {
     ) {
       throw new Error(result?.message || data.message || '无法停止生成，请重试')
     }
+    void refreshWorkspaceStatus(page, true)
     cancelTimer = setTimeout(() => void confirmCancellation(page, task), CANCEL_CONFIRM_DELAY)
   } catch (error) {
     if (!taskIsCurrent(page, task)) return
@@ -1627,6 +1819,8 @@ async function finishTask(
   const { previewTaskId, error, terminal, timeout } = result
   const outcome = terminal?.status ?? result.outcome
   const cancelled = outcome === 'cancelled'
+  finishedTaskEvents.set(task.id, terminal?.eventId ?? task.lastEventId ?? '')
+  refreshAfterTask(page)
   closeTaskStream()
   clearCancellation(task)
   task.running = false
@@ -1659,7 +1853,7 @@ async function finishTask(
   tasksAwaitingHistory.value.push(task)
   liveTask.value = undefined
   checkingTask.value = true
-  if (previewTaskId && !cancelled) void restorePreview(page, previewTaskId, task.assistant)
+  void restorePreview(page, previewTaskId, task.assistant)
 
   const loaded = await loadChatHistory(page, { timeout })
   if (page.signal.aborted) return
@@ -1676,33 +1870,51 @@ function makePreviewUrl(taskId?: string) {
   return url && taskId ? `${url}?${new URLSearchParams({ task: taskId })}` : url
 }
 
-async function restorePreview(page: ChatPage, taskId?: string, reading?: Message) {
-  if (page.signal.aborted || (previewUrl.value && !taskId)) return
-  const url = makePreviewUrl(taskId)
-  if (!url || url === previewUrl.value) return
+async function restorePreview(page: ChatPage, taskId?: string, reading?: Message, reload = false) {
+  if (page.signal.aborted) return
+  const currentUrl = taskId ? makePreviewUrl(taskId) : previewUrl.value || makePreviewUrl()
+  if (!currentUrl) return
   const requestId = ++previewRequest
+  const url = new URL(currentUrl)
+  if (reload) url.searchParams.set('refresh', `${Date.now()}-${requestId}`)
+  previewChecking.value = true
   try {
-    const response = await fetch(url, {
+    const response = await fetch(url.href, {
       credentials: 'omit',
       cache: 'no-store',
       signal: page.signal,
     })
     void response.body?.cancel().catch(() => {})
     const isHtml = response.headers.get('content-type')?.startsWith('text/html')
-    if (response.ok && isHtml && !page.signal.aborted && requestId === previewRequest) {
+    if (page.signal.aborted || requestId !== previewRequest) return
+    if (response.ok && isHtml) {
       visualEditor.disconnect()
-      previewUrl.value = url
+      previewUrl.value = url.href
       previewKey.value++
-      scrollToBottom(page, reading)
+      if (!reload) scrollToBottom(page, reading)
+    } else if (response.status === 404 || response.status === 409) {
+      visualEditor.disconnect()
+      previewUrl.value = ''
     }
   } catch {
-    // 探测失败时，已有预览保持可见。
+    // 请求异常时保留已打开的预览，仍可再次刷新。
+  } finally {
+    if (!page.signal.aborted && requestId === previewRequest) previewChecking.value = false
   }
 }
 
 function refreshPreview() {
-  visualEditor.disconnect()
-  previewKey.value++
+  const page = getCurrentPage()
+  if (page && appInfo.value) void restorePreview(page, undefined, undefined, true)
+}
+
+function restoreBrowserPage(event: PageTransitionEvent) {
+  if (!event.persisted) return
+  const page = getCurrentPage()
+  if (page) void refreshWorkspaceStatus(page, true)
+  refreshPreview()
+  const task = liveTask.value
+  if (page && task?.running) void recoverTask(page, task)
 }
 
 function handleChatKey(event: KeyboardEvent) {
@@ -1826,8 +2038,7 @@ const downloadCode = async () => {
 // 部署应用
 const deployApp = async () => {
   const page = getCurrentPage()
-  if (!page || !isOwner.value || deploying.value) return
-  if (!previewUrl.value && !appInfo.value?.deployKey) return
+  if (!page || !canDeploy.value) return
   if (!getDeployBaseUrl()) {
     message.error('发布地址配置无效，请联系管理员')
     return
@@ -1849,8 +2060,19 @@ const deployApp = async () => {
     showDeployNotice.value = true
     deployNoticeTimer = setTimeout(dismissDeployNotice, 5000)
   } catch (error) {
-    if (!page.signal.aborted) {
-      message.error('部署失败：' + (error instanceof Error ? error.message : '请重试'))
+    if (page.signal.aborted) return
+    const response = isAxiosError<API.WorkspaceConflict>(error) ? error.response : undefined
+    if (response?.status === 409) {
+      const body = response.data
+      const reason = body?.data?.reasonCode || body?.reasonCode
+      deploymentConflict.value = reason || 'UNKNOWN_CONFLICT'
+      if (reason === 'WRITER_PENDING') writerPending.value = true
+      message.warning(deployReasonText(reason))
+      void refreshWorkspaceStatus(page, true)
+    } else {
+      const detail =
+        response?.data?.message || (error instanceof Error ? error.message : '请重试')
+      message.error('部署失败：' + detail)
     }
   } finally {
     if (!page.signal.aborted) deploying.value = false
@@ -1967,6 +2189,7 @@ async function loadWorkspace(page: ChatPage, initial?: Draft) {
   workspaceRetryable.value = false
   try {
     await fetchAppInfo(page, initial)
+    if (!page.signal.aborted) await statusRequest
   } finally {
     if (!page.signal.aborted) checkingTask.value = false
   }
@@ -1994,6 +2217,8 @@ watch(
       })
     }
     pageController?.abort()
+    resetWorkspaceStatus()
+    finishedTaskEvents.clear()
     closeTaskStream()
     clearCancellation()
     stopResize()
@@ -2021,6 +2246,7 @@ watch(
     visualEditor.disconnect()
     draftRevision = saved?.revision ?? 0
     previewUrl.value = ''
+    previewChecking.value = false
     previewOpen.value = saved?.previewOpen ?? true
     deployUrl.value = ''
     deploying.value = false
@@ -2039,6 +2265,7 @@ watch(
 
 onMounted(() => {
   window.addEventListener('message', onPreviewMessage)
+  window.addEventListener('pageshow', restoreBrowserPage)
   const grid = workspaceGrid.value
   if (grid) {
     workspaceWidth.value = grid.clientWidth
@@ -2053,12 +2280,14 @@ onMounted(() => {
 onUnmounted(() => {
   projectsController?.abort()
   pageController?.abort()
+  resetWorkspaceStatus()
   closeTaskStream()
   clearCancellation()
   visualEditor.disconnect()
   workspaceObserver?.disconnect()
   dismissDeployNotice()
   window.removeEventListener('message', onPreviewMessage)
+  window.removeEventListener('pageshow', restoreBrowserPage)
 })
 </script>
 

@@ -2,7 +2,7 @@ import asyncio
 from collections.abc import AsyncIterator
 from contextlib import aclosing
 from datetime import UTC, datetime
-from typing import Annotated, Self
+from typing import Annotated, Literal, Self
 from uuid import UUID
 
 from anyio import CancelScope, create_task_group
@@ -43,6 +43,7 @@ class GenerationBody(BaseModel):
     attachments: Attachments | None = None
     executionToken: SecretStr | None = None
     memory: MemoryContext | None = None
+    workspaceMode: Literal["legacy", "direct"] = "legacy"
 
     @model_validator(mode="after")
     def validate_image_execution(self) -> Self:
@@ -131,7 +132,7 @@ class _RunResponse(StreamingResponse):
         )
         return GenerationRun(
             app_id, body.taskId, body.codeGenType, user_message, body.attachments, self.token,
-            memory=body.memory, input_message=body.message,
+            memory=body.memory, input_message=body.message, direct=body.workspaceMode == "direct",
         )
 
     async def _stream(self) -> AsyncIterator[str]:
@@ -181,7 +182,8 @@ class _RunResponse(StreamingResponse):
             pass
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        handle = self.registry.register(self.generation.taskId)
+        body = self.generation
+        handle = self.registry.register(body.taskId, app_id=int(body.appId) if body.workspaceMode == "direct" else None)
         if handle is None:
             await JSONResponse({"detail": "此生成任务正在执行或已取消"}, status_code=409)(scope, receive, send)
             return

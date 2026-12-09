@@ -11,6 +11,7 @@ from app.agent.execution_authorizer import ExecutionAuthorizer
 from app.agent.responses import ResponsesModel
 from app.agent.run_registry import RunRegistry
 from app.agent.runner import GenerationRunner
+from app.agent.workspace_callbacks import WorkspaceCallbacks
 from app.api import internal_generation, internal_history, internal_input, internal_routing
 from app.config import Settings
 from app.db.connection import create_engine
@@ -42,6 +43,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             max_process_items=config.max_process_items,
             private_image_bucket=config.cos_private_client_bucket,
             image_client=ImageAttachmentClient(config),
+            workspace_callbacks=WorkspaceCallbacks(config),
         )
         engine = create_engine(config.postgres_url)
         try:

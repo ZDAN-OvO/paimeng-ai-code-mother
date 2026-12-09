@@ -356,7 +356,7 @@ function composeArgs(args) {
 }
 
 function compose(args, { quiet = false, jar } = {}) {
-  const env = { ...process.env, PAIMENG_DOCKER_STAGING_HOST: join(ROOT, 'tmp', 'code_staging').replaceAll('\\', '/') }
+  const env = { ...process.env, PAIMENG_DOCKER_OUTPUT_HOST: join(ROOT, 'tmp', 'code_output').replaceAll('\\', '/') }
   if (jar) env.PAIMENG_LOCAL_JAR = jar.path
   const result = runSync('docker', composeArgs(args), {
     env,

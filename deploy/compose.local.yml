@@ -17,7 +17,7 @@ services:
     ports:
       - "127.0.0.1:8123:8123"
     volumes:
-      # 临时目录、正式目录和备份必须在同一挂载内，保证交付与回退可原子重命名。
+      # 发布准备区和公开目录共用宿主文件系统，支持同盘切换。
       - ../tmp:/workspace
       - type: bind
         source: ${PAIMENG_LOCAL_JAR:-../paimeng-backend/target/paimeng-ai-code-mother-0.0.1-SNAPSHOT.jar}
@@ -40,12 +40,12 @@ services:
     init: true
     environment:
       PAIMENG_WORKSPACE_ROOT: /workspace
-      PAIMENG_DOCKER_STAGING_HOST: ${PAIMENG_DOCKER_STAGING_HOST:-}
+      PAIMENG_DOCKER_OUTPUT_HOST: ${PAIMENG_DOCKER_OUTPUT_HOST:-}
       JAVA_BACKEND_BASE_URL: http://backend:8123/api
     ports:
       - "127.0.0.1:8000:8000"
     volumes:
-      - ../tmp/code_staging:/workspace/code_staging
+      - ../tmp/code_output:/workspace/code_output
       - /var/run/docker.sock:/var/run/docker.sock
       - type: bind
         source: ../paimeng-agent-service/.env
