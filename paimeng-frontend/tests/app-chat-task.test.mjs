@@ -503,6 +503,60 @@ test('发布地址配置无效时提示并且不提交部署请求', async (t) =
   assert.deepEqual(tab.notices, [{ type: 'error', text: '发布地址配置无效，请联系管理员' }])
 })
 
+test('预览侧栏在无产物时常驻，可独立收起且预览就绪不覆盖收起选择', async (t) => {
+  let available = false
+  const tab = mountChat(t, {
+    renderWorkspace: true,
+    active: () => null,
+    history: () => oldHistory,
+    previewExists: () => available,
+  })
+  const { byClass, findAll } = tab.auditView
+  const toggle = () => findAll((node) => node.props['aria-controls'] === 'workspace-preview')[0]
+  await flush()
+  assert.equal(byClass('preview-section').length, 1)
+  assert.match(treeText(byClass('preview-empty')[0]), /生成网页后会显示在这里/)
+  assert.equal(findAll((node) => node.tag === 'iframe').length, 0)
+  assert.equal(toggle().props['aria-expanded'], true)
+  assert.equal(findAll((node) => node.props['aria-label'] === '新窗口打开')[0].props.disabled, true)
+
+  toggle().props.onClick()
+  await flush()
+  assert.equal(byClass('preview-section').length, 0)
+  assert.equal(toggle().props['aria-label'], '展开预览')
+  available = true
+  tab.state.refreshPreview()
+  await flush()
+  const refreshed = new URL(tab.state.previewUrl)
+  assert.equal(refreshed.origin + refreshed.pathname, preview)
+  assert.equal(refreshed.searchParams.has('refresh'), true)
+  assert.equal(byClass('preview-section').length, 0)
+
+  toggle().props.onClick()
+  await flush()
+  assert.equal(byClass('preview-section').length, 1)
+  assert.equal(byClass('preview-empty').length, 0)
+  assert.equal(findAll((node) => node.tag === 'iframe')[0].props.src, tab.state.previewUrl)
+  assert.equal(findAll((node) => node.props['aria-label'] === '新窗口打开')[0].props.disabled, false)
+})
+
+test('未选择作品时也能展开和收起预览空状态', async (t) => {
+  const tab = mountChat(t, {
+    renderWorkspace: true,
+    routeId: '',
+    active: () => null,
+    history: () => [],
+  })
+  await flush()
+  const { byClass, findAll } = tab.auditView
+  assert.equal(byClass('preview-section').length, 1)
+  assert.match(treeText(byClass('preview-empty')[0]), /选择作品后查看预览/)
+  assert.equal(findAll((node) => node.props['aria-label'] === '刷新预览')[0].props.disabled, true)
+  tab.state.togglePreview()
+  await flush()
+  assert.equal(byClass('preview-section').length, 0)
+})
+
 test('工作区版本、未提交改动和收存独立渲染，所有者部署以服务端状态为准', async (t) => {
   let current = workspaceStatus({
     hasUncommitted: true,

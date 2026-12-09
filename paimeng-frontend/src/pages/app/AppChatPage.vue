@@ -99,7 +99,6 @@
           <CloudUploadOutlined aria-hidden="true" /> {{ deploying ? '部署中…' : '部署' }}
         </button>
         <button
-          v-if="previewUrl"
           type="button"
           class="quiet-control panel-toggle"
           aria-controls="workspace-preview"
@@ -195,7 +194,7 @@
             <span v-if="!isOwner" class="preview-status">只读</span>
             <span class="preview-status">{{ previewUrl ? '预览已就绪' : '等待预览' }}</span>
             <button
-              v-if="!previewUrl"
+              v-if="!previewUrl && !previewVisible"
               type="button"
               class="icon-control"
               aria-label="刷新预览"
@@ -499,7 +498,7 @@
                   class="icon-control"
                   title="刷新预览"
                   aria-label="刷新预览"
-                  :disabled="previewChecking"
+                  :disabled="previewChecking || !appInfo"
                   @click="refreshPreview"
                 >
                   <ReloadOutlined />
@@ -509,6 +508,7 @@
                   class="icon-control"
                   title="新窗口打开"
                   aria-label="新窗口打开"
+                  :disabled="!previewUrl"
                   @click="openInNewTab"
                 >
                   <ExportOutlined />
@@ -517,12 +517,19 @@
             </div>
           </template>
           <iframe
+            v-if="previewUrl"
             :key="previewKey"
             ref="previewFrame"
             :src="previewUrl"
             title="网站预览"
             @load="onIframeLoad"
           />
+          <div v-else class="workspace-empty preview-empty" role="status">
+            <DesktopOutlined aria-hidden="true" />
+            <p>
+              {{ previewChecking ? '正在检查预览…' : appId ? '生成网页后会显示在这里' : '选择作品后查看预览' }}
+            </p>
+          </div>
         </WorkspacePreview>
       </section>
     </div>
@@ -840,7 +847,7 @@ const previewAddress = computed(() => {
 const phonePreview = ref(false)
 const projectsOpen = ref(true)
 const previewOpen = ref(true)
-const previewVisible = computed(() => Boolean(previewUrl.value) && previewOpen.value)
+const previewVisible = computed(() => previewOpen.value)
 const projectsToggleLabel = computed(() => (projectsOpen.value ? '收起作品列表' : '展开作品列表'))
 const previewToggleLabel = computed(() => (previewVisible.value ? '收起预览' : '展开预览'))
 const workspaceGrid = ref<HTMLElement>()

@@ -381,6 +381,13 @@
 .preview-section {
   container-type: inline-size;
 }
+.preview-empty {
+  height: 100%;
+  font-size: 13px;
+}
+.preview-empty p {
+  margin: 0;
+}
 .preview-toolbar {
   display: grid;
   grid-template-columns: auto minmax(0, 330px) auto;
