@@ -1,5 +1,8 @@
 BEGIN;
 
+-- 旧源码历史使用另一套路径布局，由下面的工作区模式约束接管。
+ALTER TABLE generation_task DROP CONSTRAINT IF EXISTS generation_task_source_location;
+
 ALTER TABLE generation_task
     ALTER COLUMN staging_path DROP NOT NULL,
     ALTER COLUMN current_path DROP NOT NULL,
