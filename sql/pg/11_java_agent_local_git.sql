@@ -2,6 +2,7 @@ BEGIN;
 
 ALTER TABLE generation_task
     ALTER COLUMN staging_path DROP NOT NULL,
+    ALTER COLUMN current_path DROP NOT NULL,
     ALTER COLUMN backup_path DROP NOT NULL,
     ADD COLUMN IF NOT EXISTS workspace_mode VARCHAR(16) NOT NULL DEFAULT 'legacy',
     ADD COLUMN IF NOT EXISTS writer_pending BOOLEAN NOT NULL DEFAULT FALSE,
@@ -42,8 +43,11 @@ ALTER TABLE generation_task
 ALTER TABLE generation_task
     ADD CONSTRAINT generation_task_workspace_mode_check
     CHECK (
-        (workspace_mode = 'legacy' AND staging_path IS NOT NULL AND backup_path IS NOT NULL AND NOT writer_pending)
-        OR (workspace_mode = 'direct' AND staging_path IS NULL AND backup_path IS NULL)
+        (workspace_mode = 'legacy' AND NOT writer_pending AND (
+            (staging_path IS NOT NULL AND current_path IS NOT NULL AND backup_path IS NOT NULL)
+            OR (status IN ('SUCCEEDED', 'FAILED', 'CANCELLED') AND result_committed AND cleaned_at IS NOT NULL)
+        ))
+        OR (workspace_mode = 'direct' AND current_path IS NOT NULL AND staging_path IS NULL AND backup_path IS NULL)
     );
 
 CREATE TABLE IF NOT EXISTS workspace_publication (

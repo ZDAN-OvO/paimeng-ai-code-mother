@@ -704,7 +704,7 @@ public class GenerationTaskStore {
                 GenerationTask.Status.valueOf(row.getString("status")),
                 phase == null ? null : GenerationTask.Phase.valueOf(phase), row.getString("commit_payload"),
                 row.getString("failure_code"), row.getString("failure_message"), new WorkspaceStagingManager.Paths(
-                nullablePath(row.getString("staging_path")), Path.of(row.getString("current_path")),
+                nullablePath(row.getString("staging_path")), nullablePath(row.getString("current_path")),
                 nullablePath(row.getString("backup_path"))), row.getObject("had_current", Boolean.class),
                 row.getTimestamp("started_at") != null, row.getBoolean("result_committed"),
                 cancelRequestedAt == null ? null : cancelRequestedAt.toInstant(ZoneOffset.UTC),
