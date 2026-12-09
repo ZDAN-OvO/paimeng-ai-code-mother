@@ -192,6 +192,9 @@
           <h2 id="chat-title">对话</h2>
           <div class="chat-preview-status">
             <span v-if="!isOwner" class="preview-status">只读</span>
+            <span v-if="writerStopping || liveTask?.cancelling" class="preview-status" role="status">
+              正在停止生成…
+            </span>
             <span class="preview-status">{{ previewUrl ? '预览已就绪' : '等待预览' }}</span>
             <button
               v-if="!previewUrl && !previewVisible"
@@ -206,47 +209,6 @@
             </button>
           </div>
         </div>
-        <section class="workspace-version" aria-label="工作区状态">
-          <div class="workspace-version-heading">
-            <strong>当前版本</strong>
-            <button
-              type="button"
-              class="icon-control"
-              aria-label="刷新工作区状态"
-              title="刷新工作区状态"
-              :disabled="workspaceStatusLoading"
-              @click="retryWorkspaceStatus"
-            >
-              <ReloadOutlined />
-            </button>
-          </div>
-          <div class="workspace-version-details" role="status">
-            <template v-if="workspaceStatus?.repositoryState === 'ready'">
-              <span v-if="workspaceStatus.headCommit">
-                <code>{{ workspaceStatus.headCommit.shortHash }}</code>
-                {{ workspaceStatus.headCommit.message }}
-              </span>
-              <span v-else>尚无提交</span>
-              <span v-if="workspaceStatus.hasUncommitted === true">有未提交的改动</span>
-              <span v-else-if="workspaceStatus.hasUncommitted === false">无未提交的改动</span>
-              <span v-if="workspaceStatus.stashCount != null">
-                已收存 {{ workspaceStatus.stashCount }} 项
-              </span>
-            </template>
-            <span v-else-if="workspaceStatus?.repositoryState === 'uninitialized'">
-              {{ isOwner ? '尚未初始化，可在对话中请派蒙初始化并验证。' : '尚未初始化' }}
-            </span>
-            <span v-else>
-              {{
-                workspaceStatusLoading && !workspaceStatus
-                  ? '正在读取工作区状态…'
-                  : '工作区状态未知'
-              }}
-            </span>
-            <span v-if="writerStopping">正在停止，等待工作区写入退出。</span>
-            <span v-else-if="isOwner && deploymentReason">{{ deploymentReason }}</span>
-          </div>
-        </section>
         <div ref="messagesContainer" class="messages-container">
           <div v-if="hasMoreHistory" class="history-control">
             <button
@@ -1149,23 +1111,21 @@ function deployReasonText(reason?: string | null) {
     case 'TASK_ACTIVE':
       return '生成结束后可部署。'
     case 'WRITER_PENDING':
-      return '正在停止，等待工作区写入退出。'
+      return '正在停止生成，请稍候。'
     case 'WORKSPACE_UNINITIALIZED':
-      return '请先在对话中让派蒙初始化并验证工作区。'
     case 'NO_COMMIT':
-      return '请先在对话中完成并验证一个版本。'
-    case 'WORKSPACE_DIRTY':
-      return '当前有未提交的改动，请在对话中处理后再部署。'
-    case 'WORKSPACE_UNKNOWN':
-      return '请刷新工作区状态后再部署。'
     case 'BUILD_UNVERIFIED':
-      return '请在对话中让派蒙验证当前版本的产物。'
+      return '请在对话中让派蒙验证当前网页并准备部署。'
+    case 'WORKSPACE_DIRTY':
+      return '网页有改动待验证，请在对话中让派蒙处理后再部署。'
+    case 'WORKSPACE_UNKNOWN':
+      return '暂时无法确认能否部署，请刷新页面后再试。'
     case 'MATERIAL_PENDING':
-      return '有素材待公开，请在对话中继续处理。'
+      return '部分图片素材尚未准备好，请在对话中让派蒙处理后再部署。'
     case 'PUBLICATION_PENDING':
-      return '上一轮发布正在等待恢复，请稍后刷新状态。'
+      return '上一次部署仍在处理中，请稍后刷新页面再试。'
     default:
-      return '当前无法部署，请刷新工作区状态后重试。'
+      return '当前无法部署，请刷新页面后再试。'
   }
 }
 
@@ -1212,11 +1172,6 @@ function refreshWorkspaceStatus(page: ChatPage, restart = false): Promise<void> 
     }
   })
   return statusRequest
-}
-
-function retryWorkspaceStatus() {
-  const page = getCurrentPage()
-  if (page) void refreshWorkspaceStatus(page, true)
 }
 
 function resetWorkspaceStatus() {
@@ -1946,9 +1901,9 @@ function refreshPreview() {
 
 function restoreBrowserPage(event: PageTransitionEvent) {
   if (!event.persisted) return
-  retryWorkspaceStatus()
-  refreshPreview()
   const page = getCurrentPage()
+  if (page) void refreshWorkspaceStatus(page, true)
+  refreshPreview()
   const task = liveTask.value
   if (page && task?.running) void recoverTask(page, task)
 }
@@ -2103,7 +2058,7 @@ const deployApp = async () => {
       const reason = body?.data?.reasonCode || body?.reasonCode
       deploymentConflict.value = reason || 'UNKNOWN_CONFLICT'
       if (reason === 'WRITER_PENDING') writerPending.value = true
-      message.warning(reason ? deployReasonText(reason) : body?.message || deployReasonText())
+      message.warning(deployReasonText(reason))
       void refreshWorkspaceStatus(page, true)
     } else {
       const detail =

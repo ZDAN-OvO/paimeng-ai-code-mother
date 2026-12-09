@@ -298,6 +298,11 @@ function mountChat(t, server) {
     auditView: view,
     notices,
     unmount,
+    restoreFromBrowserCache() {
+      const event = new Event('pageshow')
+      Object.defineProperty(event, 'persisted', { value: true })
+      browser.dispatchEvent(event)
+    },
     pendingTimers: () => [...timers.values()].map(({ delay }) => delay),
     runTimers(onlyDelay) {
       for (const [id, { callback, delay }] of [...timers]) {
@@ -557,7 +562,7 @@ test('未选择作品时也能展开和收起预览空状态', async (t) => {
   assert.equal(byClass('preview-section').length, 0)
 })
 
-test('工作区版本、未提交改动和收存独立渲染，所有者部署以服务端状态为准', async (t) => {
+test('对话隐藏内部版本状态，所有者部署仍以服务端状态为准', async (t) => {
   let current = workspaceStatus({
     hasUncommitted: true,
     stashCount: 2,
@@ -572,51 +577,55 @@ test('工作区版本、未提交改动和收存独立渲染，所有者部署�
     previewExists: () => false,
     deploy: () => response('http://localhost/first'),
   })
-  const { byClass, findAll } = tab.auditView
-  const details = () => treeText(byClass('workspace-version-details')[0])
+  const { root, byClass, findAll } = tab.auditView
+  const assertInternalStatusHidden = () => {
+    assert.equal(byClass('workspace-version').length, 0)
+    assert.equal(findAll((node) => ['工作区状态', '刷新工作区状态'].includes(node.props['aria-label'])).length, 0)
+    assert.doesNotMatch(treeText(root), /当前版本|abc1234|已有版本|未提交|收存|尚无提交|初始化|工作区状态/)
+  }
   const deployButton = () => byClass('deploy-control')[0]
   await flush()
-  assert.match(details(), /abc1234.*已有版本/)
-  assert.match(details(), /有未提交的改动/)
-  assert.match(details(), /已收存 2 项/)
-  assert.match(details(), /请在对话中处理后再部署/)
+  assertInternalStatusHidden()
   assert.equal(deployButton().props.disabled, true)
+  assert.match(deployButton().props.title, /网页有改动待验证.*对话/)
   assert.equal(findAll((node) => node.props['aria-label'] === '刷新预览').length, 1)
 
   current = workspaceStatus({ stashCount: 2 })
-  tab.state.retryWorkspaceStatus()
+  tab.restoreFromBrowserCache()
   await flush()
-  assert.match(details(), /无未提交的改动/)
-  assert.match(details(), /已收存 2 项/)
+  assertInternalStatusHidden()
   assert.equal(deployButton().props.disabled, false)
   assert.equal(tab.state.previewUrl, '')
   await deployButton().props.onClick()
   await flush()
   assert.equal(tab.state.deployUrl, 'https://publish.test/first')
 
-  for (const [repositoryState, reasonCode, text] of [
-    ['uninitialized', 'WORKSPACE_UNINITIALIZED', '尚未初始化，可在对话中请派蒙初始化并验证'],
-    ['ready', 'NO_COMMIT', '尚无提交'],
-    ['unknown', 'WORKSPACE_UNKNOWN', '工作区状态未知'],
+  for (const [repositoryState, reasonCode, hint] of [
+    ['uninitialized', 'WORKSPACE_UNINITIALIZED', /对话.*验证当前网页/],
+    ['ready', 'NO_COMMIT', /对话.*验证当前网页/],
+    ['unknown', 'WORKSPACE_UNKNOWN', /刷新页面后再试/],
   ]) {
     current = workspaceStatus({
       repositoryState, headCommit: null, hasUncommitted: null, stashCount: null,
       deployable: false, reasonCode,
     })
-    tab.state.retryWorkspaceStatus()
+    tab.restoreFromBrowserCache()
     await flush()
-    assert.ok(details().includes(text))
-    assert.equal(tab.state.isChatBusy, false, '仍可在对话中初始化、验证或查询状态')
+    assertInternalStatusHidden()
+    assert.equal(tab.state.isChatBusy, false, '仍可在对话中请派蒙处理')
     const redeploy = byClass('deploy-menu-action').find((button) => treeText(button).trim() === '重新部署')
     assert.equal(redeploy.props.disabled, true)
+    assert.match(redeploy.props.title, hint)
+    assert.doesNotMatch(redeploy.props.title, /Git|提交|收存|初始化|工作区/)
     assert.equal(findAll((node) => node.props.href === 'https://publish.test/first').length, 1)
   }
 })
 
-test('真实 HTTP 409 的根级和嵌套原因码均刷新部署状态并保留发布链接', async (t) => {
+test('真实 HTTP 409 刷新部署状态并保留发布链接，提示只使用面向用户的文案', async (t) => {
   for (const [body, reasonCode, hint] of [
-    [{ reasonCode: 'BUILD_UNVERIFIED' }, 'BUILD_UNVERIFIED', /验证当前版本的产物/],
-    [{ data: { reasonCode: 'MATERIAL_PENDING' } }, 'MATERIAL_PENDING', /有素材待公开/],
+    [{ reasonCode: 'BUILD_UNVERIFIED' }, 'BUILD_UNVERIFIED', /验证当前网页/],
+    [{ data: { reasonCode: 'MATERIAL_PENDING' } }, 'MATERIAL_PENDING', /图片素材.*对话/],
+    [{ message: '请先提交 Git 工作区' }, null, /刷新页面后再试/],
   ]) {
     let current = workspaceStatus()
     const tab = mountChat(t, {
@@ -637,6 +646,7 @@ test('真实 HTTP 409 的根级和嵌套原因码均刷新部署状态并保留�
     await flush()
     assert.deepEqual(tab.notices.map(({ type }) => type), ['warning'])
     assert.match(tab.notices[0].text, hint)
+    assert.doesNotMatch(tab.notices[0].text, /Git|提交|收存|初始化|工作区/)
     assert.match(tab.state.deploymentReason, hint)
     assert.equal(tab.state.deploying, false)
     assert.equal(tab.state.canDeploy, false)
@@ -651,6 +661,7 @@ test('超过旧轮询预算后仍等待写入权释放，查询未知时保护�
   let resolvePoll
   let submissions = 0
   const tab = mountChat(t, {
+    renderWorkspace: true,
     routerState: { initialChat: { appId } },
     active: () => null,
     history: () => [],
@@ -667,6 +678,12 @@ test('超过旧轮询预算后仍等待写入权释放，查询未知时保护�
   assert.equal(tab.state.isChatBusy, true)
   assert.equal(tab.state.canDeploy, false)
   assert.match(tab.state.deploymentReason, /正在停止/)
+  const { root, findAll } = tab.auditView
+  const sendButton = () => findAll((node) => node.props['aria-label'] === '发送消息')[0]
+  const stoppingNotice = () =>
+    findAll((node) => node.props.role === 'status' && treeText(node).includes('正在停止生成'))
+  assert.equal(stoppingNotice().length, 1)
+  assert.equal(sendButton().props.disabled, true)
   tab.state.userInput = '保留草稿'
   await tab.state.sendMessage()
   await tab.state.startInitial()
@@ -693,6 +710,7 @@ test('超过旧轮询预算后仍等待写入权释放，查询未知时保护�
   assert.ok(statusReads().every(({ timeout }) => timeout === 5000))
   assert.deepEqual(tab.pendingTimers(), [30000])
   assert.equal(tab.state.canDeploy, false)
+  assert.equal(stoppingNotice().length, 1)
 
   current = workspaceStatus()
   tab.runTimers(30000)
@@ -700,6 +718,9 @@ test('超过旧轮询预算后仍等待写入权释放，查询未知时保护�
   assert.equal(tab.state.isChatBusy, false)
   assert.equal(tab.state.canDeploy, true)
   assert.deepEqual(tab.pendingTimers(), [])
+  assert.equal(stoppingNotice().length, 0)
+  assert.doesNotMatch(treeText(root), /正在停止生成/)
+  assert.equal(sendButton().props.disabled, false)
   await tab.state.sendMessage()
   assert.equal(submissions, 1)
 })
@@ -810,9 +831,7 @@ test('Vue 缺少预览产物时仍可刷新，浏览器恢复和已有预览刷�
   assert.equal(tab.previewRequests.length, 3)
 
   hasArtifact = false
-  const restore = new Event('pageshow')
-  Object.defineProperty(restore, 'persisted', { value: true })
-  tab.browser.dispatchEvent(restore)
+  tab.restoreFromBrowserCache()
   await flush()
   assert.equal(tab.state.previewUrl, '')
   assert.equal(tab.state.deployUrl, 'https://publish.test/old-vue')
@@ -820,7 +839,7 @@ test('Vue 缺少预览产物时仍可刷新，浏览器恢复和已有预览刷�
   assert.equal(tab.requests.filter(({ url }) => url === '/app/workspace/status').length, 2)
 
   current = { ...current, reasonCode: 'WRITER_PENDING' }
-  tab.state.retryWorkspaceStatus()
+  tab.restoreFromBrowserCache()
   await flush()
   assert.equal(tab.state.isGenerating, true)
   assert.equal(tab.state.writerStopping, true)
@@ -1708,6 +1727,7 @@ test('取消受理后 SSE 仍在线时只主动核对一次，并处理快照和
   let records = oldHistory
   let cancelCalls = 0
   const tab = mountChat(t, {
+    renderWorkspace: true,
     active: () => snapshot,
     history: () => records,
     cancel: () => {
@@ -1717,6 +1737,9 @@ test('取消受理后 SSE 仍在线时只主动核对一次，并处理快照和
   })
   await flush()
   assert.equal(tab.state.stopLabel, '停止生成')
+  const { findAll } = tab.auditView
+  const stoppingNotice = () =>
+    findAll((node) => node.props.role === 'status' && treeText(node).includes('正在停止生成'))
   for (const { nextSnapshot, nextRecords, expected } of [
     { nextSnapshot: snapshot, nextRecords: oldHistory, expected: '生成仍在运行，可以重试停止' },
     {
@@ -1736,12 +1759,14 @@ test('取消受理后 SSE 仍在线时只主动核对一次，并处理快照和
     await tab.state.stopGeneration()
     await first
     assert.equal(tab.state.stopLabel, '正在停止生成')
+    assert.equal(stoppingNotice().length, 1)
     assert.equal(tab.streams[0].readyState, 1)
     assert.deepEqual(tab.pendingTimers(), [5000])
     const requestCount = tab.requests.length
     tab.runTimers(5000)
     await flush()
     assert.equal(tab.state.stopLabel, '停止生成')
+    assert.equal(stoppingNotice().length, 0)
     assert.deepEqual(tab.notices.at(-1), { text: expected, type: 'warning' })
     const newRequests = tab.requests.slice(requestCount)
     assert.equal(newRequests.filter(({ url }) => url.endsWith('/active')).length, 1)
