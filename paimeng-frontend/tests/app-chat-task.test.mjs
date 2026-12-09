@@ -584,10 +584,21 @@ test('对话隐藏内部版本状态，所有者部署仍以服务端状态为�
     assert.doesNotMatch(treeText(root), /当前版本|abc1234|已有版本|未提交|收存|尚无提交|初始化|工作区状态/)
   }
   const deployButton = () => byClass('deploy-control')[0]
+  const assertDeployHelp = async (hint) => {
+    const help = findAll((node) => node.props['aria-label'] === '查看部署说明')[0]
+    assert.ok(help, '首次部署与重新部署受限时均提供说明入口')
+    assert.equal(help.tag, 'button', '使用可通过键盘和触屏操作的原生按钮')
+    assert.notEqual(help.props.disabled, true)
+    await help.props.onClick()
+    await flush()
+    assert.match(tab.notices.at(-1).text, hint)
+    assert.doesNotMatch(tab.notices.at(-1).text, /Git|提交|收存|初始化|工作区/)
+  }
   await flush()
   assertInternalStatusHidden()
   assert.equal(deployButton().props.disabled, true)
   assert.match(deployButton().props.title, /网页有改动待验证.*对话/)
+  await assertDeployHelp(/网页有改动待验证.*对话/)
   assert.equal(findAll((node) => node.props['aria-label'] === '刷新预览').length, 1)
 
   current = workspaceStatus({ stashCount: 2 })
@@ -595,6 +606,7 @@ test('对话隐藏内部版本状态，所有者部署仍以服务端状态为�
   await flush()
   assertInternalStatusHidden()
   assert.equal(deployButton().props.disabled, false)
+  assert.equal(findAll((node) => node.props['aria-label'] === '查看部署说明').length, 0)
   assert.equal(tab.state.previewUrl, '')
   await deployButton().props.onClick()
   await flush()
@@ -616,6 +628,7 @@ test('对话隐藏内部版本状态，所有者部署仍以服务端状态为�
     const redeploy = byClass('deploy-menu-action').find((button) => treeText(button).trim() === '重新部署')
     assert.equal(redeploy.props.disabled, true)
     assert.match(redeploy.props.title, hint)
+    await assertDeployHelp(hint)
     assert.doesNotMatch(redeploy.props.title, /Git|提交|收存|初始化|工作区/)
     assert.equal(findAll((node) => node.props.href === 'https://publish.test/first').length, 1)
   }

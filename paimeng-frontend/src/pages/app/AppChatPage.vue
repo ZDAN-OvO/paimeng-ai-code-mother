@@ -99,6 +99,15 @@
           <CloudUploadOutlined aria-hidden="true" /> {{ deploying ? '部署中…' : '部署' }}
         </button>
         <button
+          v-if="isOwner && !canDeploy && !deploying && deploymentReason"
+          type="button"
+          class="quiet-control"
+          aria-label="查看部署说明"
+          @click="message.info(deploymentReason)"
+        >
+          <InfoCircleOutlined /><span class="action-label">部署说明</span>
+        </button>
+        <button
           type="button"
           class="quiet-control panel-toggle"
           aria-controls="workspace-preview"
