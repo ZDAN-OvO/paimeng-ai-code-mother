@@ -11,7 +11,7 @@ from app.agent.execution_authorizer import ExecutionAuthorizer
 from app.agent.responses import ResponsesModel
 from app.agent.run_registry import RunRegistry
 from app.agent.runner import GenerationRunner
-from app.api import internal_generation, internal_history, internal_routing
+from app.api import internal_generation, internal_history, internal_input, internal_routing
 from app.config import Settings
 from app.db.connection import create_engine
 from app.db.history_repository import HistoryRepository
@@ -61,6 +61,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             await engine.dispose()
 
     application = FastAPI(title="Paimeng Agent Service", lifespan=lifespan)
+    application.include_router(internal_input.router)
     application.include_router(internal_history.router)
     application.include_router(internal_routing.router)
     application.include_router(internal_generation.router)

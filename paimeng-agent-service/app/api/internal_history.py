@@ -1,13 +1,17 @@
 from datetime import datetime
-from typing import Annotated, Literal
+from typing import Annotated, Literal, Self
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, Response
-from pydantic import AfterValidator, BaseModel, BeforeValidator, ConfigDict, Field, StringConstraints
+from pydantic import (
+    AfterValidator, BaseModel, BeforeValidator, ConfigDict, Field, StrictStr, StringConstraints,
+    TypeAdapter, model_validator,
+)
 
 from app.api.dependencies import HistoryDependency, require_internal_token
 from app.db.history_repository import HistoryDeleted, HistoryPage, MessageConflict
 from app.db.models import MAX_BIGINT, Attachments, HistoryMessage, MessageType, ProcessRecord
+from app.guardrail.input_safety import InvalidInput
 from app.process_record import STEP_ID_PATTERN, compact_json, strip_process_details
 
 router = APIRouter(prefix="/internal/v1", dependencies=[Depends(require_internal_token)])
@@ -57,14 +61,23 @@ def pg_json[T](value: T) -> T:
     return value
 
 
+LEGACY_MESSAGE = TypeAdapter(Annotated[str, StringConstraints(min_length=1, pattern=r"\S"), AfterValidator(pg_text)])
+
+
 class MessageBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     userId: ID
     messageType: InputMessageType
-    message: Annotated[str, StringConstraints(min_length=1, pattern=r"\S"), AfterValidator(pg_text)]
+    message: StrictStr
     taskId: ID | UUID | None = None
     attachments: Attachments | None = None
+
+    @model_validator(mode="after")
+    def validate_legacy_message(self) -> Self:
+        if not isinstance(self.taskId, UUID):
+            LEGACY_MESSAGE.validate_python(self.message)
+        return self
 
 
 class AdminPageRequest(BaseModel):
@@ -165,6 +178,8 @@ async def write_app_message(app_id: AppID, body: MessageBody, history: HistoryDe
                 app_id, body.userId, _canonical_message_type(body.messageType), body.message, body.taskId,
                 attachments=body.attachments,
             )
+    except InvalidInput as exc:
+        raise HTTPException(status_code=422, detail={"code": "INVALID_INPUT"}) from exc
     except HistoryDeleted as exc:
         raise HTTPException(status_code=410, detail="应用历史已删除") from exc
     except MessageConflict as exc:

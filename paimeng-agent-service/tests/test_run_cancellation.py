@@ -344,3 +344,73 @@ async def test_cancel_running_steps_retains_only_audited_tool_arguments(cancella
         assert step["detail"]["output"] is None
     else:
         assert step["detail"] is None
+
+
+async def test_cancel_after_external_tool_start_keeps_only_validated_arguments(cancellation, make_message):
+    app, body, model, history, _, _, _, _ = cancellation
+    started = asyncio.Event()
+    outbound_started = asyncio.Event()
+    body_read = False
+    outbound_queries = []
+    sent = []
+
+    async def transport(request):
+        outbound_queries.append(request.url.params["q"])
+        outbound_started.set()
+        await asyncio.Future()
+
+    settings = app.state.settings.model_copy(update={"searxng_base_url": "http://search.test"})
+    app.state.generation.external_tools = ExternalTools(settings, transport=httpx.MockTransport(transport))
+
+    async def stream(turn, _items, _schemas):
+        turn.calls[0] = FunctionCall("reject", "searchWeb", '{"query":"password=synthetic_blocked","maxResults":false}')
+        turn.calls[1] = FunctionCall("active", "searchWeb", '{"query":"Bearer synthetic_overwritten","query":"咖啡"}')
+        yield ""
+
+    model.stream = stream
+
+    async def receive():
+        nonlocal body_read
+        if not body_read:
+            body_read = True
+            return {"type": "http.request", "body": json.dumps(body).encode(), "more_body": False}
+        await asyncio.Future()
+
+    async def send(message):
+        sent.append(message)
+        chunk = message.get("body", b"")
+        if chunk.startswith(b"event: tool_start\n") and b'"toolCallId":"active"' in chunk:
+            started.set()
+
+    async with api(app) as client, asyncio.TaskGroup() as group:
+        response = group.create_task(app({
+            "type": "http", "asgi": {"version": "3.0", "spec_version": "2.4"}, "http_version": "1.1",
+            "method": "POST", "scheme": "http", "path": RUN, "query_string": b"",
+            "headers": [(b"content-type", b"application/json"), (b"x-internal-token", b"test_internal_token")],
+        }, receive, send))
+        await asyncio.wait_for(started.wait(), 2)
+        await asyncio.wait_for(outbound_started.wait(), 2)
+        assert (await client.post(f"{RUN}/{body['taskId']}/cancel")).json() == {"status": "pending"}
+        await asyncio.wait_for(response, 2)
+
+        raw = b"".join(message.get("body", b"") for message in sent)
+        assert b"synthetic_" not in raw
+        events = frames(httpx.Response(sent[0]["status"], content=raw))
+        starts = {frame["toolCallId"]: frame for kind, frame in events if kind == "tool_start"}
+        assert starts["reject"]["target"] == "" and starts["reject"]["detail"]["arguments"] == "{}"
+        assert starts["active"]["target"] == "咖啡"
+        assert starts["active"]["detail"]["arguments"] == '{"query":"咖啡"}'
+        assert events[-1][0] == "cancelled"
+        record = events[-1][1]["processRecord"]
+        rejected, active = record["items"]
+        assert rejected["status"] == "failed" and rejected["detail"]["arguments"] == "{}"
+        assert active["status"] == "cancelled" and active["detail"] == starts["active"]["detail"]
+        assert outbound_queries == ["咖啡"]
+
+        history.commit_generation_result.return_value = make_message(45, "ai")
+        commit = await client.post("/internal/v1/apps/123/messages/commit-result", json={
+            "taskId": body["taskId"], "status": "cancelled", "content": "已停止生成", "processRecord": record,
+            "buildResult": events[-1][1]["buildResult"],
+        })
+        assert commit.status_code == 200, commit.text
+        assert history.commit_generation_result.await_args.args[-1] == record

@@ -49,7 +49,8 @@ class HistoryService:
         self, app_id: int, user_id: int, task_id: UUID, content: str, *, attachments: Attachments | None = None,
     ) -> HistoryMessage:
         result = await self.repository.start_generation(
-            app_id, user_id, task_id, self.sensitive_urls.redact(content), allow_existing=True, attachments=attachments,
+            app_id, user_id, task_id, content, allow_existing=True, attachments=attachments,
+            redact_content=self.sensitive_urls.redact,
         )
         return await self._cache_write(app_id, result)
 

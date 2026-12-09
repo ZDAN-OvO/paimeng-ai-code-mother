@@ -2,10 +2,14 @@ package com.zdan.paimengaicodemother.agent;
 
 import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.ObjectReader;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.zdan.paimengaicodemother.config.ChatImageProperties;
+import com.zdan.paimengaicodemother.exception.BusinessException;
+import com.zdan.paimengaicodemother.exception.ErrorCode;
 import com.zdan.paimengaicodemother.model.dto.chathistory.ChatHistoryQueryRequest;
 import com.zdan.paimengaicodemother.model.entity.ChatHistory;
 import com.zdan.paimengaicodemother.model.vo.ChatImageVO;
@@ -38,12 +42,14 @@ import org.springframework.web.util.UriComponentsBuilder;
 @Component
 @EnableConfigurationProperties(AgentServiceProperties.class)
 public class PythonAgentClient {
+    private static final Duration INPUT_VALIDATION_TIMEOUT = Duration.ofSeconds(2);
     private static final Duration CANCEL_TIMEOUT = Duration.ofSeconds(3);
     private static final Duration REQUEST_TIMEOUT = Duration.ofSeconds(10);
     private static final DateTimeFormatter HISTORY_TIME = DateTimeFormatter.ofPattern("uuuu-MM-dd'T'HH:mm:ss");
 
     private final AgentServiceProperties properties;
     private final ObjectMapper mapper;
+    private final ObjectReader strictJson;
     private final SensitiveImageReferences sensitiveImages;
     private final HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(2)).build();
 
@@ -55,11 +61,51 @@ public class PythonAgentClient {
     public PythonAgentClient(AgentServiceProperties properties, ObjectMapper mapper, ChatImageProperties images) {
         this.properties = properties;
         this.mapper = mapper;
+        this.strictJson = mapper.reader().with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS,
+                DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY);
         this.sensitiveImages = new SensitiveImageReferences(images.privateBucket());
     }
 
     public AgentMemory.Mode memoryMode() {
         return properties.memoryMode();
+    }
+
+    public void validateInput(String message) {
+        JsonNode result;
+        try {
+            var response = send(withBody(request("input/validate", INPUT_VALIDATION_TIMEOUT), "POST",
+                    Map.of("message", message)));
+            if (response.statusCode() != 200) {
+                throw validationUnavailable();
+            }
+            result = strictJson.readTree(response.body());
+        } catch (AgentException | IOException error) {
+            throw validationUnavailable();
+        }
+        if (result == null || !result.isObject() || !result.path("valid").isBoolean()) {
+            throw validationUnavailable();
+        }
+        if (result.path("valid").booleanValue()) {
+            if (result.size() != 1) {
+                throw validationUnavailable();
+            }
+            return;
+        }
+        if (result.size() != 2 || !result.path("code").isTextual()) {
+            throw validationUnavailable();
+        }
+        String reason = switch (result.path("code").textValue()) {
+            case "TOO_LONG" -> "输入内容过长，不要超过 1000 字";
+            case "EMPTY" -> "输入内容不能为空";
+            case "UNSAFE" -> "输入包含不当内容，请修改后重试";
+            case "INVALID_TEXT" -> "请填写有效指令或上传图片";
+            default -> throw validationUnavailable();
+        };
+        throw new BusinessException(ErrorCode.PARAMS_ERROR, reason);
+    }
+
+    private static BusinessException validationUnavailable() {
+        return new BusinessException(ErrorCode.OPERATION_ERROR, "暂时无法校验输入，请稍后重试");
     }
 
     public String route(String initPrompt) {
@@ -118,19 +164,36 @@ public class PythonAgentClient {
         json(appPath(appId) + "/history", "DELETE", null, Void.class);
     }
 
-    public void registerFailedGeneration(long appId, String taskId, String userId, String message) {
-        registerFailedGeneration(appId, taskId, userId, message, List.of());
+    public boolean registerFailedGeneration(long appId, String taskId, String userId, String message) {
+        return registerFailedGeneration(appId, taskId, userId, message, List.of());
     }
 
-    public void registerFailedGeneration(long appId, String taskId, String userId, String message,
-                                         List<ChatImageVO> attachments) {
+    public boolean registerFailedGeneration(long appId, String taskId, String userId, String message,
+                                            List<ChatImageVO> attachments) {
         var body = mapper.createObjectNode().put("taskId", taskId).put("userId", userId)
                 .put("messageType", "user").put("message", message);
         if (!attachments.isEmpty()) {
             body.set("attachments", mapper.valueToTree(attachments));
         }
-        json(appPath(appId) + "/messages", "POST",
-                body, Void.class);
+        var response = send(withBody(request(appPath(appId) + "/messages", REQUEST_TIMEOUT), "POST", body));
+        if (response.statusCode() == 422 && rejectedHistoryInput(response.body())) {
+            return false;
+        }
+        requireSuccess(response.statusCode(), response.body());
+        return true;
+    }
+
+    private boolean rejectedHistoryInput(byte[] body) {
+        try {
+            JsonNode error = strictJson.readTree(body);
+            if (error == null || !error.isObject() || error.size() != 1) {
+                return false;
+            }
+            JsonNode detail = error.path("detail");
+            return detail.isObject() && detail.size() == 1 && "INVALID_INPUT".equals(detail.path("code").textValue());
+        } catch (IOException ignored) {
+            return false;
+        }
     }
 
     public void commitResult(long appId, CommitResult result) {
@@ -298,13 +361,21 @@ public class PythonAgentClient {
     }
 
     private <T> T exchange(HttpRequest request, Class<T> resultType) {
+        var response = send(request);
+        requireSuccess(response.statusCode(), response.body());
+        try {
+            return resultType == Void.class ? null : mapper.readValue(response.body(), resultType);
+        } catch (IOException error) {
+            throw new AgentException("Python 内部请求失败", error);
+        }
+    }
+
+    private HttpResponse<byte[]> send(HttpRequest request) {
         var pending = http.sendAsync(request, HttpResponse.BodyHandlers.ofByteArray());
         try {
             // 请求期限覆盖完整响应体，防止历史复查持续占用准入锁。
-            var response = pending.get(request.timeout().orElse(REQUEST_TIMEOUT).toMillis(), TimeUnit.MILLISECONDS);
-            requireSuccess(response.statusCode(), response.body());
-            return resultType == Void.class ? null : mapper.readValue(response.body(), resultType);
-        } catch (IOException | ExecutionException error) {
+            return pending.get(request.timeout().orElse(REQUEST_TIMEOUT).toMillis(), TimeUnit.MILLISECONDS);
+        } catch (ExecutionException error) {
             throw new AgentException("Python 内部请求失败", error);
         } catch (TimeoutException error) {
             pending.cancel(true);

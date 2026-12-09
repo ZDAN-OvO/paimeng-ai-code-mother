@@ -14,6 +14,7 @@ import org.springframework.stereotype.Repository;
 
 @Repository
 public class UserImageAttachmentMapper {
+    private static final String BINDABLE = "id = ? AND user_id = ? AND (app_id IS NULL OR app_id = ?)";
     private static final RowMapper<UserImageAttachment> IMAGE = (row, number) -> {
         var publishedAt = row.getObject("published_at", OffsetDateTime.class);
         return new UserImageAttachment(row.getLong("id"), row.getLong("user_id"), row.getObject("app_id", Long.class),
@@ -41,15 +42,21 @@ public class UserImageAttachmentMapper {
                 IMAGE, id, userId));
     }
 
+    public static void checkBindable(JdbcTemplate jdbc, List<Long> ids, long userId, long appId) {
+        for (long id : ids) {
+            requireImage(jdbc.query("SELECT * FROM user_image_attachment WHERE " + BINDABLE, IMAGE, id, userId, appId));
+        }
+    }
+
     // 调用方提供事务中的连接，按固定顺序锁定图片，响应保持用户选择顺序。
     public static List<UserImageAttachment> bind(JdbcTemplate jdbc, List<Long> ids, long userId, long appId) {
         var images = new HashMap<Long, UserImageAttachment>();
         for (long id : ids.stream().sorted().toList()) {
             images.put(id, requireImage(jdbc.query("""
                     UPDATE user_image_attachment SET app_id = ?
-                    WHERE id = ? AND user_id = ? AND (app_id IS NULL OR app_id = ?)
+                    WHERE %s
                     RETURNING *
-                    """, IMAGE, appId, id, userId, appId)));
+                    """.formatted(BINDABLE), IMAGE, appId, id, userId, appId)));
         }
         var result = new ArrayList<UserImageAttachment>(ids.size());
         for (long id : ids) {
